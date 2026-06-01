@@ -1,0 +1,77 @@
+import os
+from functools import lru_cache
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+# 后端根目录（config.py 位于 app/core/ 下，向上两级）
+_BACKEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "AgentWebApp API"
+    debug: bool = True
+    host: str = "0.0.0.0"
+    port: int = 8000
+    cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+
+    # 数据库配置（本地 sqlite / 线上 mysql）
+    db_driver: str = "sqlite"  # "sqlite" | "mysql"
+    db_host: str = "127.0.0.1"
+    db_port: int = 3306
+    db_user: str = "root"
+    db_password: str = ""
+    db_name: str = "agent_web_app"
+
+    # 文档存储路径
+    datasheet_dir: str = "datasheet"
+
+    # 大模型配置
+    dashscope_api_key: str = ""
+    llm_model: str = "deepseek-v4-pro"
+    embedding_model: str = "text-embedding-v3"
+    llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    llm_temperature: float = 0.5
+    llm_max_tokens: int = 4096
+    vector_store_dir: str = "faiss_index"
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def database_url(self) -> str:
+        if self.db_driver == "mysql":
+            return (
+                f"mysql+pymysql://{self.db_user}:{self.db_password}"
+                f"@{self.db_host}:{self.db_port}/{self.db_name}?charset=utf8mb4"
+            )
+        # sqlite：使用绝对路径，data 目录确保存在
+        data_dir = os.path.join(_BACKEND_DIR, "data")
+        os.makedirs(data_dir, exist_ok=True)
+        return f"sqlite+aiosqlite:///{os.path.join(data_dir, self.db_name)}.db"
+
+    @property
+    def datasheet_path(self) -> str:
+        path = os.path.join(_BACKEND_DIR, self.datasheet_dir)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    @property
+    def vector_store_path(self) -> str:
+        path = os.path.join(_BACKEND_DIR, self.vector_store_dir)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+
+@lru_cache()
+def get_settings() -> Settings:
+    return Settings()
+
+
+settings = get_settings()
