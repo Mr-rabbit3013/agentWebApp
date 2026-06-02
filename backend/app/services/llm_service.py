@@ -1,10 +1,10 @@
 """
 LangChain RAG + Memory 核心聊天服务
-- 使用 ChatOpenAI 兼容模式连接 DashScope API（deepseek-v4-pro）
-- 每个 app_id 维护独立的对话记忆（手工管理消息列表）
+- 使用 ChatTongyi 直连 DashScope 原生 API
+- 每个 app_id 维护独立的对话记忆
 - 从文档管理模块加载文本构建 FAISS 向量库
-- 手动 RAG：检索 → 拼接上下文 → LLM 生成
-- 支持流式与非流式两种调用
+- 提示词统一由 app.core.prompts 模块管理
+- 支持流式打字机效果 + thinking/answer 两阶段输出
 """
 
 import asyncio
@@ -17,6 +17,12 @@ from langchain_community.vectorstores import FAISS
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, BaseMessage
 
 from app.core.config import settings
+from app.core.prompts import (
+    build_system_prompt,
+    build_thinking_messages,
+    build_test_case_prompt,
+    TEST_CASE_USER_TEMPLATE,
+)
 
 # ---- 全局会话级缓存 ----
 # key: app_id, value: { "history": list[BaseMessage], "vector_store" }
@@ -34,7 +40,7 @@ class LLMConfig:
         model: str = "",
         base_url: str = "",
         temperature: float = 0.5,
-        max_tokens: int = 4096,
+        max_tokens: int = 1280000,
     ):
         self.api_key = api_key or settings.dashscope_api_key
         self.model = model or settings.llm_model
@@ -109,9 +115,7 @@ class LLMService:
             docs = vector_store.similarity_search(user_message, k=RETRIEVAL_K)
             context = "\n\n".join([d.page_content for d in docs])
 
-        system_prompt = "你是畅唐游戏的智能测试助手，帮助用户完成游戏测试、规则验证等任务。请用中文回复。"
-        if context:
-            system_prompt += f"\n\n以下是与当前问题相关的参考文档内容：\n{context}"
+        system_prompt = build_system_prompt(context)
 
         messages: list[BaseMessage] = [SystemMessage(content=system_prompt)]
         recent = history[-MAX_HISTORY:] if len(history) > MAX_HISTORY else history
@@ -127,33 +131,21 @@ class LLMService:
     # ---- 非流式 ----
 
     def chat(self, app_id: str, user_message: str) -> str:
-        llm = self._create_llm(streaming=False)
-        messages = self._build_messages(app_id, user_message)
-        response = llm.invoke(messages)
-        self._save_to_history(app_id, user_message, response.content)
-        return response.content
+        """
+        非流式聊天，内部统一走 thinking + answer 两阶段流程，
+        只收集 answer 阶段的 token 作为最终返回。
+        """
+        answer_tokens: list[str] = []
+        for phase, token in self.chat_stream_with_thinking(app_id, user_message):
+            if phase == "answer":
+                answer_tokens.append(token)
+        return "".join(answer_tokens)
 
     async def achat(self, app_id: str, user_message: str) -> str:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self.chat, app_id, user_message)
 
     # ---- 流式 ----
-
-    def chat_stream(self, app_id: str, user_message: str) -> Generator[str, None, None]:
-        """流式生成，逐字输出（打字机效果）"""
-        llm = self._create_llm(streaming=True)
-        messages = self._build_messages(app_id, user_message)
-        raw_tokens: list[str] = []
-
-        for chunk in llm.stream(messages):
-            token = chunk.content
-            if isinstance(token, str) and token:
-                raw_tokens.append(token)
-                for ch in token:
-                    yield ch
-
-        completed = "".join(raw_tokens)
-        self._save_to_history(app_id, user_message, completed)
 
     def chat_stream_with_thinking(
         self, app_id: str, user_message: str
@@ -166,19 +158,10 @@ class LLMService:
         llm = self._create_llm(streaming=True)
 
         # ---- Phase 1: Thinking ----
-        thinking_prompt = (
-            "用户问题：" + user_message + "\n\n"
-            "请先深呼吸分析这个问题，展示你的推理过程、关键考虑因素和可能的方案。"
-            "以「正在分析……」开头。"
-        )
+        thinking_system, thinking_user = build_thinking_messages(user_message)
         thinking_messages: list[BaseMessage] = [
-            SystemMessage(
-                content=(
-                    "你是畅唐游戏的智能测试助手。请用中文展示清晰的思考过程，"
-                    "用分步结构：1.理解问题 2.分析要点 3.解决方案。保持简洁，100-200字。"
-                )
-            ),
-            HumanMessage(content=thinking_prompt),
+            SystemMessage(content=thinking_system),
+            HumanMessage(content=thinking_user),
         ]
 
         for chunk in llm.stream(thinking_messages):
@@ -189,7 +172,6 @@ class LLMService:
 
         # ---- Phase 2: Answer ----
         messages = self._build_messages(app_id, user_message)
-        # 从 history 中取最后一个 user message 的内容作为提示
         raw_tokens: list[str] = []
 
         for chunk in llm.stream(messages):
@@ -207,6 +189,42 @@ class LLMService:
     def clear_session(self, app_id: str) -> None:
         with _cache_lock:
             _session_cache.pop(app_id, None)
+
+    # ---- 测试用例生成 ----
+
+    def generate_test_cases_stream(
+        self, app_id: str, rules_text: str = ""
+    ) -> Generator[tuple[Literal["thinking", "answer"], str], None, None]:
+        """
+        根据该 AppID 绑定的游戏规则 + 全量牌型数据，生成测试用例 Markdown 表格。
+        Phase 1: thinking — 分析规则 + 牌型，规划用例覆盖
+        Phase 2: answer — 完整的测试用例表格
+        """
+        llm = self._create_llm(streaming=True)
+        user_message = TEST_CASE_USER_TEMPLATE
+        system_prompt = build_test_case_prompt(rules_text)
+
+        # Phase 1: Thinking
+        thinking_messages: list[BaseMessage] = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=user_message),
+        ]
+        for chunk in llm.stream(thinking_messages):
+            token = chunk.content
+            if isinstance(token, str) and token:
+                for ch in token:
+                    yield ("thinking", ch)
+
+        # Phase 2: Answer
+        answer_messages: list[BaseMessage] = [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=user_message),
+        ]
+        for chunk in llm.stream(answer_messages):
+            token = chunk.content
+            if isinstance(token, str) and token:
+                for ch in token:
+                    yield ("answer", ch)
 
 
 def clear_all_sessions() -> None:

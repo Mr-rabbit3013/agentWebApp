@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import os
+from typing import Optional, Union
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,7 +17,7 @@ class DocumentService:
         self.db = db
 
     @staticmethod
-    def hash_content(content: str | bytes) -> str:
+    def hash_content(content: Union[str, bytes]) -> str:
         if isinstance(content, str):
             content = content.encode("utf-8")
         return hashlib.sha256(content).hexdigest()
@@ -89,11 +90,11 @@ class DocumentService:
         )
         return list(result.scalars().all())
 
-    async def get_by_id(self, id: str) -> DocumentModel | None:
+    async def get_by_id(self, id: str) -> Optional[DocumentModel]:
         result = await self.db.execute(select(DocumentModel).where(DocumentModel.id == id))
         return result.scalar_one_or_none()
 
-    async def read_content(self, id: str) -> str | None:
+    async def read_content(self, id: str) -> Optional[str]:
         doc = await self.get_by_id(id)
         if not doc or not os.path.exists(doc.file_path):
             return None

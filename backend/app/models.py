@@ -128,7 +128,7 @@ class ModelConfigModel(Base):
     base_url = Column(String(512), default="", comment="API Base URL，兼容 OpenAI 协议")
     organization = Column(String(128), default="", comment="OpenAI Organization ID")
     temperature = Column(Float, default=0.7)
-    max_tokens = Column(Integer, default=4096)
+    max_tokens = Column(Integer, default=128000)
     top_p = Column(Float, default=1.0)
     frequency_penalty = Column(Float, default=0.0)
     presence_penalty = Column(Float, default=0.0)

@@ -1,3 +1,5 @@
+from typing import Optional
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,7 +25,7 @@ class ChatService:
         await self.db.refresh(obj)
         return obj
 
-    async def get_session(self, session_id: str) -> ChatSessionModel | None:
+    async def get_session(self, session_id: str) -> Optional[ChatSessionModel]:
         result = await self.db.execute(
             select(ChatSessionModel).where(ChatSessionModel.id == session_id)
         )

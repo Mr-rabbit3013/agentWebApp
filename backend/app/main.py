@@ -1,5 +1,7 @@
 from contextlib import asynccontextmanager
 
+import uvicorn
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -40,3 +42,14 @@ app.include_router(api_router)
 @app.get("/")
 async def root() -> dict:
     return {"message": "AgentWebApp API", "docs": "/docs", "db_driver": settings.db_driver}
+
+
+# ---- 启动入口 ----
+if __name__ == "__main__":
+    uvicorn.run(
+        "app.main:app",
+        host=settings.host,
+        port=settings.port,
+        reload=settings.debug,
+        log_level="info",
+    )

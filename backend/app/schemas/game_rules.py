@@ -1,3 +1,5 @@
+from typing import Optional
+
 from pydantic import BaseModel, Field
 
 
@@ -23,9 +25,9 @@ class GameRuleCreate(BaseModel):
 
 
 class GameRuleUpdate(BaseModel):
-    rule_name: str | None = None
-    rule_type: str | None = None
-    description: str | None = None
-    content: str | None = None
-    version: str | None = None
-    is_active: bool | None = None
+    rule_name: Optional[str] = None
+    rule_type: Optional[str] = None
+    description: Optional[str] = None
+    content: Optional[str] = None
+    version: Optional[str] = None
+    is_active: Optional[bool] = None

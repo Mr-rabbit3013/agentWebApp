@@ -26,7 +26,7 @@ def _to_schema(obj) -> ModelConfigSchema:
         base_url=obj.base_url or "",
         organization=obj.organization or "",
         temperature=obj.temperature if obj.temperature is not None else 0.7,
-        max_tokens=obj.max_tokens or 4096,
+        max_tokens=obj.max_tokens or 128000,
         top_p=obj.top_p if obj.top_p is not None else 1.0,
         frequency_penalty=obj.frequency_penalty or 0.0,
         presence_penalty=obj.presence_penalty or 0.0,

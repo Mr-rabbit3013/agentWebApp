@@ -113,3 +113,65 @@ export function fetchSessions(appId: string) {
 export function fetchRecords(sessionId: string) {
   return http.get<ChatRecord[]>(`/chat/sessions/${sessionId}/records`)
 }
+
+export function streamGenerateCases(
+  payload: { app_id: string; content: string },
+  onThinking: (token: string) => void,
+  onAnswer: (token: string) => void,
+  onDone: () => void,
+  onError: (err: string) => void,
+): AbortController {
+  const controller = new AbortController()
+  const base = import.meta.env.VITE_API_BASE_URL || '/api/v1'
+
+  fetch(`${base}/chat/generate-cases`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: controller.signal,
+  }).then(async (response) => {
+    if (!response.ok) {
+      onError(`HTTP ${response.status}`)
+      return
+    }
+    const reader = response.body?.getReader()
+    if (!reader) {
+      onError('浏览器不支持流式读取')
+      return
+    }
+    const decoder = new TextDecoder()
+    let buffer = ''
+
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+
+      buffer += decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+
+      for (const line of lines) {
+        if (line.startsWith('data: ')) {
+          try {
+            const evt: StreamEvent = JSON.parse(line.slice(6))
+            if (evt.type === 'thinking' && evt.content) {
+              onThinking(evt.content)
+            } else if (evt.type === 'answer' && evt.content) {
+              onAnswer(evt.content)
+            } else if (evt.type === 'done') {
+              onDone()
+            } else if (evt.type === 'error') {
+              onError(evt.content || '未知错误')
+            }
+          } catch { /* skip */ }
+        }
+      }
+    }
+  }).catch((err) => {
+    if (err.name !== 'AbortError') {
+      onError(err.message)
+    }
+  })
+
+  return controller
+}

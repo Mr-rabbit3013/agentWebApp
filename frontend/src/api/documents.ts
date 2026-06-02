@@ -34,3 +34,19 @@ export function fetchDocumentContent(docId: string) {
 export function uploadDocument(payload: UploadPayload) {
   return http.post<{ id: string; filename: string; file_size: number }>('/documents/upload', payload)
 }
+
+export function uploadDocumentFile(appId: string, file: File, description: string = '') {
+  const form = new FormData()
+  form.append('app_id', appId)
+  form.append('file', file)
+  if (description) form.append('description', description)
+  return http.post<{ id: string; filename: string; file_size: number; chunk_count: number; uploaded_at: string }>(
+    '/documents/upload-file',
+    form,
+    { headers: { 'Content-Type': 'multipart/form-data' } },
+  )
+}
+
+export function deleteDocument(docId: string) {
+  return http.delete<{ deleted: string }>(`/documents/${docId}`)
+}

@@ -1,3 +1,5 @@
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -67,7 +69,7 @@ async def _sync_rules(db: AsyncSession, app_db_id: str, rule_names: list[str]):
     await db.commit()
 
 
-async def _load_app(app_db_id: str, db: AsyncSession) -> AppIdModel | None:
+async def _load_app(app_db_id: str, db: AsyncSession) -> Optional[AppIdModel]:
     result = await db.execute(
         select(AppIdModel)
         .options(selectinload(AppIdModel.game_rules))

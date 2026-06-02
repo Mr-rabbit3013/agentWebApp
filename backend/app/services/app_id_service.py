@@ -1,3 +1,5 @@
+from typing import Optional
+
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,11 +14,11 @@ class AppIdService:
         result = await self.db.execute(select(AppIdModel).order_by(AppIdModel.created_at.desc()))
         return list(result.scalars().all())
 
-    async def get_by_id(self, id: str) -> AppIdModel | None:
+    async def get_by_id(self, id: str) -> Optional[AppIdModel]:
         result = await self.db.execute(select(AppIdModel).where(AppIdModel.id == id))
         return result.scalar_one_or_none()
 
-    async def get_by_app_id(self, app_id: str) -> AppIdModel | None:
+    async def get_by_app_id(self, app_id: str) -> Optional[AppIdModel]:
         result = await self.db.execute(select(AppIdModel).where(AppIdModel.app_id == app_id))
         return result.scalar_one_or_none()
 
@@ -27,7 +29,7 @@ class AppIdService:
         await self.db.refresh(obj)
         return obj
 
-    async def update(self, id: str, data: dict) -> AppIdModel | None:
+    async def update(self, id: str, data: dict) -> Optional[AppIdModel]:
         obj = await self.get_by_id(id)
         if not obj:
             return None

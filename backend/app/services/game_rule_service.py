@@ -1,3 +1,5 @@
+from typing import Optional
+
 from sqlalchemy import select, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,7 +31,7 @@ class GameRuleService:
         result = await self.db.execute(stmt)
         return list(result.scalars().all())
 
-    async def get_by_id(self, id: str) -> GameRuleModel | None:
+    async def get_by_id(self, id: str) -> Optional[GameRuleModel]:
         result = await self.db.execute(select(GameRuleModel).where(GameRuleModel.id == id))
         return result.scalar_one_or_none()
 
@@ -40,7 +42,7 @@ class GameRuleService:
         await self.db.refresh(obj)
         return obj
 
-    async def update(self, id: str, data: dict) -> GameRuleModel | None:
+    async def update(self, id: str, data: dict) -> Optional[GameRuleModel]:
         obj = await self.get_by_id(id)
         if not obj:
             return None

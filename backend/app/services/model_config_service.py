@@ -1,3 +1,5 @@
+from typing import Optional
+
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,13 +24,13 @@ class ModelConfigService:
         result = await self.db.execute(stmt)
         return list(result.scalars().all())
 
-    async def get_by_id(self, id: str) -> ModelConfigModel | None:
+    async def get_by_id(self, id: str) -> Optional[ModelConfigModel]:
         result = await self.db.execute(
             select(ModelConfigModel).where(ModelConfigModel.id == id)
         )
         return result.scalar_one_or_none()
 
-    async def get_default(self) -> ModelConfigModel | None:
+    async def get_default(self) -> Optional[ModelConfigModel]:
         result = await self.db.execute(
             select(ModelConfigModel).where(
                 ModelConfigModel.is_default.is_(True),
@@ -37,7 +39,7 @@ class ModelConfigService:
         )
         return result.scalar_one_or_none()
 
-    async def _clear_default_flag(self, exclude_id: str | None = None):
+    async def _clear_default_flag(self, exclude_id: Optional[str] = None):
         stmt = update(ModelConfigModel).values(is_default=False)
         if exclude_id:
             stmt = stmt.where(ModelConfigModel.id != exclude_id)
@@ -52,7 +54,7 @@ class ModelConfigService:
         await self.db.refresh(obj)
         return obj
 
-    async def update(self, id: str, data: dict) -> ModelConfigModel | None:
+    async def update(self, id: str, data: dict) -> Optional[ModelConfigModel]:
         obj = await self.get_by_id(id)
         if not obj:
             return None

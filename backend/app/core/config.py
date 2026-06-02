@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     embedding_model: str = "text-embedding-v3"
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     llm_temperature: float = 0.5
-    llm_max_tokens: int = 4096
+    llm_max_tokens: int = 128000
     vector_store_dir: str = "faiss_index"
 
     @property

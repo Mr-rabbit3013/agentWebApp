@@ -11,6 +11,7 @@ import asyncio
 import concurrent.futures
 import json
 import time
+from typing import Optional
 
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
@@ -20,8 +21,7 @@ from app.core.database import get_db
 from app.schemas.chat import ChatRecordSchema, ChatSessionSchema, ChatSendSchema, ChatFileSendSchema
 from app.services.chat_service import ChatService
 from app.services.app_id_service import AppIdService
-from app.services.model_config_service import ModelConfigService
-from app.services.document_service import DocumentService
+from app.services.game_rule_service import GameRuleService
 from app.services.llm_service import LLMConfig, LLMService
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -52,7 +52,7 @@ async def _prepare_llm(db: AsyncSession, app_id: str) -> tuple[LLMService, ChatS
             model=default_config.model,
             base_url=default_config.base_url,
             temperature=default_config.temperature or 0.5,
-            max_tokens=default_config.max_tokens or 4096,
+            max_tokens=default_config.max_tokens or 128000,
         )
 
     docs = await doc_svc.list_by_app(app_id)
@@ -66,7 +66,7 @@ async def _prepare_llm(db: AsyncSession, app_id: str) -> tuple[LLMService, ChatS
     return LLMService(config=llm_config, document_texts=document_texts), chat_svc
 
 
-async def _ensure_session(db: AsyncSession, app_id: str, session_id: str | None):
+async def _ensure_session(db: AsyncSession, app_id: str, session_id: Optional[str]):
     chat_svc = ChatService(db)
     app_svc = AppIdService(db)
     app = await app_svc.get_by_id(app_id)
@@ -195,6 +195,67 @@ async def upload_chat(
 
     bot_record = await chat_svc.add_record(session.id, "assistant", reply, tokens=len(reply), latency_ms=latency_ms)
     return _record_to_schema(bot_record)
+
+
+# ==================== 测试用例生成 ====================
+
+@router.post("/generate-cases")
+async def generate_test_cases(
+    payload: ChatSendSchema,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    根据该 AppID 绑定的游戏规则 + 全量牌型数据，生成测试用例 Markdown 表格，流式 SSE 返回。
+    """
+    llm_svc, _ = await _prepare_llm(db, payload.app_id)
+
+    # 加载该 AppID 绑定的游戏规则
+    rule_svc = GameRuleService(db)
+    rules = await rule_svc.list_by_app(payload.app_id)
+    rules_text_parts: list[str] = []
+    for r in rules:
+        rules_text_parts.append(f"### {r.rule_name}\n{r.content or '(无内容)'}")
+    rules_text = "\n\n".join(rules_text_parts) if rules_text_parts else ""
+
+    async def event_generator():
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue = asyncio.Queue()
+
+        def _producer():
+            try:
+                gen = llm_svc.generate_test_cases_stream(payload.app_id, rules_text)
+                for phase, token in gen:
+                    loop.call_soon_threadsafe(queue.put_nowait, (phase, token))
+            except Exception as e:
+                loop.call_soon_threadsafe(queue.put_nowait, ("error", str(e)))
+            finally:
+                loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        executor.submit(_producer)
+
+        while True:
+            kind, value = await queue.get()
+            if kind in ("thinking", "answer"):
+                yield f"data: {json.dumps({'type': kind, 'content': value})}\n\n"
+            elif kind == "error":
+                yield f"data: {json.dumps({'type': 'error', 'content': value})}\n\n"
+                break
+            elif kind == "done":
+                yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                break
+
+        executor.shutdown(wait=True)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
 
 
 # ==================== 会话管理 ====================

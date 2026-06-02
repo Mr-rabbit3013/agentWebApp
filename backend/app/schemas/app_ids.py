@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Optional
 
 from pydantic import BaseModel, Field
 
@@ -20,7 +21,7 @@ class AppIdRuleCreate(BaseModel):
 
 
 class AppIdRuleUpdate(BaseModel):
-    app_id: str | None = None
-    name: str | None = None
-    description: str | None = None
-    test_rules: list[str] | None = None
+    app_id: Optional[str] = None
+    name: Optional[str] = None
+    description: Optional[str] = None
+    test_rules: Optional[list[str]] = None

@@ -1,3 +1,6 @@
+from __future__ import annotations
+from typing import Optional
+
 from sqlalchemy import select
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,7 +12,7 @@ from app.schemas.documents import Document, DocumentsResponse
 router = APIRouter(prefix="/documents", tags=["documents"])
 
 
-def _to_schema(obj, linked_rules: list[str] | None = None) -> Document:
+def _to_schema(obj, linked_rules: Optional[list[str]] = None) -> Document:
     return Document(
         id=obj.id,
         name=obj.filename,

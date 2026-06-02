@@ -62,3 +62,14 @@ async def delete_rule(rule_id: str, db: AsyncSession = Depends(get_db)):
     ok = await svc.delete(rule_id)
     if not ok:
         raise HTTPException(status_code=404, detail="规则不存在")
+
+
+@router.get("/by-app/{app_id}", response_model=list[GameRuleSchema])
+async def list_rules_by_app(
+    app_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """为测试大厅返回该 AppID 关联的完整规则（含 content markdown）"""
+    svc = GameRuleService(db)
+    rules = await svc.list_by_app(app_id)
+    return [_to_schema(r) for r in rules]

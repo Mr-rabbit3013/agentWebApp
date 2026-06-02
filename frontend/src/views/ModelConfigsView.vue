@@ -17,7 +17,7 @@ const form = reactive({
   base_url: '',
   organization: '',
   temperature: 0.7,
-  max_tokens: 4096,
+  max_tokens: 128000,
   top_p: 1,
   frequency_penalty: 0,
   presence_penalty: 0,
@@ -150,7 +150,7 @@ async function handleNew() {
   form.base_url = ''
   form.organization = ''
   form.temperature = 0.7
-  form.max_tokens = 4096
+  form.max_tokens = 128000
   form.top_p = 1
   form.frequency_penalty = 0
   form.presence_penalty = 0
