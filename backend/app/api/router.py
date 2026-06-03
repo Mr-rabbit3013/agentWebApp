@@ -10,6 +10,9 @@ from app.api.v1 import (
     chat,
     rule_pool,
     model_configs,
+    devices,
+    card_types,
+    test_cases,
 )
 
 api_router = APIRouter(prefix="/api/v1")
@@ -23,3 +26,6 @@ api_router.include_router(game_rules.router, tags=["game-rules"])
 api_router.include_router(chat.router, tags=["chat"])
 api_router.include_router(rule_pool.router, tags=["rule-pool"])
 api_router.include_router(model_configs.router, tags=["model-configs"])
+api_router.include_router(devices.router, tags=["devices"])
+api_router.include_router(card_types.router, tags=["card-types"])
+api_router.include_router(test_cases.router, tags=["test-cases"])

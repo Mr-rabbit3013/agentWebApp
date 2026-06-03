@@ -17,6 +17,10 @@ export function fetchGameRules(keyword?: string) {
   return http.get<GameRule[]>('/game-rules', { params: keyword ? { keyword } : {} })
 }
 
+export function fetchRulesByApp(appId: string) {
+  return http.get<GameRule[]>(`/game-rules/by-app/${appId}`)
+}
+
 export function createGameRule(data: Omit<GameRule, 'id' | 'app_id' | 'created_at' | 'updated_at'>) {
   return http.post<GameRule>('/game-rules', data)
 }

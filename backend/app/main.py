@@ -7,8 +7,10 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
 from app.core.config import settings
-from app.core.database import engine
+from app.core.database import AsyncSessionLocal, engine
 from app.models import Base
+from app.services.device_service import DeviceService
+from app.services.device_ws_manager import device_ws_manager
 
 
 @asynccontextmanager
@@ -16,7 +18,31 @@ async def lifespan(app: FastAPI):
     # 启动时自动建表
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+    # 启动时重连已注册设备，拉齐 RPA work 服务
+    if settings.device_reconnect_on_startup:
+        import asyncio
+
+        async def _on_status(device_id: str, status: str, error: str = "") -> None:
+            async with AsyncSessionLocal() as session:
+                await DeviceService(session).update_status(device_id, status, error)
+
+        def _status_cb(device_id: str, status: str, error: str) -> None:
+            asyncio.create_task(_on_status(device_id, status, error))
+
+        async with AsyncSessionLocal() as db:
+            svc = DeviceService(db)
+            for dev in await svc.list_all():
+                await device_ws_manager.connect(
+                    device_id=dev.device_id,
+                    ws_url=dev.ws_url,
+                    target_id=dev.target_id or "",
+                    on_status_change=_status_cb,
+                )
+
     yield
+
+    await device_ws_manager.shutdown_all()
     await engine.dispose()
 
 

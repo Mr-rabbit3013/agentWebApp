@@ -1,28 +1,380 @@
 <script setup lang="ts">
-import { nextTick, onMounted, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Upload, Document, Refresh, Promotion, Close,
   Collection, ArrowDown, ArrowUp, InfoFilled,
+  DataAnalysis, RefreshRight, Download,
 } from '@element-plus/icons-vue'
+import { marked } from 'marked'
 import { fetchAppIdRules, type AppIdRule } from '@/api/appIds'
 import { fetchDocuments, uploadDocumentFile, deleteDocument, type Document as AppDocument } from '@/api/documents'
-import { fetchSessions, fetchRecords, streamChat, streamGenerateCases, type ChatRecord } from '@/api/chat'
+import { fetchRulesByApp, type GameRule } from '@/api/gameRules'
+import {
+  fetchSessions, fetchRecords, streamChat, streamGenerateCases, streamGenerateScenario,
+  importTestCases, type ChatRecord,
+} from '@/api/chat'
+import {
+  fetchTestCasesByApp,
+  fetchTestCaseDetail,
+  createTestScenario,
+  deleteTestCase,
+  fetchTestReport,
+  batchResetScenariosForRerun,
+  getTestReportCsvDownloadUrl,
+  getTestReportJsonDownloadUrl,
+  type AppTestCase,
+  type TestCaseDetail,
+  type TestReport,
+} from '@/api/testCases'
+import {
+  fetchCardTypeSummary,
+  fetchCardTypeItems,
+  type CardTypeSummary,
+  type CardTypeItem,
+} from '@/api/cardTypes'
 
 const apps = ref<AppIdRule[]>([])
 const selectedAppId = ref('')
 const selectedApp = ref<AppIdRule | null>(null)
 const appDocuments = ref<AppDocument[]>([])
+const appTestCases = ref<AppTestCase[]>([])
 const docsLoading = ref(false)
+const casesLoading = ref(false)
+const appGameRules = ref<GameRule[]>([])
+const rulesLoading = ref(false)
+const resourceRulesDocsTab = ref<'rules' | 'docs'>('rules')
+
+const cardTypeList = ref<CardTypeSummary[]>([])
+const cardTypesLoading = ref(false)
+
+// ---- 牌型详情弹框 ----
+const cardTypeDetailVisible = ref(false)
+const cardTypeDetailMeta = ref<CardTypeSummary | null>(null)
+const cardTypeDetailItems = ref<CardTypeItem[]>([])
+const cardTypeDetailLoading = ref(false)
+const cardTypeDetailTotal = ref(0)
+const cardTypeDetailPage = ref(1)
+const cardTypeDetailPageSize = ref(50)
+const cardTypeDetailMinorSize = ref<number | undefined>(undefined)
+const cardTypeDetailMinorSizes = ref<number[]>([])
+const cardTypePlayedFilter = ref<'all' | 'played' | 'unplayed'>('all')
+
+/** 牌型组合「是否出过」本地记录：appId -> cardType -> itemId -> boolean */
+const CARD_PLAYED_STORAGE = 'agent_card_type_played'
+
+type PlayedStore = Record<string, Record<string, Record<string, boolean>>>
+
+function readPlayedStore(): PlayedStore {
+  try {
+    const raw = localStorage.getItem(CARD_PLAYED_STORAGE)
+    return raw ? (JSON.parse(raw) as PlayedStore) : {}
+  } catch {
+    return {}
+  }
+}
+
+function writePlayedStore(store: PlayedStore) {
+  localStorage.setItem(CARD_PLAYED_STORAGE, JSON.stringify(store))
+}
+
+function isItemPlayed(cardType: string, itemId: number): boolean {
+  const appId = selectedAppId.value
+  if (!appId) return false
+  const store = readPlayedStore()
+  return !!store[appId]?.[cardType]?.[String(itemId)]
+}
+
+function setItemPlayed(cardType: string, itemId: number, played: boolean) {
+  const appId = selectedAppId.value
+  if (!appId) return
+  const store = readPlayedStore()
+  if (!store[appId]) store[appId] = {}
+  if (!store[appId][cardType]) store[appId][cardType] = {}
+  if (played) {
+    store[appId][cardType][String(itemId)] = true
+  } else {
+    delete store[appId][cardType][String(itemId)]
+  }
+  writePlayedStore(store)
+  playedRevision.value += 1
+  refreshCardTypePlayedCounts()
+}
+
+function countPlayedInType(cardType: string): number {
+  const appId = selectedAppId.value
+  if (!appId) return 0
+  const bucket = readPlayedStore()[appId]?.[cardType]
+  return bucket ? Object.keys(bucket).length : 0
+}
+
+const cardTypePlayedCounts = ref<Record<string, number>>({})
+const playedRevision = ref(0)
+
+function refreshCardTypePlayedCounts() {
+  const next: Record<string, number> = {}
+  for (const ct of cardTypeList.value) {
+    next[ct.type] = countPlayedInType(ct.type)
+  }
+  cardTypePlayedCounts.value = next
+}
+
+const cardTypeDetailItemsDisplay = computed(() => {
+  void playedRevision.value
+  let rows = cardTypeDetailItems.value.map((row) => ({
+    ...row,
+    played: isItemPlayed(row.type, row.id),
+  }))
+  if (cardTypePlayedFilter.value === 'played') {
+    rows = rows.filter((r) => r.played)
+  } else if (cardTypePlayedFilter.value === 'unplayed') {
+    rows = rows.filter((r) => !r.played)
+  }
+  return rows
+})
+
+function toggleItemPlayed(row: CardTypeItem & { played?: boolean }, played: boolean) {
+  setItemPlayed(row.type, row.id, played)
+}
+
+const MINOR_SIZE_LABELS: Record<number, string> = {
+  0: '不带牌',
+  1: '带单张',
+  2: '带对子',
+  3: '带三张',
+  4: '带四张',
+  5: '带五张',
+  6: '带六张',
+  8: '带八张',
+}
+
+function minorSizeLabel(size: number): string {
+  return MINOR_SIZE_LABELS[size] ?? `minor_size=${size}`
+}
+
+async function loadCardTypeSummary() {
+  cardTypesLoading.value = true
+  try {
+    const { data } = await fetchCardTypeSummary()
+    cardTypeList.value = Array.isArray(data) ? data : []
+    refreshCardTypePlayedCounts()
+  } catch {
+    cardTypeList.value = []
+  } finally {
+    cardTypesLoading.value = false
+  }
+}
+
+async function loadCardTypeDetail() {
+  if (!cardTypeDetailMeta.value) return
+  cardTypeDetailLoading.value = true
+  try {
+    const params: { page: number; page_size: number; minor_size?: number } = {
+      page: cardTypeDetailPage.value,
+      page_size: cardTypeDetailPageSize.value,
+    }
+    if (cardTypeDetailMinorSize.value !== undefined) {
+      params.minor_size = cardTypeDetailMinorSize.value
+    }
+    const { data } = await fetchCardTypeItems(cardTypeDetailMeta.value.type, params)
+    cardTypeDetailItems.value = data.items || []
+    cardTypeDetailTotal.value = data.total
+    cardTypeDetailMinorSizes.value = data.minor_sizes || []
+  } catch {
+    cardTypeDetailItems.value = []
+    cardTypeDetailTotal.value = 0
+    ElMessage.warning('加载牌型列表失败')
+  } finally {
+    cardTypeDetailLoading.value = false
+  }
+}
+
+function openCardTypeDetail(ct: CardTypeSummary) {
+  cardTypeDetailMeta.value = ct
+  cardTypeDetailPage.value = 1
+  cardTypeDetailMinorSize.value = undefined
+  cardTypePlayedFilter.value = 'all'
+  cardTypeDetailVisible.value = true
+  loadCardTypeDetail()
+}
+
+function onCardTypePageChange(page: number) {
+  cardTypeDetailPage.value = page
+  loadCardTypeDetail()
+}
+
+function onCardTypePageSizeChange(size: number) {
+  cardTypeDetailPageSize.value = size
+  cardTypeDetailPage.value = 1
+  loadCardTypeDetail()
+}
+
+function onCardTypeMinorSizeChange(size: number | null | undefined) {
+  cardTypeDetailMinorSize.value = size ?? undefined
+  cardTypeDetailPage.value = 1
+  loadCardTypeDetail()
+}
+
+// ---- 规则详情弹框 ----
+const ruleDetailVisible = ref(false)
+const ruleDetailRule = ref<GameRule | null>(null)
+const ruleDetailHtml = computed(() => {
+  if (!ruleDetailRule.value) return ''
+  return marked(ruleDetailRule.value.content || '（无内容）')
+})
+
+function openRuleDetail(rule: GameRule) {
+  ruleDetailRule.value = rule
+  ruleDetailVisible.value = true
+}
+
+async function loadTestCases() {
+  if (!selectedAppId.value) {
+    appTestCases.value = []
+    return
+  }
+  casesLoading.value = true
+  try {
+    const { data } = await fetchTestCasesByApp(selectedAppId.value)
+    appTestCases.value = Array.isArray(data) ? data.map(normalizeTestCase) : []
+  } catch {
+    appTestCases.value = []
+  } finally {
+    casesLoading.value = false
+  }
+}
 
 async function loadAppResources() {
-  if (!selectedAppId.value) { appDocuments.value = []; return }
+  if (!selectedAppId.value) {
+    appDocuments.value = []
+    appGameRules.value = []
+    appTestCases.value = []
+    return
+  }
   docsLoading.value = true
+  rulesLoading.value = true
+  casesLoading.value = true
   try {
-    const { data } = await fetchDocuments(selectedAppId.value)
-    appDocuments.value = data.documents || []
-  } catch { appDocuments.value = [] }
-  finally { docsLoading.value = false }
+    const [docsRes, rulesRes, casesRes] = await Promise.all([
+      fetchDocuments(selectedAppId.value),
+      fetchRulesByApp(selectedAppId.value),
+      fetchTestCasesByApp(selectedAppId.value),
+    ])
+    appDocuments.value = docsRes.data.documents || []
+    appGameRules.value = Array.isArray(rulesRes.data) ? rulesRes.data : []
+    appTestCases.value = Array.isArray(casesRes.data) ? casesRes.data.map(normalizeTestCase) : []
+  } catch {
+    appDocuments.value = []
+    appGameRules.value = []
+    appTestCases.value = []
+  } finally {
+    docsLoading.value = false
+    rulesLoading.value = false
+    casesLoading.value = false
+  }
+}
+
+async function removeTestCase(caseId: string) {
+  try {
+    await deleteTestCase(caseId)
+    appTestCases.value = appTestCases.value.filter((c) => c.id !== caseId)
+    ElMessage.success('已删除测试用例')
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '删除失败')
+  }
+}
+
+const CASE_STATUS_LABEL: Record<string, string> = {
+  pending: '待执行',
+  ready: '已编排',
+  running: '执行中',
+  pass: '通过',
+  fail: '失败',
+}
+
+function caseStatusLabel(status: string) {
+  return CASE_STATUS_LABEL[status] || status
+}
+
+function normalizeTestCase(c: AppTestCase): AppTestCase {
+  return { ...c, scenario_count: c.scenario_count ?? 0 }
+}
+
+function testCaseRowClasses(tc: AppTestCase) {
+  const tested = tc.status === 'pass' || tc.status === 'fail' || tc.status === 'running'
+  const hasScenarios = (tc.scenario_count ?? 0) > 0
+  return {
+    'test-case-row--selected': selectedScenarioCaseId.value === tc.id || testCaseDetail.value?.id === tc.id,
+    'test-case-row--tested': tested,
+    'test-case-row--pass': tc.status === 'pass',
+    'test-case-row--fail': tc.status === 'fail',
+    'test-case-row--running': tc.status === 'running',
+    'test-case-row--has-scenarios': hasScenarios,
+    'test-case-row--ready': tc.status === 'ready' || (hasScenarios && !tested),
+  }
+}
+
+// ---- 批量：报表 / 清空重跑 ----
+const reportDialogVisible = ref(false)
+const reportLoading = ref(false)
+const testReport = ref<TestReport | null>(null)
+const batchResetLoading = ref(false)
+
+async function openTestReport() {
+  if (!selectedAppId.value) {
+    ElMessage.warning('请先选择测试应用')
+    return
+  }
+  reportLoading.value = true
+  reportDialogVisible.value = true
+  testReport.value = null
+  try {
+    const { data } = await fetchTestReport(selectedAppId.value)
+    testReport.value = data
+  } catch (e: any) {
+    reportDialogVisible.value = false
+    ElMessage.error(e?.response?.data?.detail || '生成报表失败')
+  } finally {
+    reportLoading.value = false
+  }
+}
+
+function downloadReportCsv() {
+  if (!selectedAppId.value) return
+  window.open(getTestReportCsvDownloadUrl(selectedAppId.value), '_blank')
+}
+
+function downloadReportJson() {
+  if (!selectedAppId.value) return
+  window.open(getTestReportJsonDownloadUrl(selectedAppId.value), '_blank')
+}
+
+async function confirmBatchResetForRerun() {
+  if (!selectedAppId.value) {
+    ElMessage.warning('请先选择测试应用')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      '将清空当前应用下所有测试用例的历史对局场景，并把用例状态重置为「待执行」。测试用例本身不会删除，便于重新生成场景后整批重跑。确定继续？',
+      '清空场景并重跑',
+      { type: 'warning', confirmButtonText: '确定清空', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  batchResetLoading.value = true
+  try {
+    const { data } = await batchResetScenariosForRerun(selectedAppId.value)
+    ElMessage.success(data.message || `已清空 ${data.deleted_scenarios} 个场景，重置 ${data.reset_cases} 条用例`)
+    testCaseDetailVisible.value = false
+    testCaseDetail.value = null
+    await loadAppResources()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '清空失败')
+  } finally {
+    batchResetLoading.value = false
+  }
 }
 
 async function loadApps() {
@@ -35,9 +387,13 @@ async function loadApps() {
   } catch { ElMessage.warning('加载应用列表失败') }
 }
 
-onMounted(() => loadApps())
+onMounted(() => {
+  loadApps()
+  loadCardTypeSummary()
+})
 
 watch(selectedAppId, async (id) => {
+  refreshCardTypePlayedCounts()
   if (!id) return
   try { const { data } = await fetchAppIdRules(); apps.value = data } catch {}
   selectedApp.value = apps.value.find((a) => a.id === id) || null
@@ -289,44 +645,45 @@ async function removeDocument(docId: string) {
 // ---- 测试用例生成 ----
 const caseDialogVisible = ref(false)
 const caseGenerating = ref(false)
-const caseThinking = ref('')
-const caseContent = ref('')
-const caseThinkCollapsed = ref(false)
+const caseActive = ref('')
+const caseFollow = ref('')
+const caseSpecial = ref('')
 const caseAbort = ref<AbortController | null>(null)
+const caseHint = ref('')
+const caseSelectedKeys = ref<Set<string>>(new Set())
+const caseImporting = ref(false)
 
 function openCaseDialog() {
   caseGenerating.value = false
-  caseThinking.value = ''
-  caseContent.value = ''
-  caseThinkCollapsed.value = false
+  caseActive.value = ''
+  caseFollow.value = ''
+  caseSpecial.value = ''
+  caseHint.value = ''
+  caseSelectedKeys.value = new Set()
   caseDialogVisible.value = true
-  startGenerateCases()
 }
 
 function startGenerateCases() {
   if (!selectedAppId.value) return
   caseGenerating.value = true
-  caseThinking.value = ''
-  caseContent.value = ''
-  caseThinkCollapsed.value = false
+  caseActive.value = ''
+  caseFollow.value = ''
+  caseSpecial.value = ''
+  caseSelectedKeys.value = new Set()
 
   const abortCtrl = streamGenerateCases(
-    { app_id: selectedAppId.value, content: '生成斗地主出牌测试用例' },
-    (token) => {
-      caseThinking.value += token
-    },
-    (token) => {
-      caseContent.value += token
-      caseThinkCollapsed.value = true
-    },
+    { app_id: selectedAppId.value, content: '生成斗地主出牌测试用例', hint: caseHint.value },
+    (token) => caseActive.value += token,
+    (token) => caseFollow.value += token,
+    (token) => caseSpecial.value += token,
     () => {
       caseGenerating.value = false
-      caseThinkCollapsed.value = true
       caseAbort.value = null
+      // 默认全选
+      autoSelectAll()
     },
     (err) => {
       caseGenerating.value = false
-      caseThinkCollapsed.value = true
       caseAbort.value = null
       ElMessage.error(err)
     },
@@ -334,10 +691,576 @@ function startGenerateCases() {
   caseAbort.value = abortCtrl
 }
 
+function autoSelectAll() {
+  const keys = new Set<string>()
+  for (const tab of ['active', 'follow', 'special'] as const) {
+    const data = tab === 'active' ? computedActiveData.value : tab === 'follow' ? computedFollowData.value : computedSpecialData.value
+    data.rows.forEach((row, i) => keys.add(`${tab}_${i}`))
+  }
+  caseSelectedKeys.value = keys
+}
+
+function toggleSelectAll() {
+  const allKeys = new Set<string>()
+  for (const tab of ['active', 'follow', 'special'] as const) {
+    const data = tab === 'active' ? computedActiveData.value : tab === 'follow' ? computedFollowData.value : computedSpecialData.value
+    data.rows.forEach((row, i) => allKeys.add(`${tab}_${i}`))
+  }
+  if (caseSelectedKeys.value.size === allKeys.size) {
+    caseSelectedKeys.value = new Set()
+  } else {
+    caseSelectedKeys.value = allKeys
+  }
+}
+
+function toggleRow(tab: string, idx: number) {
+  const key = `${tab}_${idx}`
+  const next = new Set(caseSelectedKeys.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  caseSelectedKeys.value = next
+}
+
+function isRowSelected(tab: string, idx: number) {
+  return caseSelectedKeys.value.has(`${tab}_${idx}`)
+}
+
+function allSelected() {
+  let total = 0
+  for (const tab of ['active', 'follow', 'special'] as const) {
+    const d = tab === 'active' ? computedActiveData.value : tab === 'follow' ? computedFollowData.value : computedSpecialData.value
+    total += d.rows.length
+  }
+  return total > 0 && caseSelectedKeys.value.size === total
+}
+
+async function importSelected() {
+  if (!selectedAppId.value || caseSelectedKeys.value.size === 0) return
+  caseImporting.value = true
+  try {
+    const items: Record<string, any>[] = []
+    for (const tab of ['active', 'follow', 'special'] as const) {
+      const d = tab === 'active' ? computedActiveData.value : tab === 'follow' ? computedFollowData.value : computedSpecialData.value
+      d.rows.forEach((row, i) => {
+        if (caseSelectedKeys.value.has(`${tab}_${i}`)) {
+          const tabLabel = tab === 'active' ? '主打出牌' : tab === 'follow' ? '跟牌对抗' : '特殊牌型'
+          items.push({
+            title: row.scenario ? `[${tabLabel}] ${row.scenario}` : `[${tabLabel}] 测试用例 #${row.index}`,
+            scenario: row.scenario,
+            tab: tabLabel,
+            prompt: [row.example, row.inputData].filter(Boolean).join(' | '),
+            expected: row.expectedOutput,
+            tags: [tabLabel, row.cardType].filter(Boolean),
+          })
+        }
+      })
+    }
+    const res = await importTestCases(selectedAppId.value, items)
+    ElMessage.success(`成功导入 ${res.data.imported} 条测试用例`)
+    caseSelectedKeys.value = new Set()
+    await loadTestCases()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || e?.message || '导入失败')
+  } finally {
+    caseImporting.value = false
+  }
+}
+
 function stopCaseGenerate() {
   caseAbort.value?.abort()
   caseGenerating.value = false
   caseAbort.value = null
+}
+
+// ---- 测试场景生成（多用例 × 五变体全并行，完成后汇总展示）----
+const SCENARIO_VARIANT_ORDER = [
+  { id: 'standard', label: '标准场景' },
+  { id: 'alternative', label: '备选场景' },
+  { id: 'opponent', label: '对手施压' },
+  { id: 'boundary', label: '边界场景' },
+  { id: 'compound', label: '复合场景' },
+] as const
+
+const MAX_SCENARIO_CASES = 3
+
+const scenarioDialogVisible = ref(false)
+const scenarioGenerating = ref(false)
+const scenarioResultsReady = ref(false)
+const scenarioOutputsByCase = ref<Record<string, Record<string, string>>>({})
+const scenarioHint = ref('')
+const scenarioAbort = ref<AbortController | null>(null)
+const selectedScenarioCaseId = ref('')
+const scenarioSelectedCaseIds = ref<string[]>([])
+const scenarioActiveCaseId = ref('')
+const scenarioActiveVariant = ref('standard')
+const scenarioResultTab = ref<'timeline' | 'json'>('timeline')
+const scenarioSelectedStepId = ref('')
+const scenarioSavingAll = ref(false)
+const scenarioProgress = ref({ completed: 0, total: 0 })
+
+const scenarioAvailableChecked = ref<Set<string>>(new Set())
+const scenarioChosenChecked = ref<Set<string>>(new Set())
+
+const scenarioAvailableCases = computed(() =>
+  appTestCases.value.filter((c) => !scenarioSelectedCaseIds.value.includes(c.id)),
+)
+
+const scenarioChosenCases = computed(() =>
+  scenarioSelectedCaseIds.value
+    .map((id) => appTestCases.value.find((c) => c.id === id))
+    .filter((c): c is AppTestCase => !!c),
+)
+
+function scenarioCaseDisplayLabel(tc: AppTestCase) {
+  return `${tc.id} - ${tc.title}`
+}
+
+function updateScenarioCheckSet(target: 'available' | 'chosen', next: Set<string>) {
+  if (target === 'available') scenarioAvailableChecked.value = next
+  else scenarioChosenChecked.value = next
+}
+
+function toggleScenarioListCheck(target: 'available' | 'chosen', caseId: string) {
+  const current = target === 'available' ? scenarioAvailableChecked.value : scenarioChosenChecked.value
+  const next = new Set(current)
+  if (next.has(caseId)) next.delete(caseId)
+  else next.add(caseId)
+  updateScenarioCheckSet(target, next)
+}
+
+function selectAllScenarioList(target: 'available' | 'chosen') {
+  const list = target === 'available' ? scenarioAvailableCases.value : scenarioChosenCases.value
+  updateScenarioCheckSet(target, new Set(list.map((c) => c.id)))
+}
+
+function invertScenarioListCheck(target: 'available' | 'chosen') {
+  const list = target === 'available' ? scenarioAvailableCases.value : scenarioChosenCases.value
+  const current = target === 'available' ? scenarioAvailableChecked.value : scenarioChosenChecked.value
+  const next = new Set<string>()
+  for (const c of list) {
+    if (!current.has(c.id)) next.add(c.id)
+  }
+  updateScenarioCheckSet(target, next)
+}
+
+function clearScenarioListCheck(target: 'available' | 'chosen') {
+  updateScenarioCheckSet(target, new Set())
+}
+
+function isScenarioListChecked(target: 'available' | 'chosen', caseId: string) {
+  const current = target === 'available' ? scenarioAvailableChecked.value : scenarioChosenChecked.value
+  return current.has(caseId)
+}
+
+const activeScenarioCase = computed(() =>
+  scenarioChosenCases.value.find((c) => c.id === scenarioActiveCaseId.value) || null,
+)
+
+function parseScenarioFromRaw(raw: string): Record<string, unknown> | null {
+  const t = raw.trim()
+  const start = t.indexOf('{')
+  const end = t.lastIndexOf('}')
+  if (start < 0 || end <= start) return null
+  try {
+    return JSON.parse(t.slice(start, end + 1)) as Record<string, unknown>
+  } catch {
+    return null
+  }
+}
+
+function formatScenarioRawJson(raw: string): string {
+  const parsed = parseScenarioFromRaw(raw)
+  if (parsed) return JSON.stringify(parsed, null, 2)
+  return raw
+}
+
+interface ScenarioTimelineStep {
+  id: string
+  step: number
+  source: 'play_sequence' | 'robot_script'
+  actor?: string
+  action?: string
+  command?: string
+  cards: string
+  card_type?: string
+  minor_size?: number
+  purpose?: string
+  note?: string
+  expected_result?: string
+  raw: Record<string, unknown>
+}
+
+function buildScenarioTimeline(scenario: Record<string, unknown>): ScenarioTimelineStep[] {
+  const items: ScenarioTimelineStep[] = []
+  const ps = scenario.play_sequence
+  if (Array.isArray(ps)) {
+    for (const row of ps) {
+      if (!row || typeof row !== 'object') continue
+      const r = row as Record<string, unknown>
+      items.push({
+        id: `ps-${r.step ?? items.length}`,
+        step: Number(r.step) || 0,
+        source: 'play_sequence',
+        actor: r.actor != null ? String(r.actor) : undefined,
+        action: r.action != null ? String(r.action) : undefined,
+        cards: String(r.cards ?? ''),
+        card_type: r.card_type != null ? String(r.card_type) : undefined,
+        minor_size: typeof r.minor_size === 'number' ? r.minor_size : undefined,
+        purpose: r.purpose != null ? String(r.purpose) : undefined,
+        expected_result: r.expected_result != null ? String(r.expected_result) : undefined,
+        raw: r,
+      })
+    }
+  }
+  const rs = scenario.robot_script
+  if (Array.isArray(rs)) {
+    for (const row of rs) {
+      if (!row || typeof row !== 'object') continue
+      const r = row as Record<string, unknown>
+      items.push({
+        id: `rs-${r.step ?? items.length}`,
+        step: Number(r.step) || 0,
+        source: 'robot_script',
+        command: r.command != null ? String(r.command) : undefined,
+        cards: String(r.cards ?? ''),
+        card_type: r.card_type != null ? String(r.card_type) : undefined,
+        minor_size: typeof r.minor_size === 'number' ? r.minor_size : undefined,
+        note: r.note != null ? String(r.note) : undefined,
+        raw: r,
+      })
+    }
+  }
+  return items.sort((a, b) => a.step - b.step || (a.source === 'play_sequence' ? -1 : 1))
+}
+
+const scenarioParsedList = computed(() => {
+  const byVariant = scenarioOutputsByCase.value[scenarioActiveCaseId.value] || {}
+  return SCENARIO_VARIANT_ORDER.map((v) => {
+    const raw = byVariant[v.id] || ''
+    const parsed = parseScenarioFromRaw(raw)
+    return {
+      id: v.id,
+      label: v.label,
+      raw,
+      parsed,
+      title: parsed ? String(parsed.scenario_title || v.label) : v.label,
+      ok: !!parsed,
+    }
+  })
+})
+
+const scenarioParsedCount = computed(() => scenarioParsedList.value.filter((x) => x.ok).length)
+
+const scenarioTotalParsedCount = computed(() => {
+  let n = 0
+  for (const cid of scenarioSelectedCaseIds.value) {
+    const byVariant = scenarioOutputsByCase.value[cid] || {}
+    for (const v of SCENARIO_VARIANT_ORDER) {
+      if (parseScenarioFromRaw(byVariant[v.id] || '')) n += 1
+    }
+  }
+  return n
+})
+
+const scenarioTotalExpected = computed(
+  () => scenarioSelectedCaseIds.value.length * SCENARIO_VARIANT_ORDER.length,
+)
+
+const activeScenarioEntry = computed(() =>
+  scenarioParsedList.value.find((x) => x.id === scenarioActiveVariant.value) || null,
+)
+
+const activeScenarioParsed = computed(() => activeScenarioEntry.value?.parsed || null)
+
+const activeScenarioTimeline = computed(() => {
+  if (!activeScenarioParsed.value) return []
+  return buildScenarioTimeline(activeScenarioParsed.value)
+})
+
+const activeScenarioStepDetail = computed(() =>
+  activeScenarioTimeline.value.find((s) => s.id === scenarioSelectedStepId.value) || null,
+)
+
+const activeScenarioJsonFormatted = computed(() => {
+  const byVariant = scenarioOutputsByCase.value[scenarioActiveCaseId.value] || {}
+  const raw = byVariant[scenarioActiveVariant.value] || ''
+  return formatScenarioRawJson(raw)
+})
+
+/** @deprecated 单场景兼容 */
+const scenarioParsed = computed(() => activeScenarioParsed.value)
+
+function openScenarioDialog() {
+  scenarioGenerating.value = false
+  scenarioResultsReady.value = false
+  scenarioOutputsByCase.value = {}
+  scenarioHint.value = ''
+  scenarioActiveVariant.value = 'standard'
+  scenarioResultTab.value = 'timeline'
+  scenarioSelectedStepId.value = ''
+  scenarioProgress.value = { completed: 0, total: 0 }
+  scenarioAvailableChecked.value = new Set()
+  scenarioChosenChecked.value = new Set()
+  if (selectedScenarioCaseId.value && !scenarioSelectedCaseIds.value.includes(selectedScenarioCaseId.value)) {
+    scenarioSelectedCaseIds.value = [selectedScenarioCaseId.value]
+  }
+  scenarioActiveCaseId.value = scenarioSelectedCaseIds.value[0] || ''
+  scenarioDialogVisible.value = true
+}
+
+function addSelectedCasesToChosen() {
+  const ids = [...scenarioAvailableChecked.value]
+  if (!ids.length) {
+    ElMessage.warning('请先在左侧勾选要添加的用例')
+    return
+  }
+  const next = [...scenarioSelectedCaseIds.value]
+  let added = 0
+  for (const id of ids) {
+    if (next.length >= MAX_SCENARIO_CASES) break
+    if (!next.includes(id)) {
+      next.push(id)
+      added += 1
+    }
+  }
+  if (added === 0 && next.length >= MAX_SCENARIO_CASES) {
+    ElMessage.warning(`最多选择 ${MAX_SCENARIO_CASES} 条测试用例`)
+    return
+  }
+  scenarioSelectedCaseIds.value = next
+  scenarioAvailableChecked.value = new Set()
+  if (!scenarioActiveCaseId.value && next[0]) scenarioActiveCaseId.value = next[0]
+  if (ids.length > added && next.length >= MAX_SCENARIO_CASES) {
+    ElMessage.warning(`最多 ${MAX_SCENARIO_CASES} 条，本次添加 ${added} 条`)
+  }
+}
+
+function removeSelectedCasesFromChosen() {
+  const ids = [...scenarioChosenChecked.value]
+  if (!ids.length) {
+    ElMessage.warning('请先在右侧勾选要移除的用例')
+    return
+  }
+  scenarioSelectedCaseIds.value = scenarioSelectedCaseIds.value.filter((id) => !ids.includes(id))
+  scenarioChosenChecked.value = new Set()
+  if (scenarioActiveCaseId.value && ids.includes(scenarioActiveCaseId.value)) {
+    scenarioActiveCaseId.value = scenarioSelectedCaseIds.value[0] || ''
+  }
+}
+
+function selectScenarioActiveCase(caseId: string) {
+  scenarioActiveCaseId.value = caseId
+  scenarioActiveVariant.value = 'standard'
+  scenarioSelectedStepId.value = ''
+}
+
+function selectScenarioVariant(variantId: string) {
+  scenarioActiveVariant.value = variantId
+  scenarioSelectedStepId.value = ''
+}
+
+function selectTimelineStep(stepId: string) {
+  scenarioSelectedStepId.value = scenarioSelectedStepId.value === stepId ? '' : stepId
+}
+
+function timelineStepLabel(step: ScenarioTimelineStep): string {
+  if (step.source === 'robot_script') {
+    return `机器人 · ${step.command || '指令'}`
+  }
+  const who = step.actor === 'robot' ? '机器人' : step.actor === 'opponent' ? '对手' : step.actor || '出牌'
+  return `${who} · ${step.action || 'play'}`
+}
+
+// ---- 测试用例详情 ----
+const testCaseDetailVisible = ref(false)
+const testCaseDetailLoading = ref(false)
+const testCaseDetail = ref<TestCaseDetail | null>(null)
+const testCaseDetailActiveTab = ref('info')
+const expandedScenarioIds = ref<string[]>([])
+
+async function loadTestCaseDetail(caseId: string) {
+  testCaseDetailLoading.value = true
+  try {
+    const { data } = await fetchTestCaseDetail(caseId)
+    testCaseDetail.value = data
+    selectedScenarioCaseId.value = caseId
+    if (data.scenarios?.length) {
+      expandedScenarioIds.value = [data.scenarios[0].id]
+    } else {
+      expandedScenarioIds.value = []
+    }
+  } catch (e: any) {
+    testCaseDetail.value = null
+    ElMessage.error(e?.response?.data?.detail || '加载用例详情失败')
+  } finally {
+    testCaseDetailLoading.value = false
+  }
+}
+
+async function openTestCaseDetail(caseId: string) {
+  testCaseDetailActiveTab.value = 'info'
+  testCaseDetailVisible.value = true
+  await loadTestCaseDetail(caseId)
+}
+
+function openScenarioFromDetail() {
+  if (!testCaseDetail.value) return
+  selectedScenarioCaseId.value = testCaseDetail.value.id
+  scenarioSelectedCaseIds.value = [testCaseDetail.value.id]
+  scenarioActiveCaseId.value = testCaseDetail.value.id
+  scenarioDialogVisible.value = true
+}
+
+async function saveOneScenario(
+  caseId: string,
+  parsed: Record<string, unknown>,
+  titleSuffix = '',
+) {
+  if (!selectedAppId.value || !caseId) return
+  const baseTitle = String(parsed.scenario_title || '测试场景')
+  await createTestScenario(caseId, {
+    app_id: selectedAppId.value,
+    test_case_id: caseId,
+    scenario_json: parsed,
+    title: titleSuffix ? `${baseTitle} (${titleSuffix})` : baseTitle,
+    summary: String(parsed.scenario_summary || ''),
+  })
+}
+
+async function saveScenarioToHistory() {
+  if (!activeScenarioParsed.value || !scenarioActiveCaseId.value) return
+  try {
+    await saveOneScenario(scenarioActiveCaseId.value, activeScenarioParsed.value, scenarioActiveVariant.value)
+    ElMessage.success('当前场景已保存')
+    await loadTestCases()
+    if (testCaseDetailVisible.value && testCaseDetail.value?.id === scenarioActiveCaseId.value) {
+      await loadTestCaseDetail(scenarioActiveCaseId.value)
+      testCaseDetailActiveTab.value = 'scenarios'
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '保存场景失败')
+  }
+}
+
+async function saveAllScenariosToHistory() {
+  const tasks: Array<{ caseId: string; parsed: Record<string, unknown>; label: string }> = []
+  for (const cid of scenarioSelectedCaseIds.value) {
+    const byVariant = scenarioOutputsByCase.value[cid] || {}
+    for (const v of SCENARIO_VARIANT_ORDER) {
+      const parsed = parseScenarioFromRaw(byVariant[v.id] || '')
+      if (parsed) tasks.push({ caseId: cid, parsed, label: v.label })
+    }
+  }
+  if (!tasks.length) {
+    ElMessage.warning('没有可保存的有效场景')
+    return
+  }
+  scenarioSavingAll.value = true
+  let saved = 0
+  try {
+    for (const item of tasks) {
+      await saveOneScenario(item.caseId, item.parsed, item.label)
+      saved += 1
+    }
+    ElMessage.success(`已保存 ${saved} 个场景到对应用例`)
+    await loadTestCases()
+    const detailId = testCaseDetail.value?.id
+    if (testCaseDetailVisible.value && detailId && scenarioSelectedCaseIds.value.includes(detailId)) {
+      await loadTestCaseDetail(detailId)
+      testCaseDetailActiveTab.value = 'scenarios'
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '批量保存失败')
+  } finally {
+    scenarioSavingAll.value = false
+  }
+}
+
+function formatScenarioJson(obj: Record<string, unknown>) {
+  try {
+    return JSON.stringify(obj, null, 2)
+  } catch {
+    return '{}'
+  }
+}
+
+function startGenerateScenario() {
+  if (!selectedAppId.value || !scenarioSelectedCaseIds.value.length) {
+    ElMessage.warning('请先在右侧选择至少 1 条测试用例（最多 3 条）')
+    return
+  }
+  scenarioGenerating.value = true
+  scenarioResultsReady.value = false
+  scenarioOutputsByCase.value = {}
+  scenarioSelectedStepId.value = ''
+  scenarioActiveVariant.value = 'standard'
+  scenarioActiveCaseId.value = scenarioSelectedCaseIds.value[0]
+  scenarioProgress.value = { completed: 0, total: scenarioSelectedCaseIds.value.length * SCENARIO_VARIANT_ORDER.length }
+  scenarioAbort.value = streamGenerateScenario(
+    {
+      app_id: selectedAppId.value,
+      test_case_ids: scenarioSelectedCaseIds.value,
+      hint: scenarioHint.value,
+    },
+    {
+      onMeta: (total) => {
+        scenarioProgress.value = { completed: 0, total }
+      },
+      onProgress: (completed, total) => {
+        scenarioProgress.value = { completed, total }
+      },
+      onScenario: (testCaseId, variant, content) => {
+        const prevCase = scenarioOutputsByCase.value[testCaseId] || {}
+        scenarioOutputsByCase.value = {
+          ...scenarioOutputsByCase.value,
+          [testCaseId]: { ...prevCase, [variant]: content },
+        }
+      },
+      onDone: async () => {
+        scenarioGenerating.value = false
+        scenarioAbort.value = null
+        scenarioResultsReady.value = true
+        await nextTick()
+        for (const cid of scenarioSelectedCaseIds.value) {
+          scenarioActiveCaseId.value = cid
+          const firstOk = scenarioParsedList.value.find((x) => x.ok)
+          if (firstOk) {
+            scenarioActiveVariant.value = firstOk.id
+            break
+          }
+        }
+        const n = scenarioTotalParsedCount.value
+        const total = scenarioTotalExpected.value
+        if (n > 0) {
+          ElMessage.success(`并行生成完成：${n} / ${total} 个场景已汇总，请预览后保存`)
+        } else {
+          ElMessage.warning('未能解析有效场景 JSON，请重试或补充说明')
+        }
+      },
+      onError: (err) => {
+        scenarioGenerating.value = false
+        scenarioAbort.value = null
+        ElMessage.error(err)
+      },
+    },
+  )
+}
+
+function stopScenarioGenerate() {
+  scenarioAbort.value?.abort()
+  scenarioGenerating.value = false
+  scenarioAbort.value = null
+}
+
+async function copyScenarioJson() {
+  const text = activeScenarioJsonFormatted.value
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    ElMessage.success('已复制场景 JSON')
+  } catch {
+    ElMessage.error('复制失败')
+  }
 }
 
 function renderMarkdown(text: string): string {
@@ -354,27 +1277,152 @@ function renderMarkdown(text: string): string {
       return '<span class="md-row">' + cells.map(c => `<span class="md-cell">${c.trim()}</span>`).join('') + '</span>'
     })
 }
+
+// CSV 解析 — 将 caseContent 解析为行列表
+interface CsvRow {
+  index: string
+  category: string
+  direction: string
+  cardType: string
+  typeValue: string
+  minorSize: string
+  scenario: string
+  example: string
+  inputData: string
+  expectedOutput: string
+  verifyPoint: string
+  boundary: string
+}
+
+function parseCsv(text: string): { headers: string[]; rows: CsvRow[] } {
+  const lines = text.split(/\r?\n/).filter(l => l.trim())
+  if (lines.length === 0) return { headers: [], rows: [] }
+  const headers = lines[0].split(',').map(h => h.trim())
+  const rows: CsvRow[] = []
+  const headerCount = headers.length
+  for (let i = 1; i < lines.length; i++) {
+    const parts = parseCsvLine(lines[i])
+    if (parts.length < 2) continue
+    while (parts.length < headerCount) parts.push('')
+    rows.push({
+      index: parts[0] || '',
+      category: parts[1] || '',
+      direction: parts[2] || '',
+      cardType: parts[3] || '',
+      typeValue: parts[4] || '',
+      minorSize: parts[5] || '',
+      scenario: parts[6] || '',
+      example: parts[7] || '',
+      inputData: parts[8] || '',
+      expectedOutput: parts[9] || '',
+      verifyPoint: parts[10] || '',
+      boundary: parts[11] || '',
+    })
+  }
+  return { headers, rows }
+}
+
+function parseCsvLine(line: string): string[] {
+  const result: string[] = []
+  let current = ''
+  let inQuote = false
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]
+    if (inQuote) {
+      if (ch === '"') {
+        if (i + 1 < line.length && line[i + 1] === '"') {
+          current += '"'
+          i++
+        } else {
+          inQuote = false
+        }
+      } else {
+        current += ch
+      }
+    } else {
+      if (ch === '"') {
+        inQuote = true
+      } else if (ch === ',') {
+        result.push(current.trim())
+        current = ''
+      } else {
+        current += ch
+      }
+    }
+  }
+  result.push(current.trim())
+  return result
+}
+
+// 三路 CSV 解析
+const computedActiveData = computed(() => parseCsv(caseActive.value))
+const computedActiveHeaders = computed(() => computedActiveData.value.headers)
+const computedActiveRows = computed(() => computedActiveData.value.rows)
+
+const computedFollowData = computed(() => parseCsv(caseFollow.value))
+const computedFollowHeaders = computed(() => computedFollowData.value.headers)
+const computedFollowRows = computed(() => computedFollowData.value.rows)
+
+const computedSpecialData = computed(() => parseCsv(caseSpecial.value))
+const computedSpecialHeaders = computed(() => computedSpecialData.value.headers)
+const computedSpecialRows = computed(() => computedSpecialData.value.rows)
+
+const caseActiveTab = ref('active')
 </script>
 
 <template>
   <div class="test-hall">
     <!-- 主聊天区 -->
     <div class="chat-main">
-      <!-- 顶栏 -->
       <header class="chat-topbar">
-        <div class="topbar-left">
-          <div class="brand-badge">CT</div>
-          <div class="topbar-info">
-            <h1 class="topbar-title">测试聊天室</h1>
-            <p v-if="selectedApp" class="topbar-sub">{{ selectedApp.name }} · {{ selectedApp.app_id }}</p>
-            <p v-else class="topbar-sub">请选择应用后开始测试</p>
+        <div class="topbar-start">
+          <div class="topbar-brand">
+            <div class="brand-badge">CT</div>
+            <div class="topbar-info">
+              <h1 class="topbar-title">测试聊天室</h1>
+              <p v-if="selectedApp" class="topbar-sub">{{ selectedApp.app_id }}</p>
+              <p v-else class="topbar-sub">请先选择测试应用</p>
+            </div>
           </div>
         </div>
-        <div class="topbar-actions">
-          <el-select v-model="selectedAppId" placeholder="选择应用" class="app-select" size="default">
-            <el-option v-for="app in apps" :key="app.id" :label="app.name" :value="app.id" />
-          </el-select>
-          <el-button :icon="Refresh" circle @click="resetChat" title="重置会话" />
+        <div class="topbar-end">
+          <div class="topbar-app-wrap">
+            <label class="topbar-app-label">测试应用</label>
+            <el-select
+              v-model="selectedAppId"
+              placeholder="选择应用"
+              class="topbar-app-select"
+              size="default"
+              filterable
+            >
+              <el-option v-for="app in apps" :key="app.id" :label="app.name" :value="app.id" />
+            </el-select>
+          </div>
+          <div class="topbar-assistants">
+            <button
+              type="button"
+              class="gen-case-btn gen-case-btn--compact"
+              title="测试用例生成小助手"
+              :disabled="!selectedAppId || caseGenerating"
+              @click="openCaseDialog"
+            >
+              <el-icon><Promotion /></el-icon>
+              <span>用例生成</span>
+            </button>
+            <button
+              type="button"
+              class="gen-case-btn gen-case-btn--compact gen-case-btn--scenario"
+              title="测试场景生成小助手"
+              :disabled="!selectedAppId || !appTestCases.length || scenarioGenerating"
+              @click="openScenarioDialog"
+            >
+              <el-icon><Collection /></el-icon>
+              <span>场景生成</span>
+            </button>
+          </div>
+          <div class="topbar-actions">
+            <el-button :icon="Refresh" circle @click="resetChat" title="重置会话" />
+          </div>
         </div>
       </header>
 
@@ -502,51 +1550,254 @@ function renderMarkdown(text: string): string {
 
     <!-- 右侧资源面板 -->
     <aside class="resource-panel">
-      <section class="resource-card">
+      <!-- 测试规则 + 参考文档（Tab 切换） -->
+      <section class="resource-card resource-card--rules-docs">
         <header class="resource-head">
           <el-icon><Collection /></el-icon>
-          <span>测试规则</span>
-        </header>
-        <div class="resource-body">
-          <template v-if="selectedApp?.test_rules?.length">
-            <div v-for="(rule, i) in selectedApp.test_rules" :key="i" class="rule-chip">
-              {{ rule }}
-            </div>
-          </template>
-          <p v-else class="resource-empty">未绑定测试规则</p>
-        </div>
-      </section>
-
-      <section class="resource-card">
-        <header class="resource-head">
-          <el-icon><Document /></el-icon>
-          <span>测试合集</span>
-          <button type="button" class="resource-action-btn" title="上传文档" :disabled="!selectedAppId" @click="openUploadDialog">
+          <span>规则与文档</span>
+          <button
+            v-if="resourceRulesDocsTab === 'docs'"
+            type="button"
+            class="resource-action-btn resource-head-upload"
+            title="上传文档"
+            :disabled="!selectedAppId"
+            @click="openUploadDialog"
+          >
             <el-icon><Upload /></el-icon>
           </button>
         </header>
-        <div v-loading="docsLoading" class="resource-body">
-          <template v-if="!docsLoading && appDocuments.length">
-            <div v-for="doc in appDocuments" :key="doc.id" class="doc-row">
-              <div class="doc-icon-wrap"><el-icon><Document /></el-icon></div>
-              <div class="doc-text">
-                <span class="doc-title">{{ doc.name }}</span>
-                <span class="doc-meta">{{ doc.uploaded_at }} · {{ (doc.size / 1024).toFixed(1) }} KB</span>
+        <el-tabs v-model="resourceRulesDocsTab" class="resource-rules-docs-tabs">
+          <el-tab-pane name="rules">
+            <template #label>
+              <span class="resource-tab-label">测试规则</span>
+              <span v-if="appGameRules.length" class="resource-tab-count">{{ appGameRules.length }}</span>
+            </template>
+            <div v-loading="rulesLoading" class="resource-tab-body">
+              <template v-if="!rulesLoading && appGameRules.length">
+                <div
+                  v-for="rule in appGameRules"
+                  :key="rule.id"
+                  class="rule-chip clickable"
+                  @click="openRuleDetail(rule)"
+                >
+                  <span class="rule-chip-name">{{ rule.rule_name }}</span>
+                  <span class="rule-chip-arrow">→</span>
+                </div>
+              </template>
+              <p v-else-if="!rulesLoading" class="resource-empty">暂未绑定测试规则</p>
+            </div>
+          </el-tab-pane>
+          <el-tab-pane name="docs">
+            <template #label>
+              <span class="resource-tab-label">参考文档</span>
+              <span v-if="appDocuments.length" class="resource-tab-count">{{ appDocuments.length }}</span>
+            </template>
+            <div v-loading="docsLoading" class="resource-tab-body">
+              <template v-if="!docsLoading && appDocuments.length">
+                <div v-for="doc in appDocuments" :key="doc.id" class="doc-row">
+                  <div class="doc-icon-wrap"><el-icon><Document /></el-icon></div>
+                  <div class="doc-text">
+                    <span class="doc-title">{{ doc.name }}</span>
+                    <span class="doc-meta">{{ doc.uploaded_at }} · {{ (doc.size / 1024).toFixed(1) }} KB</span>
+                  </div>
+                  <button type="button" class="doc-delete-btn" title="删除文档" @click="removeDocument(doc.id)">
+                    <el-icon><Close /></el-icon>
+                  </button>
+                </div>
+              </template>
+              <p v-else-if="!docsLoading" class="resource-empty">暂无参考文档，可点右上角上传</p>
+            </div>
+          </el-tab-pane>
+        </el-tabs>
+      </section>
+
+      <!-- 测试用例 -->
+      <section class="resource-card resource-card--cases">
+        <header class="resource-head">
+          <el-icon><Document /></el-icon>
+          <span>测试用例</span>
+          <span v-if="appTestCases.length" class="resource-count-badge">{{ appTestCases.length }}</span>
+        </header>
+        <div class="tc-batch-toolbar">
+          <button
+            type="button"
+            class="tc-batch-btn"
+            :disabled="!selectedAppId || reportLoading"
+            title="汇总全部用例与对局场景"
+            @click="openTestReport"
+          >
+            <el-icon><DataAnalysis /></el-icon>
+            <span>生成报表</span>
+          </button>
+          <button
+            type="button"
+            class="tc-batch-btn tc-batch-btn--danger"
+            :disabled="!selectedAppId || batchResetLoading"
+            title="清空全部场景并重置为待执行"
+            @click="confirmBatchResetForRerun"
+          >
+            <el-icon><RefreshRight /></el-icon>
+            <span>{{ batchResetLoading ? '清空中…' : '清空重跑' }}</span>
+          </button>
+        </div>
+        <div v-loading="casesLoading" class="resource-body resource-body--cases">
+          <template v-if="!casesLoading && appTestCases.length">
+            <div
+              v-for="tc in appTestCases"
+              :key="tc.id"
+              :class="['test-case-row', testCaseRowClasses(tc)]"
+              :title="tc.prompt"
+              @click="openTestCaseDetail(tc.id)"
+            >
+              <div class="test-case-icon" :class="{ 'test-case-icon--saved': (tc.scenario_count ?? 0) > 0 }">
+                <el-icon><Promotion /></el-icon>
               </div>
-              <button type="button" class="doc-delete-btn" title="删除文档" @click="removeDocument(doc.id)">
+              <div class="test-case-text">
+                <span class="test-case-title">{{ tc.title }}</span>
+                <span class="test-case-meta">
+                  <span :class="['test-case-status', tc.status]">{{ caseStatusLabel(tc.status) }}</span>
+                  <span
+                    v-if="(tc.scenario_count ?? 0) > 0"
+                    class="test-case-scenario-badge"
+                    :title="`已保存 ${tc.scenario_count} 个测试场景`"
+                  >{{ tc.scenario_count }} 场景</span>
+                  <span v-if="tc.created_at"> · {{ tc.created_at }}</span>
+                </span>
+              </div>
+              <button type="button" class="doc-delete-btn" title="删除用例" @click.stop="removeTestCase(tc.id); $event.stopPropagation()">
                 <el-icon><Close /></el-icon>
               </button>
             </div>
           </template>
-          <p v-else-if="!docsLoading" class="resource-empty">暂无测试合集文档</p>
+          <p v-else-if="!casesLoading" class="resource-empty">暂无测试用例，可用顶部小助手生成并导入</p>
         </div>
       </section>
 
-      <button type="button" class="gen-case-btn" :disabled="!selectedAppId || caseGenerating" @click="openCaseDialog">
-        <el-icon><Promotion /></el-icon>
-        <span>AI 生成测试用例</span>
-      </button>
+      <!-- 所有牌型 -->
+      <section class="resource-card resource-card--card-types">
+        <header class="resource-head">
+          <el-icon><Collection /></el-icon>
+          <span>所有牌型</span>
+        </header>
+        <div class="resource-body resource-body--card-types">
+          <p v-if="cardTypesLoading" class="resource-empty">加载牌型中…</p>
+          <ul v-else-if="cardTypeList.length" class="card-type-list">
+            <li
+              v-for="ct in cardTypeList"
+              :key="ct.type"
+              class="card-type-list-item"
+            >
+              <button type="button" class="card-type-list-main" @click="openCardTypeDetail(ct)">
+                <div class="card-type-left">
+                  <span class="card-type-name">{{ ct.name }}</span>
+                  <code class="card-type-code">{{ ct.type }}</code>
+                </div>
+                <div class="card-type-list-meta">
+                  <span class="card-type-count">{{ ct.count.toLocaleString() }} 种</span>
+                  <span
+                    v-if="cardTypePlayedCounts[ct.type]"
+                    class="card-type-played-badge"
+                  >已出 {{ cardTypePlayedCounts[ct.type] }}</span>
+                </div>
+              </button>
+            </li>
+          </ul>
+          <p v-else class="resource-empty">暂无牌型数据</p>
+        </div>
+      </section>
     </aside>
+
+    <!-- 牌型完整列表弹框 -->
+    <el-dialog
+      v-model="cardTypeDetailVisible"
+      :title="cardTypeDetailMeta ? `${cardTypeDetailMeta.name}（${cardTypeDetailMeta.type}）` : '牌型列表'"
+      width="920px"
+      :close-on-click-modal="false"
+      destroy-on-close
+      class="card-type-detail-dialog"
+    >
+      <div v-if="cardTypeDetailMeta" class="card-type-detail-body">
+        <div class="card-type-detail-toolbar">
+          <span class="card-type-detail-total">共 {{ cardTypeDetailTotal.toLocaleString() }} 种组合</span>
+          <div class="card-type-detail-filters">
+            <el-radio-group v-model="cardTypePlayedFilter" size="small" title="筛选当前页">
+              <el-radio-button value="all">全部</el-radio-button>
+              <el-radio-button value="unplayed">未出过</el-radio-button>
+              <el-radio-button value="played">已出过</el-radio-button>
+            </el-radio-group>
+            <el-select
+              v-if="cardTypeDetailMinorSizes.length > 1"
+              v-model="cardTypeDetailMinorSize"
+              placeholder="全部子类型"
+              clearable
+              size="small"
+              style="width: 160px"
+              @change="onCardTypeMinorSizeChange"
+            >
+              <el-option
+                v-for="ms in cardTypeDetailMinorSizes"
+                :key="ms"
+                :label="minorSizeLabel(ms)"
+                :value="ms"
+              />
+            </el-select>
+          </div>
+        </div>
+        <div class="card-type-detail-table-wrap">
+          <el-table
+            v-loading="cardTypeDetailLoading"
+            :data="cardTypeDetailItemsDisplay"
+            stripe
+            size="small"
+            height="100%"
+            empty-text="暂无数据"
+          >
+            <el-table-column label="是否出过" width="100" align="center" fixed="left">
+              <template #default="{ row }">
+                <el-checkbox
+                  :model-value="!!row.played"
+                  @update:model-value="(val: boolean) => toggleItemPlayed(row, val)"
+                  @click.stop
+                >
+                  已出
+                </el-checkbox>
+              </template>
+            </el-table-column>
+            <el-table-column prop="id" label="ID" width="72" />
+            <el-table-column prop="cards" label="牌面组合" min-width="200" show-overflow-tooltip />
+            <el-table-column prop="minor_size" label="minor_size" width="92" align="center" />
+            <el-table-column prop="type_value" label="type值" width="88" align="center">
+              <template #default="{ row }"><code>{{ row.type_value }}</code></template>
+            </el-table-column>
+            <el-table-column prop="major_shape" label="major_shape" min-width="180" show-overflow-tooltip />
+          </el-table>
+        </div>
+        <div class="card-type-detail-pagination">
+          <el-pagination
+            :current-page="cardTypeDetailPage"
+            :page-size="cardTypeDetailPageSize"
+            :total="cardTypeDetailTotal"
+            :page-sizes="[20, 50, 100, 200]"
+            layout="total, sizes, prev, pager, next"
+            background
+            small
+            @current-change="onCardTypePageChange"
+            @size-change="onCardTypePageSizeChange"
+          />
+        </div>
+      </div>
+    </el-dialog>
+
+    <!-- 游戏规则详情弹框 -->
+    <el-dialog v-model="ruleDetailVisible" :title="ruleDetailRule?.rule_name || '游戏规则'" width="800px" :close-on-click-modal="false" destroy-on-close>
+      <div v-if="ruleDetailRule" class="rule-detail-body">
+        <div class="rule-meta-bar">
+          <span v-if="ruleDetailRule.version" class="rule-version">版本 {{ ruleDetailRule.version }}</span>
+          <span v-if="ruleDetailRule.created_at" class="rule-date">{{ ruleDetailRule.created_at }}</span>
+        </div>
+        <div class="rule-markdown" v-html="ruleDetailHtml" />
+      </div>
+    </el-dialog>
 
     <!-- 文档上传对话框 -->
     <el-dialog v-model="uploadDialogVisible" title="上传测试文档" width="460px" :close-on-click-modal="false" destroy-on-close>
@@ -587,44 +1838,781 @@ function renderMarkdown(text: string): string {
     </el-dialog>
 
     <!-- 测试用例生成对话框 -->
-    <el-dialog v-model="caseDialogVisible" title="生成测试用例" width="900px" :close-on-click-modal="false" destroy-on-close @closed="stopCaseGenerate">
-      <div class="case-dialog-body">
-        <!-- 深度思考区 -->
-        <div v-if="caseThinking || caseGenerating" :class="['think-block', 'case-think', { active: caseGenerating && !caseContent, done: !!caseContent }]">
-          <button type="button" class="think-toggle" @click="caseThinkCollapsed = !caseThinkCollapsed">
-            <span class="think-dot" :class="{ pulse: caseGenerating && !caseContent }" />
-            <span class="think-title">
-              {{ caseGenerating && !caseContent ? '正在分析牌型数据…' : '推理过程' }}
-            </span>
-            <span v-if="caseGenerating && !caseContent" class="think-dots"><i /><i /><i /></span>
-            <el-icon class="think-chevron">
-              <ArrowUp v-if="!caseThinkCollapsed" />
-              <ArrowDown v-else />
-            </el-icon>
-          </button>
-          <div v-show="!caseThinkCollapsed" class="think-content case-think-content">
-            <span class="typewriter">{{ caseThinking }}</span>
-            <span v-if="caseGenerating && !caseContent" class="caret" />
+    <el-dialog
+      v-model="caseDialogVisible"
+      class="case-gen-dialog"
+      width="960px"
+      :show-close="true"
+      :close-on-click-modal="false"
+      align-center
+      destroy-on-close
+      @closed="stopCaseGenerate"
+    >
+      <template #header>
+        <div class="case-dialog-header">
+          <div class="case-dialog-header-left">
+            <div class="brand-badge case-dialog-badge">助</div>
+            <div>
+              <h2 class="case-dialog-title">测试用例生成小助手</h2>
+              <p class="case-dialog-sub">
+                <template v-if="selectedApp">当前游戏：{{ selectedApp.name }}</template>
+                <template v-else>请先在右侧选择要测试的游戏</template>
+              </p>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <div class="case-dialog-shell">
+        <!-- 说明（面向非技术用户） -->
+        <div class="case-intro">
+          <p class="case-intro-text">
+            我会根据<strong>游戏规则</strong>和您写的<strong>测试要求</strong>，帮您生成通俗好懂的测试用例。
+            用例可在平台转成<strong>测试场景</strong>，再配合自动化，就能<strong>一条一条</strong>跑完测试。
+          </p>
+        </div>
+
+        <!-- 测试要求输入 -->
+        <div class="case-composer">
+          <label class="case-input-label">您的测试要求（选填）</label>
+          <div class="case-composer-inner">
+            <el-input
+              v-model="caseHint"
+              type="textarea"
+              :autosize="{ minRows: 2, maxRows: 4 }"
+              placeholder="例如：多测「单张、对子」；重点看「三带二」能不能打…"
+              :disabled="caseGenerating"
+              resize="none"
+              class="case-composer-input"
+            />
           </div>
         </div>
 
-        <!-- 生成的表格 -->
-        <div v-if="caseContent" class="case-output">
-          <div class="case-toolbar">
-            <span class="case-stat">已生成 {{ caseContent.length }} 字符</span>
-            <el-button v-if="caseContent" size="small" text @click="navigator.clipboard?.writeText(caseContent)">复制</el-button>
+        <!-- 三路生成进度 -->
+        <div class="case-stream-cards">
+          <div :class="['case-stream-card', { active: caseGenerating && !caseActive, done: !!caseActive }]">
+            <span class="case-stream-dot" />
+            <span class="case-stream-label">主打出牌</span>
+            <span v-if="caseGenerating && !caseActive" class="case-stream-status">生成中</span>
+            <span v-else-if="caseActive" class="case-stream-status done">{{ computedActiveRows.length || '—' }} 条</span>
+            <span v-else class="case-stream-status">待生成</span>
           </div>
-          <pre class="case-markdown">{{ caseContent }}<span v-if="caseGenerating" class="caret" /></pre>
+          <div :class="['case-stream-card', { active: caseGenerating && !caseFollow, done: !!caseFollow }]">
+            <span class="case-stream-dot" />
+            <span class="case-stream-label">跟牌对抗</span>
+            <span v-if="caseGenerating && !caseFollow" class="case-stream-status">生成中</span>
+            <span v-else-if="caseFollow" class="case-stream-status done">{{ computedFollowRows.length || '—' }} 条</span>
+            <span v-else class="case-stream-status">待生成</span>
+          </div>
+          <div :class="['case-stream-card', { active: caseGenerating && !caseSpecial, done: !!caseSpecial }]">
+            <span class="case-stream-dot" />
+            <span class="case-stream-label">特殊牌型</span>
+            <span v-if="caseGenerating && !caseSpecial" class="case-stream-status">生成中</span>
+            <span v-else-if="caseSpecial" class="case-stream-status done">{{ computedSpecialRows.length || '—' }} 条</span>
+            <span v-else class="case-stream-status">待生成</span>
+          </div>
         </div>
+
+        <!-- 导入工具条 -->
+        <div v-if="(caseActive || caseFollow || caseSpecial) && !caseGenerating" class="case-import-bar">
+          <el-checkbox :model-value="allSelected()" @change="toggleSelectAll()">全选当前结果</el-checkbox>
+          <span class="case-import-count">已选 <strong>{{ caseSelectedKeys.size }}</strong> 条</span>
+          <button
+            type="button"
+            class="case-import-btn"
+            :disabled="caseSelectedKeys.size === 0 || caseImporting"
+            @click="importSelected"
+          >
+            {{ caseImporting ? '导入中…' : '导入到测试用例' }}
+          </button>
+        </div>
+
+        <!-- 三路输出 Tabs -->
+        <el-tabs v-if="caseActive || caseFollow || caseSpecial" v-model="caseActiveTab" class="case-tabs">
+          <el-tab-pane name="active">
+            <template #label>
+              <span class="case-tab-label">主打出牌</span>
+            </template>
+            <div class="case-tab-content">
+              <div class="case-result-card">
+              <div class="case-toolbar">
+                <span class="case-stat"><span class="case-stat-num">{{ computedActiveRows.length }}</span> 条用例</span>
+                <button type="button" class="case-toolbar-btn" @click="navigator.clipboard?.writeText(caseActive)">复制 CSV</button>
+              </div>
+              <div v-if="computedActiveRows.length" class="case-table-wrap">
+                <table class="csv-table">
+                  <thead><tr><th style="width:30px"></th><th v-for="h in computedActiveHeaders" :key="h">{{ h }}</th></tr></thead>
+                  <tbody>
+                    <tr v-for="(row, i) in computedActiveRows" :key="row.index" :class="{ selected: isRowSelected('active', i) }">
+                      <td><el-checkbox :model-value="isRowSelected('active', i)" @change="toggleRow('active', i)" /></td>
+                      <td>{{ row.index }}</td><td>{{ row.category }}</td>
+                      <td><span :class="['direction-tag', row.direction]">{{ row.direction }}</span></td>
+                      <td>{{ row.cardType }}</td><td><code>{{ row.typeValue }}</code></td>
+                      <td>{{ row.minorSize }}</td><td class="cell-scenario">{{ row.scenario }}</td>
+                      <td><code>{{ row.example }}</code></td><td><code>{{ row.inputData }}</code></td>
+                      <td>{{ row.expectedOutput }}</td><td>{{ row.verifyPoint }}</td><td>{{ row.boundary }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="case-stream-panel">
+                <p class="case-stream-hint">
+                  <span class="think-dot pulse" />
+                  正在生成主打出牌用例…
+                </p>
+                <pre class="case-markdown typewriter">{{ caseActive }}<span v-if="caseGenerating && !caseActive" class="caret" /></pre>
+              </div>
+              </div>
+            </div>
+          </el-tab-pane>
+          <el-tab-pane name="follow">
+            <template #label>
+              <span class="case-tab-label">跟牌对抗</span>
+            </template>
+            <div class="case-tab-content">
+              <div class="case-result-card">
+              <div class="case-toolbar">
+                <span class="case-stat"><span class="case-stat-num">{{ computedFollowRows.length }}</span> 条用例</span>
+                <button type="button" class="case-toolbar-btn" @click="navigator.clipboard?.writeText(caseFollow)">复制 CSV</button>
+              </div>
+              <div v-if="computedFollowRows.length" class="case-table-wrap">
+                <table class="csv-table">
+                  <thead><tr><th style="width:30px"></th><th v-for="h in computedFollowHeaders" :key="h">{{ h }}</th></tr></thead>
+                  <tbody>
+                    <tr v-for="(row, i) in computedFollowRows" :key="row.index" :class="{ selected: isRowSelected('follow', i) }">
+                      <td><el-checkbox :model-value="isRowSelected('follow', i)" @change="toggleRow('follow', i)" /></td>
+                      <td>{{ row.index }}</td><td>{{ row.category }}</td>
+                      <td><span :class="['direction-tag', row.direction]">{{ row.direction }}</span></td>
+                      <td>{{ row.cardType }}</td><td><code>{{ row.typeValue }}</code></td>
+                      <td>{{ row.minorSize }}</td><td class="cell-scenario">{{ row.scenario }}</td>
+                      <td><code>{{ row.example }}</code></td><td><code>{{ row.inputData }}</code></td>
+                      <td>{{ row.expectedOutput }}</td><td>{{ row.verifyPoint }}</td><td>{{ row.boundary }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="case-stream-panel">
+                <p class="case-stream-hint">
+                  <span class="think-dot pulse" />
+                  正在生成跟牌对抗用例…
+                </p>
+                <pre class="case-markdown typewriter">{{ caseFollow }}<span v-if="caseGenerating && !caseFollow" class="caret" /></pre>
+              </div>
+              </div>
+            </div>
+          </el-tab-pane>
+          <el-tab-pane name="special">
+            <template #label>
+              <span class="case-tab-label">特殊牌型</span>
+            </template>
+            <div class="case-tab-content">
+              <div class="case-result-card">
+              <div class="case-toolbar">
+                <span class="case-stat"><span class="case-stat-num">{{ computedSpecialRows.length }}</span> 条用例</span>
+                <button type="button" class="case-toolbar-btn" @click="navigator.clipboard?.writeText(caseSpecial)">复制 CSV</button>
+              </div>
+              <div v-if="computedSpecialRows.length" class="case-table-wrap">
+                <table class="csv-table">
+                  <thead><tr><th style="width:30px"></th><th v-for="h in computedSpecialHeaders" :key="h">{{ h }}</th></tr></thead>
+                  <tbody>
+                    <tr v-for="(row, i) in computedSpecialRows" :key="row.index" :class="{ selected: isRowSelected('special', i) }">
+                      <td><el-checkbox :model-value="isRowSelected('special', i)" @change="toggleRow('special', i)" /></td>
+                      <td>{{ row.index }}</td><td>{{ row.category }}</td>
+                      <td><span :class="['direction-tag', row.direction]">{{ row.direction }}</span></td>
+                      <td>{{ row.cardType }}</td><td><code>{{ row.typeValue }}</code></td>
+                      <td>{{ row.minorSize }}</td><td class="cell-scenario">{{ row.scenario }}</td>
+                      <td><code>{{ row.example }}</code></td><td><code>{{ row.inputData }}</code></td>
+                      <td>{{ row.expectedOutput }}</td><td>{{ row.verifyPoint }}</td><td>{{ row.boundary }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else class="case-stream-panel">
+                <p class="case-stream-hint">
+                  <span class="think-dot pulse" />
+                  正在生成特殊牌型用例…
+                </p>
+                <pre class="case-markdown typewriter">{{ caseSpecial }}<span v-if="caseGenerating && !caseSpecial" class="caret" /></pre>
+              </div>
+              </div>
+            </div>
+          </el-tab-pane>
+        </el-tabs>
 
         <!-- 空状态 -->
-        <div v-if="!caseGenerating && !caseContent && !caseThinking" class="case-empty">
-          <p>点击"AI 生成测试用例"按钮开始</p>
+        <div v-if="!caseGenerating && !caseActive && !caseFollow && !caseSpecial" class="case-welcome">
+          <div class="case-welcome-icon">
+            <el-icon><Promotion /></el-icon>
+          </div>
+          <p class="case-welcome-title">准备好就可以开始了</p>
+          <p class="case-welcome-desc">有需要可在上方填写测试要求，然后点窗口下方「开始生成」</p>
         </div>
       </div>
+
       <template #footer>
-        <el-button v-if="caseGenerating" type="danger" @click="stopCaseGenerate">停止生成</el-button>
-        <el-button v-else @click="caseDialogVisible = false">关闭</el-button>
+        <div class="case-dialog-footer">
+          <button type="button" class="case-footer-ghost" @click="caseDialogVisible = false">关闭</button>
+          <div class="case-dialog-footer-actions">
+            <button
+              v-if="caseGenerating"
+              type="button"
+              class="case-footer-stop"
+              @click="stopCaseGenerate"
+            >
+              停止生成
+            </button>
+            <button
+              v-else
+              type="button"
+              class="case-footer-primary"
+              :disabled="!selectedAppId"
+              @click="startGenerateCases"
+            >
+              <el-icon><Promotion /></el-icon>
+              开始生成
+            </button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
+
+    <!-- 测试报表 -->
+    <el-dialog
+      v-model="reportDialogVisible"
+      class="case-gen-dialog report-dialog"
+      width="880px"
+      title="对局测试报表"
+      align-center
+      destroy-on-close
+    >
+      <div v-loading="reportLoading" class="report-dialog-body">
+        <template v-if="testReport">
+          <div class="report-summary-cards">
+            <div class="report-stat-card">
+              <span class="report-stat-num">{{ testReport.summary.total_cases }}</span>
+              <span class="report-stat-label">测试用例</span>
+            </div>
+            <div class="report-stat-card">
+              <span class="report-stat-num">{{ testReport.summary.total_scenarios }}</span>
+              <span class="report-stat-label">对局场景</span>
+            </div>
+            <div class="report-stat-card">
+              <span class="report-stat-num">{{ testReport.summary.cases_with_scenario }}</span>
+              <span class="report-stat-label">已有场景</span>
+            </div>
+            <div class="report-stat-card">
+              <span class="report-stat-num">{{ testReport.summary.cases_without_scenario }}</span>
+              <span class="report-stat-label">待生成场景</span>
+            </div>
+          </div>
+          <p class="report-meta">
+            {{ testReport.app_name }} · 生成于 {{ testReport.generated_at }}
+          </p>
+          <div class="report-table-wrap">
+            <table class="report-table">
+              <thead>
+                <tr>
+                  <th>用例</th>
+                  <th>状态</th>
+                  <th>场景数</th>
+                  <th>最近场景</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="row in testReport.rows" :key="row.case_id">
+                  <td class="report-cell-title">{{ row.title }}</td>
+                  <td><span :class="['test-case-status', row.status]">{{ caseStatusLabel(row.status) }}</span></td>
+                  <td>{{ row.scenario_count }}</td>
+                  <td class="report-cell-sub">{{ row.scenarios[0]?.title || '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+      </div>
+      <template #footer>
+        <div class="case-dialog-footer">
+          <button type="button" class="case-footer-ghost" @click="reportDialogVisible = false">关闭</button>
+          <div class="case-dialog-footer-actions">
+            <button type="button" class="case-footer-ghost" :disabled="!testReport" @click="downloadReportJson">
+              <el-icon><Download /></el-icon> JSON
+            </button>
+            <button type="button" class="case-footer-primary" :disabled="!testReport" @click="downloadReportCsv">
+              <el-icon><Download /></el-icon> 下载 CSV
+            </button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
+
+    <!-- 测试用例详情 -->
+    <el-dialog
+      v-model="testCaseDetailVisible"
+      class="case-gen-dialog test-case-detail-dialog"
+      width="900px"
+      :show-close="true"
+      :close-on-click-modal="false"
+      align-center
+      destroy-on-close
+    >
+      <template #header>
+        <div class="case-dialog-header" v-if="testCaseDetail">
+          <div class="case-dialog-header-left">
+            <div class="brand-badge case-dialog-badge">例</div>
+            <div>
+              <h2 class="case-dialog-title">{{ testCaseDetail.title }}</h2>
+              <p class="case-dialog-sub">
+                <span :class="['test-case-status', testCaseDetail.status]">{{ caseStatusLabel(testCaseDetail.status) }}</span>
+                <span v-if="testCaseDetail.created_at"> · {{ testCaseDetail.created_at }}</span>
+                <span> · {{ testCaseDetail.scenarios?.length || 0 }} 个历史场景</span>
+              </p>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <div v-loading="testCaseDetailLoading" class="case-dialog-shell test-case-detail-shell">
+        <template v-if="testCaseDetail">
+          <el-tabs v-model="testCaseDetailActiveTab" class="case-tabs test-case-detail-tabs">
+            <el-tab-pane label="用例内容" name="info">
+              <div class="tc-detail-block">
+                <h4 class="tc-detail-label">测试说明</h4>
+                <p class="tc-detail-text">{{ testCaseDetail.prompt || '（无）' }}</p>
+              </div>
+              <div class="tc-detail-block">
+                <h4 class="tc-detail-label">期望结果</h4>
+                <p class="tc-detail-text">{{ testCaseDetail.expected || '（无）' }}</p>
+              </div>
+              <div v-if="testCaseDetail.tags?.length" class="tc-detail-block">
+                <h4 class="tc-detail-label">标签</h4>
+                <div class="tc-detail-tags">
+                  <span v-for="tag in testCaseDetail.tags" :key="tag" class="tc-tag">{{ tag }}</span>
+                </div>
+              </div>
+            </el-tab-pane>
+
+            <el-tab-pane name="scenarios">
+              <template #label>
+                历史场景
+                <span v-if="testCaseDetail.scenarios?.length" class="tab-count">{{ testCaseDetail.scenarios.length }}</span>
+              </template>
+              <div v-if="testCaseDetail.scenarios?.length" class="tc-scenario-list">
+                <el-collapse v-model="expandedScenarioIds">
+                  <el-collapse-item
+                    v-for="sc in testCaseDetail.scenarios"
+                    :key="sc.id"
+                    :name="sc.id"
+                  >
+                    <template #title>
+                      <div class="tc-scenario-head">
+                        <span class="tc-scenario-title">{{ sc.title }}</span>
+                        <span class="tc-scenario-time">{{ sc.created_at }}</span>
+                      </div>
+                    </template>
+                    <p v-if="sc.summary" class="tc-scenario-summary">{{ sc.summary }}</p>
+
+                    <div class="tc-scenario-section">
+                      <h5 class="tc-section-title">场景数据（后端 / 机器人）</h5>
+                      <div class="scenario-split-panels">
+                        <div v-if="sc.scenario_json?.backend_payload" class="scenario-panel">
+                          <h4 class="scenario-panel-title">发给后端</h4>
+                          <pre class="scenario-panel-pre">{{ formatScenarioJson(sc.scenario_json.backend_payload as Record<string, unknown>) }}</pre>
+                        </div>
+                        <div v-if="sc.scenario_json?.robot_script" class="scenario-panel">
+                          <h4 class="scenario-panel-title">发给机器人</h4>
+                          <pre class="scenario-panel-pre">{{ formatScenarioJson(sc.scenario_json.robot_script as Record<string, unknown>) }}</pre>
+                        </div>
+                      </div>
+                      <details class="tc-json-details">
+                        <summary>查看完整 JSON</summary>
+                        <pre class="scenario-json-pre">{{ formatScenarioJson(sc.scenario_json) }}</pre>
+                      </details>
+                    </div>
+
+                    <div class="tc-scenario-section">
+                      <h5 class="tc-section-title">执行过程对比（执行前 / 执行后）</h5>
+                      <div class="tc-exec-placeholder">
+                        <table class="tc-exec-table">
+                          <thead>
+                            <tr>
+                              <th>步骤</th>
+                              <th>执行前</th>
+                              <th>执行后</th>
+                              <th>对比结果</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <template v-if="sc.execution_steps?.length">
+                              <tr v-for="step in sc.execution_steps" :key="step.step">
+                                <td>{{ step.step }}</td>
+                                <td>{{ step.before }}</td>
+                                <td>{{ step.after }}</td>
+                                <td>{{ step.compare_result }}</td>
+                              </tr>
+                            </template>
+                            <tr v-else>
+                              <td colspan="4" class="tc-exec-empty">暂无执行记录，待接入自动化后展示前后对比</td>
+                            </tr>
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </el-collapse-item>
+                </el-collapse>
+              </div>
+              <p v-else class="resource-empty">暂无历史场景，可点击下方「生成场景」创建</p>
+            </el-tab-pane>
+          </el-tabs>
+        </template>
+      </div>
+
+      <template #footer>
+        <div class="case-dialog-footer">
+          <button type="button" class="case-footer-ghost" @click="testCaseDetailVisible = false">关闭</button>
+          <div class="case-dialog-footer-actions">
+            <button type="button" class="case-footer-primary" @click="openScenarioFromDetail">
+              <el-icon><Collection /></el-icon>
+              生成新场景
+            </button>
+          </div>
+        </div>
+      </template>
+    </el-dialog>
+
+    <!-- 测试场景生成对话框 -->
+    <el-dialog
+      v-model="scenarioDialogVisible"
+      class="case-gen-dialog scenario-gen-dialog"
+      width="1040px"
+      :show-close="true"
+      :close-on-click-modal="false"
+      align-center
+      destroy-on-close
+      @closed="stopScenarioGenerate"
+    >
+      <template #header>
+        <div class="case-dialog-header">
+          <div class="case-dialog-header-left">
+            <div class="brand-badge case-dialog-badge scenario-badge">景</div>
+            <div>
+              <h2 class="case-dialog-title">测试场景生成小助手</h2>
+              <p class="case-dialog-sub">左侧勾选加入右侧（最多 3 条），全并行生成后汇总展示</p>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <div class="case-dialog-shell scenario-dialog-shell">
+        <div class="scenario-dialog-top">
+        <div v-if="!scenarioResultsReady" class="case-intro">
+          <p class="case-intro-text">
+            根据<strong>游戏规则</strong>、<strong>牌型数据</strong>与所选<strong>测试用例</strong>，
+            并行生成<strong>标准 / 备选 / 对手施压 / 边界 / 复合</strong>五类场景，尽可能覆盖全面。
+          </p>
+        </div>
+
+        <div v-if="!scenarioResultsReady" class="scenario-picker-block">
+          <div class="scenario-picker-head">
+            <label class="case-input-label">选择测试用例</label>
+            <span class="scenario-picker-limit">已选 {{ scenarioSelectedCaseIds.length }} / {{ MAX_SCENARIO_CASES }}</span>
+          </div>
+          <div v-if="appTestCases.length" class="scenario-transfer">
+            <div class="scenario-transfer-panel">
+              <h4 class="scenario-transfer-panel-title">【全部可用测试用例】</h4>
+              <div class="scenario-transfer-list">
+                <label
+                  v-for="tc in scenarioAvailableCases"
+                  :key="tc.id"
+                  class="scenario-transfer-row"
+                >
+                  <input
+                    type="checkbox"
+                    class="scenario-transfer-checkbox"
+                    :checked="isScenarioListChecked('available', tc.id)"
+                    :disabled="scenarioGenerating"
+                    @change="toggleScenarioListCheck('available', tc.id)"
+                  />
+                  <span class="scenario-transfer-label">{{ scenarioCaseDisplayLabel(tc) }}</span>
+                </label>
+                <p v-if="!scenarioAvailableCases.length" class="scenario-transfer-empty">暂无可添加用例（已满或已全部在右侧）</p>
+              </div>
+              <div class="scenario-transfer-actions">
+                <button type="button" class="scenario-transfer-action-btn" :disabled="scenarioGenerating || !scenarioAvailableCases.length" @click="selectAllScenarioList('available')">全选</button>
+                <button type="button" class="scenario-transfer-action-btn" :disabled="scenarioGenerating || !scenarioAvailableCases.length" @click="invertScenarioListCheck('available')">反选</button>
+                <button type="button" class="scenario-transfer-action-btn" :disabled="scenarioGenerating" @click="clearScenarioListCheck('available')">清空</button>
+              </div>
+            </div>
+
+            <div class="scenario-transfer-mid">
+              <span class="scenario-transfer-arrow" aria-hidden="true">→→→</span>
+              <span class="scenario-transfer-arrow scenario-transfer-arrow--back" aria-hidden="true">←←←</span>
+              <button
+                type="button"
+                class="scenario-transfer-main-btn"
+                :disabled="scenarioGenerating || scenarioSelectedCaseIds.length >= MAX_SCENARIO_CASES"
+                @click="addSelectedCasesToChosen"
+              >
+                添加选中
+              </button>
+              <button
+                type="button"
+                class="scenario-transfer-main-btn scenario-transfer-main-btn--remove"
+                :disabled="scenarioGenerating || !scenarioChosenCases.length"
+                @click="removeSelectedCasesFromChosen"
+              >
+                移除选中
+              </button>
+            </div>
+
+            <div class="scenario-transfer-panel scenario-transfer-panel--chosen">
+              <h4 class="scenario-transfer-panel-title">【已选择的测试用例】</h4>
+              <div class="scenario-transfer-list">
+                <label
+                  v-for="tc in scenarioChosenCases"
+                  :key="tc.id"
+                  class="scenario-transfer-row"
+                >
+                  <input
+                    type="checkbox"
+                    class="scenario-transfer-checkbox"
+                    :checked="isScenarioListChecked('chosen', tc.id)"
+                    :disabled="scenarioGenerating"
+                    @change="toggleScenarioListCheck('chosen', tc.id)"
+                  />
+                  <span class="scenario-transfer-label">{{ scenarioCaseDisplayLabel(tc) }}</span>
+                </label>
+                <p v-if="!scenarioChosenCases.length" class="scenario-transfer-empty">请从左侧添加用例（最多 3 条）</p>
+              </div>
+              <div class="scenario-transfer-actions">
+                <button type="button" class="scenario-transfer-action-btn" :disabled="scenarioGenerating || !scenarioChosenCases.length" @click="selectAllScenarioList('chosen')">全选</button>
+                <button type="button" class="scenario-transfer-action-btn" :disabled="scenarioGenerating || !scenarioChosenCases.length" @click="invertScenarioListCheck('chosen')">反选</button>
+                <button type="button" class="scenario-transfer-action-btn" :disabled="scenarioGenerating" @click="clearScenarioListCheck('chosen')">清空</button>
+              </div>
+            </div>
+          </div>
+          <p v-else class="resource-empty scenario-no-case">当前应用暂无测试用例，请先生成或导入</p>
+        </div>
+
+        <div v-if="!scenarioResultsReady" class="case-composer">
+          <label class="case-input-label">补充说明（选填）</label>
+          <div class="case-composer-inner">
+            <el-input
+              v-model="scenarioHint"
+              type="textarea"
+              :autosize="{ minRows: 1, maxRows: 2 }"
+              placeholder="例如：地主先出、农民要压不住、重点验证三带二…"
+              :disabled="scenarioGenerating"
+              resize="none"
+              class="case-composer-input"
+            />
+          </div>
+        </div>
+        <div v-else class="scenario-results-topbar">
+          <span class="scenario-results-topbar-label">已选用例 {{ scenarioSelectedCaseIds.length }} 条</span>
+          <span class="scenario-results-topbar-hint">下方区域可滚动查看时光轴与步骤详情</span>
+        </div>
+        </div>
+
+        <div class="scenario-dialog-scroll">
+        <div v-if="scenarioGenerating" class="scenario-output-wrap scenario-output-wrap--loading">
+          <div class="scenario-batch-progress">
+            <span class="think-dot pulse" />
+            <span>正在全并行生成（{{ scenarioSelectedCaseIds.length }} 条用例 × 5 类变体）…</span>
+            <span class="scenario-batch-progress-num">
+              {{ scenarioProgress.completed }} / {{ scenarioProgress.total || scenarioTotalExpected }}
+            </span>
+          </div>
+          <el-progress
+            :percentage="scenarioProgress.total ? Math.round((scenarioProgress.completed / scenarioProgress.total) * 100) : 0"
+            :stroke-width="8"
+            :show-text="false"
+          />
+          <p class="scenario-batch-hint">完成后将一次性汇总展示，请稍候</p>
+        </div>
+
+        <div v-else-if="scenarioResultsReady" class="scenario-output-wrap scenario-output-wrap--results">
+          <div class="case-toolbar">
+            <span class="case-stat">
+              已汇总 {{ scenarioTotalParsedCount }} / {{ scenarioTotalExpected }} 个场景
+            </span>
+            <button
+              v-if="activeScenarioJsonFormatted"
+              type="button"
+              class="case-toolbar-btn"
+              @click="copyScenarioJson"
+            >
+              复制当前 JSON
+            </button>
+          </div>
+
+          <div v-if="scenarioChosenCases.length > 1" class="scenario-case-tabs">
+            <button
+              v-for="tc in scenarioChosenCases"
+              :key="tc.id"
+              type="button"
+              class="scenario-case-tab"
+              :class="{ active: scenarioActiveCaseId === tc.id }"
+              @click="selectScenarioActiveCase(tc.id)"
+            >
+              {{ tc.title }}
+            </button>
+          </div>
+
+          <div class="scenario-variant-tabs">
+            <button
+              v-for="v in scenarioParsedList"
+              :key="v.id"
+              type="button"
+              class="scenario-variant-chip"
+              :class="{ active: scenarioActiveVariant === v.id, ok: v.ok }"
+              @click="selectScenarioVariant(v.id)"
+            >
+              <span class="scenario-variant-chip-label">{{ v.label }}</span>
+              <span v-if="v.ok" class="scenario-variant-chip-badge">✓</span>
+            </button>
+          </div>
+
+          <template v-if="activeScenarioParsed">
+            <p v-if="activeScenarioParsed.scenario_summary" class="scenario-active-summary">
+              {{ activeScenarioParsed.scenario_summary }}
+            </p>
+            <el-tabs v-model="scenarioResultTab" class="scenario-result-tabs">
+              <el-tab-pane label="时光轴" name="timeline">
+                <div class="scenario-timeline-layout">
+                  <ol class="scenario-timeline">
+                    <li
+                      v-for="step in activeScenarioTimeline"
+                      :key="step.id"
+                      class="scenario-timeline-item"
+                      :class="{
+                        active: scenarioSelectedStepId === step.id,
+                        robot: step.source === 'robot_script' || step.actor === 'robot',
+                        opponent: step.actor === 'opponent',
+                      }"
+                      @click="selectTimelineStep(step.id)"
+                    >
+                      <div class="scenario-timeline-dot" />
+                      <div class="scenario-timeline-body">
+                        <div class="scenario-timeline-head">
+                          <span class="scenario-timeline-step">第 {{ step.step }} 步</span>
+                          <span class="scenario-timeline-tag" :class="step.source">
+                            {{ step.source === 'robot_script' ? '机器人脚本' : '出牌序列' }}
+                          </span>
+                          <span class="scenario-timeline-action">{{ timelineStepLabel(step) }}</span>
+                        </div>
+                        <p v-if="step.cards" class="scenario-timeline-cards">{{ step.cards }}</p>
+                        <p v-if="step.card_type" class="scenario-timeline-meta">
+                          牌型 {{ step.card_type }}<template v-if="step.minor_size != null"> · minor {{ step.minor_size }}</template>
+                        </p>
+                      </div>
+                    </li>
+                  </ol>
+                  <aside v-if="activeScenarioStepDetail" class="scenario-step-detail">
+                    <h4 class="scenario-step-detail-title">步骤详情</h4>
+                    <dl class="scenario-step-dl">
+                      <template v-if="activeScenarioStepDetail.source === 'play_sequence'">
+                        <dt>角色</dt><dd>{{ activeScenarioStepDetail.actor || '—' }}</dd>
+                        <dt>动作</dt><dd>{{ activeScenarioStepDetail.action || '—' }}</dd>
+                        <dt>牌面</dt><dd>{{ activeScenarioStepDetail.cards || '—' }}</dd>
+                        <dt>牌型</dt>
+                        <dd>{{ activeScenarioStepDetail.card_type || '—' }}
+                          <template v-if="activeScenarioStepDetail.minor_size != null"> ({{ activeScenarioStepDetail.minor_size }})</template>
+                        </dd>
+                        <dt v-if="activeScenarioStepDetail.purpose">策略 / 验证点</dt>
+                        <dd v-if="activeScenarioStepDetail.purpose">{{ activeScenarioStepDetail.purpose }}</dd>
+                        <dt v-if="activeScenarioStepDetail.expected_result">预期</dt>
+                        <dd v-if="activeScenarioStepDetail.expected_result">{{ activeScenarioStepDetail.expected_result }}</dd>
+                      </template>
+                      <template v-else>
+                        <dt>指令</dt><dd>{{ activeScenarioStepDetail.command || '—' }}</dd>
+                        <dt>牌面</dt><dd>{{ activeScenarioStepDetail.cards || '—' }}</dd>
+                        <dt>牌型</dt>
+                        <dd>{{ activeScenarioStepDetail.card_type || '—' }}
+                          <template v-if="activeScenarioStepDetail.minor_size != null"> ({{ activeScenarioStepDetail.minor_size }})</template>
+                        </dd>
+                        <dt v-if="activeScenarioStepDetail.note">执行说明</dt>
+                        <dd v-if="activeScenarioStepDetail.note">{{ activeScenarioStepDetail.note }}</dd>
+                      </template>
+                    </dl>
+                  </aside>
+                  <p v-else class="scenario-step-hint">点击左侧步骤查看参数与策略说明</p>
+                </div>
+                <div v-if="activeScenarioParsed.backend_payload || activeScenarioParsed.robot_script" class="scenario-split-panels scenario-split-panels--compact">
+                  <div v-if="activeScenarioParsed.backend_payload" class="scenario-panel">
+                    <h4 class="scenario-panel-title">发给后端</h4>
+                    <pre class="scenario-panel-pre">{{ JSON.stringify(activeScenarioParsed.backend_payload, null, 2) }}</pre>
+                  </div>
+                  <div v-if="activeScenarioParsed.robot_script" class="scenario-panel">
+                    <h4 class="scenario-panel-title">机器人脚本摘要</h4>
+                    <pre class="scenario-panel-pre">{{ JSON.stringify(activeScenarioParsed.robot_script, null, 2) }}</pre>
+                  </div>
+                </div>
+              </el-tab-pane>
+              <el-tab-pane label="JSON 配置" name="json">
+                <pre class="scenario-json-pre">{{ activeScenarioJsonFormatted }}</pre>
+              </el-tab-pane>
+            </el-tabs>
+          </template>
+
+        </div>
+
+        <div v-else-if="!scenarioGenerating" class="case-welcome scenario-welcome-sm">
+          <p class="case-welcome-desc">右侧已选用例后，点下方「生成全部场景」（最多 3 条并行）</p>
+        </div>
+        </div>
+      </div>
+
+      <template #footer>
+        <div class="case-dialog-footer">
+          <button type="button" class="case-footer-ghost" @click="scenarioDialogVisible = false">关闭</button>
+          <div class="case-dialog-footer-actions">
+            <button
+              v-if="scenarioGenerating"
+              type="button"
+              class="case-footer-stop"
+              @click="stopScenarioGenerate"
+            >
+              停止生成
+            </button>
+            <template v-else>
+              <button
+                v-if="scenarioResultsReady && scenarioParsedCount > 0"
+                type="button"
+                class="case-footer-ghost"
+                :disabled="scenarioSavingAll"
+                @click="saveScenarioToHistory"
+              >
+                保存当前
+              </button>
+              <button
+                v-if="scenarioResultsReady && scenarioTotalParsedCount > 1"
+                type="button"
+                class="case-footer-primary"
+                :disabled="scenarioSavingAll"
+                @click="saveAllScenariosToHistory"
+              >
+                全部保存 ({{ scenarioTotalParsedCount }})
+              </button>
+              <button
+                v-else-if="scenarioResultsReady && scenarioTotalParsedCount === 1"
+                type="button"
+                class="case-footer-primary"
+                @click="saveScenarioToHistory"
+              >
+                保存到用例
+              </button>
+              <button
+                type="button"
+                :class="scenarioResultsReady ? 'case-footer-secondary case-footer-primary' : 'case-footer-primary'"
+                :disabled="!selectedAppId || !scenarioSelectedCaseIds.length"
+                @click="startGenerateScenario"
+              >
+                <el-icon><Collection /></el-icon>
+                {{ scenarioResultsReady ? '重新生成' : '生成全部场景' }}
+              </button>
+            </template>
+          </div>
+        </div>
       </template>
     </el-dialog>
   </div>
@@ -653,10 +2641,69 @@ function renderMarkdown(text: string): string {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 24px;
+  gap: 16px;
+  padding: 10px 16px 10px 12px;
   background: rgba(255, 255, 255, 0.85);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid rgba(99, 102, 241, 0.08);
+}
+
+.topbar-start {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+
+.topbar-assistants {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.topbar-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.topbar-end {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  margin-left: auto;
+  padding-right: 4px;
+}
+
+.topbar-app-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 168px;
+  max-width: 220px;
+}
+
+.topbar-app-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: #94a3b8;
+  line-height: 1;
+  padding-right: 2px;
+}
+
+.topbar-app-select {
+  width: 100%;
+}
+
+.topbar-app-select :deep(.el-input__wrapper) {
+  border-radius: 10px;
+  box-shadow: 0 0 0 1px #e2e8f0 inset;
 }
 
 .topbar-left {
@@ -699,13 +2746,26 @@ function renderMarkdown(text: string): string {
 }
 
 .app-select {
-  width: 180px;
+  display: none;
 }
 
 .app-select :deep(.el-input__wrapper) {
-  border-radius: 10px;
-  box-shadow: 0 0 0 1px #e2e8f0 inset;
+  display: none;
 }
+
+.gen-case-btn--compact {
+  flex: none;
+  width: auto;
+  min-width: 96px;
+  padding: 5px 10px;
+  font-size: 11px;
+  border-radius: 8px;
+}
+
+.gen-case-btn--compact .el-icon {
+  font-size: 14px;
+}
+
 
 /* 消息滚动区 */
 .chat-scroll {
@@ -1131,6 +3191,7 @@ function renderMarkdown(text: string): string {
 
 /* ===== 右侧面板 ===== */
 .resource-panel {
+  min-height: 0;
   overflow-y: auto;
   padding: 20px 16px;
   background: rgba(255, 255, 255, 0.6);
@@ -1139,6 +3200,20 @@ function renderMarkdown(text: string): string {
   display: flex;
   flex-direction: column;
   gap: 16px;
+}
+
+.resource-card--card-types {
+  flex: 1;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+}
+
+.resource-body--card-types {
+  flex: 1;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
 }
 
 .resource-card {
@@ -1161,6 +3236,355 @@ function renderMarkdown(text: string): string {
   background: #fafbfc;
 }
 
+.resource-count-badge {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 600;
+  color: #4f46e5;
+  background: #eef2ff;
+  padding: 2px 8px;
+  border-radius: 10px;
+}
+
+.resource-card--rules-docs {
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+}
+
+.resource-head-upload {
+  margin-left: auto;
+}
+
+.resource-rules-docs-tabs {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1;
+}
+
+.resource-rules-docs-tabs :deep(.el-tabs__header) {
+  margin: 0;
+  padding: 0 8px;
+  border-bottom: 1px solid #f1f5f9;
+  background: #fafbfc;
+}
+
+.resource-rules-docs-tabs :deep(.el-tabs__nav-wrap::after) {
+  display: none;
+}
+
+.resource-rules-docs-tabs :deep(.el-tabs__item) {
+  height: 36px;
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #64748b;
+}
+
+.resource-rules-docs-tabs :deep(.el-tabs__item.is-active) {
+  color: #4f46e5;
+  font-weight: 600;
+}
+
+.resource-rules-docs-tabs :deep(.el-tabs__active-bar) {
+  background-color: #6366f1;
+  height: 2px;
+}
+
+.resource-rules-docs-tabs :deep(.el-tabs__content) {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.resource-rules-docs-tabs :deep(.el-tab-pane) {
+  height: 100%;
+}
+
+.resource-tab-label {
+  vertical-align: middle;
+}
+
+.resource-tab-count {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  color: #4f46e5;
+  background: #eef2ff;
+  border-radius: 8px;
+  vertical-align: middle;
+}
+
+.resource-tab-body {
+  padding: 10px;
+  max-height: 200px;
+  overflow-y: auto;
+  min-height: 100px;
+}
+
+.resource-card--cases {
+  max-height: 280px;
+  display: flex;
+  flex-direction: column;
+}
+
+.tc-batch-toolbar {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px 0;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.tc-batch-btn {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #fff;
+  font-size: 11px;
+  font-weight: 500;
+  color: #475569;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.tc-batch-btn:hover:not(:disabled) {
+  background: #eef2ff;
+  border-color: #c7d2fe;
+  color: #4f46e5;
+}
+
+.tc-batch-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.tc-batch-btn--danger:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: #fecaca;
+  color: #dc2626;
+}
+
+.report-dialog-body {
+  min-height: 200px;
+}
+
+.report-summary-cards {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.report-stat-card {
+  padding: 12px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #eef2ff, #faf5ff);
+  border: 1px solid #e0e7ff;
+  text-align: center;
+}
+
+.report-stat-num {
+  display: block;
+  font-size: 22px;
+  font-weight: 700;
+  color: #4f46e5;
+}
+
+.report-stat-label {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.report-meta {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.report-table-wrap {
+  max-height: 45vh;
+  overflow: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.report-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.report-table th,
+.report-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid #f1f5f9;
+  text-align: left;
+}
+
+.report-table th {
+  background: #f8fafc;
+  font-weight: 600;
+  color: #64748b;
+  position: sticky;
+  top: 0;
+}
+
+.report-cell-title {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.report-cell-sub {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #94a3b8;
+}
+
+@media (max-width: 640px) {
+  .report-summary-cards {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+
+.resource-body--cases {
+  flex: 1;
+  min-height: 0;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.test-case-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border-left: 3px solid transparent;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.test-case-row:hover {
+  background: #f8fafc;
+}
+
+.test-case-row--has-scenarios,
+.test-case-row--ready {
+  background: #f5f3ff;
+  border-left-color: #a78bfa;
+}
+
+.test-case-row--pass {
+  background: #f0fdf4;
+  border-left-color: #22c55e;
+}
+
+.test-case-row--fail {
+  background: #fef2f2;
+  border-left-color: #ef4444;
+}
+
+.test-case-row--running {
+  background: #eff6ff;
+  border-left-color: #3b82f6;
+}
+
+.test-case-row--selected {
+  background: #eef2ff !important;
+  border-left-color: #6366f1 !important;
+  outline: 1px solid #c7d2fe;
+}
+
+.test-case-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #eef2ff, #ede9fe);
+  color: #6366f1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  font-size: 14px;
+}
+
+.test-case-icon--saved {
+  background: linear-gradient(135deg, #ede9fe, #ddd6fe);
+  color: #7c3aed;
+}
+
+.test-case-scenario-badge {
+  display: inline-block;
+  margin-left: 4px;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #5b21b6;
+  background: #ede9fe;
+  line-height: 1.5;
+  vertical-align: middle;
+}
+
+.test-case-status.ready {
+  color: #7c3aed;
+}
+
+.test-case-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.test-case-title {
+  display: block;
+  font-size: 12px;
+  font-weight: 500;
+  color: #334155;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.test-case-meta {
+  display: block;
+  font-size: 10px;
+  color: #94a3b8;
+  margin-top: 2px;
+}
+
+.test-case-status {
+  font-weight: 500;
+}
+
+.test-case-status.pending {
+  color: #64748b;
+}
+
+.test-case-status.pass {
+  color: #16a34a;
+}
+
+.test-case-status.fail {
+  color: #dc2626;
+}
+
+.test-case-status.running {
+  color: #6366f1;
+}
+
 .resource-body {
   padding: 10px;
   display: flex;
@@ -1177,6 +3601,33 @@ function renderMarkdown(text: string): string {
   font-size: 12px;
   color: #5b21b6;
   line-height: 1.5;
+}
+
+.rule-chip.clickable {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.rule-chip.clickable:hover {
+  background: #ede9fe;
+  border-color: #c4b5fd;
+}
+
+.rule-chip-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rule-chip-arrow {
+  color: #a78bfa;
+  font-size: 14px;
+  margin-left: 8px;
+  flex-shrink: 0;
 }
 
 .doc-row {
@@ -1230,6 +3681,221 @@ function renderMarkdown(text: string): string {
   color: #94a3b8;
   padding: 16px 8px;
   margin: 0;
+}
+
+/* 牌型列表 */
+.card-type-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  max-height: 100%;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.card-type-list-item {
+  margin: 0;
+  padding: 0;
+}
+
+.card-type-list-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  background: transparent;
+  border-radius: 8px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.15s;
+  gap: 8px;
+}
+
+.card-type-list-main:hover {
+  background: #f1f5f9;
+}
+
+.card-type-list-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.card-type-played-badge {
+  font-size: 10px;
+  color: #16a34a;
+  background: #dcfce7;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.card-type-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  max-height: 70vh;
+  min-height: 360px;
+}
+
+.card-type-detail-table-wrap {
+  flex: 1;
+  min-height: 240px;
+  overflow: hidden;
+}
+
+.card-type-detail-toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.card-type-detail-filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.card-type-detail-total {
+  font-size: 13px;
+  color: #64748b;
+}
+
+.card-type-detail-pagination {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+}
+
+.card-type-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.card-type-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: #334155;
+}
+
+.card-type-code {
+  font-size: 10px;
+  background: #f1f5f9;
+  color: #6366f1;
+  padding: 1px 6px;
+  border-radius: 3px;
+}
+
+.card-type-count {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+/* 规则详情 */
+.rule-detail-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.rule-meta-bar {
+  display: flex;
+  gap: 12px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.rule-version {
+  background: #f1f5f9;
+  padding: 2px 8px;
+  border-radius: 4px;
+}
+
+.rule-markdown {
+  font-size: 14px;
+  line-height: 1.8;
+  color: #1e293b;
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 16px;
+  background: #fafbff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.rule-markdown :deep(h1),
+.rule-markdown :deep(h2),
+.rule-markdown :deep(h3) {
+  margin: 16px 0 8px;
+  color: #1e1b4b;
+}
+
+.rule-markdown :deep(h2) {
+  font-size: 18px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.rule-markdown :deep(h3) {
+  font-size: 15px;
+}
+
+.rule-markdown :deep(p) {
+  margin: 6px 0;
+}
+
+.rule-markdown :deep(code) {
+  background: #f1f5f9;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 13px;
+  color: #6366f1;
+}
+
+.rule-markdown :deep(pre) {
+  background: #1e293b;
+  color: #e2e8f0;
+  padding: 12px 16px;
+  border-radius: 8px;
+  overflow-x: auto;
+  font-size: 13px;
+}
+
+.rule-markdown :deep(table) {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  margin: 8px 0;
+}
+
+.rule-markdown :deep(th),
+.rule-markdown :deep(td) {
+  border: 1px solid #e2e8f0;
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.rule-markdown :deep(th) {
+  background: #f1f5f9;
+  font-weight: 600;
+}
+
+.rule-markdown :deep(ul),
+.rule-markdown :deep(ol) {
+  padding-left: 20px;
+  margin: 6px 0;
+}
+
+.rule-markdown :deep(li) {
+  margin: 3px 0;
 }
 
 .resource-action-btn {
@@ -1387,15 +4053,15 @@ function renderMarkdown(text: string): string {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  width: 100%;
-  padding: 12px 0;
+  gap: 6px;
+  padding: 10px 16px;
   border: 1.5px dashed #c7d2fe;
   border-radius: 12px;
   background: linear-gradient(135deg, #fafbff, #f0f2ff);
   color: #6366f1;
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 500;
+  line-height: 1.35;
   cursor: pointer;
   transition: background 0.2s, border-color 0.2s, transform 0.15s;
 }
@@ -1411,37 +4077,1232 @@ function renderMarkdown(text: string): string {
   cursor: not-allowed;
 }
 
-.case-dialog-body {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  max-height: 60vh;
-  overflow-y: auto;
+.gen-case-btn--scenario {
+  border-style: solid;
+  border-color: #ddd6fe;
+  background: linear-gradient(135deg, #faf5ff, #f5f3ff);
+  color: #7c3aed;
 }
 
-.case-think {
+.gen-case-btn--scenario:hover:not(:disabled) {
+  background: linear-gradient(135deg, #ede9fe, #ddd6fe);
+  border-color: #a78bfa;
+}
+
+.test-case-row {
+  cursor: pointer;
+}
+
+.scenario-case-pick-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.scenario-badge {
+  background: linear-gradient(135deg, #7c3aed, #a855f7);
+}
+
+.scenario-case-preview {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid #e0e7ff;
+}
+
+.scenario-case-label {
+  font-size: 11px;
+  color: #94a3b8;
+  display: block;
+  margin-bottom: 4px;
+}
+
+.scenario-case-prompt,
+.scenario-case-expected {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #64748b;
+  line-height: 1.5;
+}
+
+.scenario-no-case {
+  padding: 12px;
+}
+
+.scenario-output-wrap {
+  border-radius: 14px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  overflow: visible;
+}
+
+.scenario-output-wrap--results {
+  display: flex;
+  flex-direction: column;
+}
+
+.scenario-json-pre {
+  margin: 0;
+  padding: 14px 16px;
+  max-height: none;
+  overflow: visible;
+  font-size: 12px;
+  line-height: 1.6;
+  font-family: 'SF Mono', 'Menlo', 'Consolas', monospace;
+  color: #334155;
+  background: #fafbff;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.scenario-split-panels {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid #f1f5f9;
+}
+
+@media (max-width: 720px) {
+  .scenario-split-panels {
+    grid-template-columns: 1fr;
+  }
+}
+
+.scenario-panel {
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  overflow: hidden;
+}
+
+.scenario-panel-title {
+  margin: 0;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #4f46e5;
+  background: #eef2ff;
+  border-bottom: 1px solid #e0e7ff;
+}
+
+.scenario-panel-pre {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 20vh;
+  overflow: auto;
+  font-size: 11px;
+  line-height: 1.5;
+  font-family: 'SF Mono', 'Menlo', 'Consolas', monospace;
+}
+
+.scenario-welcome-sm {
+  padding: 24px;
+}
+
+.scenario-picker-block {
+  margin-bottom: 12px;
+}
+
+.scenario-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.scenario-picker-limit {
+  font-size: 11px;
+  font-weight: 600;
+  color: #7c3aed;
+}
+
+.scenario-transfer {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  gap: 12px;
+  align-items: stretch;
+}
+
+.scenario-transfer-panel {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #fff;
+  overflow: hidden;
+}
+
+.scenario-transfer-panel--chosen {
+  border-color: #c4b5fd;
+  background: #faf5ff;
+}
+
+.scenario-transfer-panel-title {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #334155;
+  text-align: center;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.scenario-transfer-panel--chosen .scenario-transfer-panel-title {
+  color: #5b21b6;
+  background: #ede9fe;
+  border-bottom-color: #ddd6fe;
+}
+
+.scenario-transfer-list {
+  flex: 1;
+  min-height: 140px;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 8px 10px;
+}
+
+.scenario-transfer-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 6px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.scenario-transfer-row:hover {
+  background: #f1f5f9;
+}
+
+.scenario-transfer-panel--chosen .scenario-transfer-row:hover {
+  background: #f3e8ff;
+}
+
+.scenario-transfer-checkbox {
+  margin-top: 2px;
+  flex-shrink: 0;
+  accent-color: #7c3aed;
+}
+
+.scenario-transfer-label {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+  color: #334155;
+}
+
+.scenario-transfer-empty {
+  margin: 0;
+  padding: 16px 8px;
+  font-size: 11px;
+  color: #94a3b8;
+  text-align: center;
+}
+
+.scenario-transfer-actions {
+  display: flex;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.scenario-transfer-panel--chosen .scenario-transfer-actions {
+  background: #f5f3ff;
+  border-top-color: #ede9fe;
+}
+
+.scenario-transfer-action-btn {
+  flex: 1;
+  padding: 5px 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #fff;
+  font-size: 11px;
+  color: #475569;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.scenario-transfer-action-btn:hover:not(:disabled) {
+  border-color: #c7d2fe;
+  color: #4f46e5;
+  background: #eef2ff;
+}
+
+.scenario-transfer-action-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.scenario-transfer-mid {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 8px 4px;
+  min-width: 88px;
+}
+
+.scenario-transfer-arrow {
+  font-size: 14px;
+  font-weight: 700;
+  color: #a78bfa;
+  letter-spacing: -2px;
+  line-height: 1;
+}
+
+.scenario-transfer-arrow--back {
+  color: #c4b5fd;
+}
+
+.scenario-transfer-main-btn {
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #6366f1, #7c3aed);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 0.15s, transform 0.1s;
+}
+
+.scenario-transfer-main-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  opacity: 0.95;
+}
+
+.scenario-transfer-main-btn--remove {
+  background: #fff;
+  color: #7c3aed;
+  border: 1px solid #c4b5fd;
+}
+
+.scenario-transfer-main-btn--remove:hover:not(:disabled) {
+  background: #f5f3ff;
+}
+
+.scenario-transfer-main-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+  transform: none;
+}
+
+@media (max-width: 720px) {
+  .scenario-transfer {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto auto auto;
+  }
+
+  .scenario-transfer-mid {
+    flex-direction: row;
+    flex-wrap: wrap;
+    justify-content: center;
+    min-width: 0;
+  }
+}
+
+.scenario-batch-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px 8px;
+  font-size: 13px;
+  color: #475569;
+}
+
+.scenario-batch-progress-num {
+  margin-left: auto;
+  font-weight: 600;
+  color: #7c3aed;
+}
+
+.scenario-output-wrap--loading {
+  padding-bottom: 14px;
+}
+
+.scenario-output-wrap--loading :deep(.el-progress) {
+  padding: 0 16px 8px;
+}
+
+.scenario-batch-hint {
+  margin: 0;
+  padding: 0 16px 12px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.scenario-case-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.scenario-case-tab {
+  max-width: 100%;
+  padding: 5px 12px;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+  background: #fff;
+  font-size: 12px;
+  color: #475569;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scenario-case-tab.active {
+  border-color: #7c3aed;
+  background: #f5f3ff;
+  color: #5b21b6;
+  font-weight: 600;
+}
+
+.scenario-case-pick-title {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+  margin-bottom: 4px;
+}
+
+.scenario-case-pick-prompt {
+  display: block;
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scenario-variant-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 12px;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.scenario-variant-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+  font-size: 12px;
+  color: #64748b;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.scenario-variant-chip.active {
+  border-color: #7c3aed;
+  background: #f5f3ff;
+  color: #5b21b6;
+  font-weight: 600;
+}
+
+.scenario-variant-chip.ok .scenario-variant-chip-badge {
+  color: #16a34a;
+}
+
+.scenario-variant-chip.streaming {
+  border-color: #fcd34d;
+  background: #fffbeb;
+}
+
+.scenario-variant-chip-badge.spin {
+  animation: pulse 1s infinite;
+}
+
+.scenario-active-summary {
+  margin: 0;
+  padding: 10px 14px;
+  font-size: 12px;
+  color: #475569;
+  background: #faf5ff;
+  border-bottom: 1px solid #f3e8ff;
+}
+
+.scenario-result-tabs {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.scenario-result-tabs :deep(.el-tabs__header) {
+  margin: 0 12px;
+  flex-shrink: 0;
+}
+
+.scenario-result-tabs :deep(.el-tabs__content) {
+  flex: 1;
+  min-height: 0;
+  padding: 0 12px 12px;
+  overflow: visible;
+}
+
+.scenario-result-tabs :deep(.el-tab-pane) {
+  max-height: min(52vh, 560px);
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.scenario-timeline-layout {
+  display: grid;
+  grid-template-columns: 1fr minmax(200px, 280px);
+  gap: 12px;
+  align-items: start;
+}
+
+@media (max-width: 800px) {
+  .scenario-timeline-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
+.scenario-timeline {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0 0 0 8px;
+  border-left: 2px solid #e2e8f0;
+}
+
+.scenario-timeline-item {
+  position: relative;
+  padding: 0 0 16px 20px;
+  cursor: pointer;
+}
+
+.scenario-timeline-item:last-child {
+  padding-bottom: 4px;
+}
+
+.scenario-timeline-dot {
+  position: absolute;
+  left: -7px;
+  top: 4px;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #94a3b8;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px #e2e8f0;
+}
+
+.scenario-timeline-item.robot .scenario-timeline-dot {
+  background: #7c3aed;
+}
+
+.scenario-timeline-item.opponent .scenario-timeline-dot {
+  background: #f59e0b;
+}
+
+.scenario-timeline-item.active .scenario-timeline-dot {
+  box-shadow: 0 0 0 2px #7c3aed;
+  transform: scale(1.15);
+}
+
+.scenario-timeline-body {
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.scenario-timeline-item:hover .scenario-timeline-body,
+.scenario-timeline-item.active .scenario-timeline-body {
+  background: #f8fafc;
+  border-color: #e2e8f0;
+}
+
+.scenario-timeline-item.active .scenario-timeline-body {
+  background: #f5f3ff;
+  border-color: #ddd6fe;
+}
+
+.scenario-timeline-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.scenario-timeline-step {
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.scenario-timeline-tag {
+  font-size: 10px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: #e2e8f0;
+  color: #475569;
+}
+
+.scenario-timeline-tag.robot_script {
+  background: #ede9fe;
+  color: #5b21b6;
+}
+
+.scenario-timeline-action {
+  color: #64748b;
+}
+
+.scenario-timeline-cards {
+  margin: 6px 0 0;
+  font-size: 12px;
+  font-family: 'SF Mono', Menlo, Consolas, monospace;
+  color: #334155;
+  word-break: break-all;
+}
+
+.scenario-timeline-meta {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.scenario-step-detail {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  max-height: min(40vh, 360px);
+  overflow-y: auto;
+  position: sticky;
+  top: 0;
+}
+
+.scenario-step-detail-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.scenario-step-dl {
+  margin: 0;
+  font-size: 12px;
+}
+
+.scenario-step-dl dt {
+  color: #94a3b8;
+  font-weight: 500;
+  margin-top: 8px;
+}
+
+.scenario-step-dl dt:first-child {
+  margin-top: 0;
+}
+
+.scenario-step-dl dd {
+  margin: 2px 0 0;
+  color: #334155;
+  line-height: 1.5;
+}
+
+.scenario-step-hint {
+  margin: 12px 0 0;
+  font-size: 12px;
+  color: #94a3b8;
+  align-self: center;
+}
+
+.scenario-split-panels--compact {
+  margin-top: 8px;
+}
+
+.scenario-stream-preview {
+  min-height: 80px;
+}
+
+.case-footer-secondary {
+  background: #f1f5f9 !important;
+  color: #475569 !important;
+  border: 1px solid #e2e8f0 !important;
+}
+
+.inline-hint {
   margin: 0;
 }
 
-.case-think-content {
-  max-height: 180px;
+/* 测试用例详情弹窗 */
+.test-case-detail-shell {
+  min-height: 320px;
+}
+
+.test-case-detail-tabs :deep(.el-tabs__content) {
+  padding-top: 8px;
+}
+
+.tab-count {
+  margin-left: 4px;
+  font-size: 11px;
+  color: #6366f1;
+  background: #eef2ff;
+  padding: 0 6px;
+  border-radius: 8px;
+}
+
+.tc-detail-block {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.tc-detail-label {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.tc-detail-text {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.7;
+  color: #334155;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tc-detail-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tc-tag {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #475569;
+}
+
+.tc-scenario-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tc-scenario-list :deep(.el-collapse) {
+  border: none;
+}
+
+.tc-scenario-list :deep(.el-collapse-item) {
+  margin-bottom: 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #fff;
+}
+
+.tc-scenario-list :deep(.el-collapse-item__header) {
+  padding: 0 12px;
+  height: auto;
+  min-height: 44px;
+  border: none;
+  background: #fafbff;
+}
+
+.tc-scenario-list :deep(.el-collapse-item__wrap) {
+  border: none;
+}
+
+.tc-scenario-list :deep(.el-collapse-item__content) {
+  padding: 12px 14px 14px;
+}
+
+.tc-scenario-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  gap: 8px;
+  padding-right: 8px;
+}
+
+.tc-scenario-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  text-align: left;
+}
+
+.tc-scenario-time {
+  font-size: 11px;
+  color: #94a3b8;
+  flex-shrink: 0;
+}
+
+.tc-scenario-summary {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: #64748b;
+  line-height: 1.5;
+}
+
+.tc-scenario-section {
+  margin-top: 12px;
+}
+
+.tc-section-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #4f46e5;
+}
+
+.tc-json-details {
+  margin-top: 10px;
+}
+
+.tc-json-details summary {
+  font-size: 12px;
+  color: #6366f1;
+  cursor: pointer;
+  margin-bottom: 8px;
+}
+
+.tc-exec-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.tc-exec-table th,
+.tc-exec-table td {
+  border: 1px solid #e2e8f0;
+  padding: 8px 10px;
+  text-align: left;
+}
+
+.tc-exec-table th {
+  background: #f8fafc;
+  color: #64748b;
+  font-weight: 600;
+}
+
+.tc-exec-empty {
+  text-align: center;
+  color: #94a3b8;
+  font-style: italic;
+  padding: 20px 10px !important;
+}
+
+.tc-exec-placeholder {
+  border-radius: 10px;
+  border: 1px dashed #cbd5e1;
+  background: #f8fafc;
+  overflow: hidden;
+}
+
+/* ===== 测试用例生成弹窗（对齐测试大厅 / 聊天室） ===== */
+:deep(.case-gen-dialog) {
+  border-radius: 20px;
+  overflow: hidden;
+  background: linear-gradient(165deg, #f0f2ff 0%, #fafbff 45%, #fff 100%);
+  box-shadow: 0 24px 64px rgba(99, 102, 241, 0.18);
+}
+
+:deep(.case-gen-dialog .el-dialog__header) {
+  padding: 0;
+  margin: 0;
+  border-bottom: 1px solid rgba(99, 102, 241, 0.1);
+  background: rgba(255, 255, 255, 0.9);
+  backdrop-filter: blur(12px);
+}
+
+:deep(.case-gen-dialog .el-dialog__headerbtn) {
+  top: 18px;
+  right: 18px;
+  width: 32px;
+  height: 32px;
+}
+
+:deep(.case-gen-dialog .el-dialog__body) {
+  padding: 16px 20px 8px;
+}
+
+:deep(.scenario-gen-dialog.el-dialog) {
+  max-height: 92vh;
+  margin-top: 4vh !important;
+  margin-bottom: 4vh !important;
+  display: flex !important;
+  flex-direction: column !important;
+}
+
+:deep(.scenario-gen-dialog .el-dialog__body) {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: calc(92vh - 128px);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 20px 8px;
+}
+
+.scenario-dialog-shell {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.scenario-dialog-top {
+  flex-shrink: 0;
+}
+
+.scenario-dialog-scroll {
+  flex: 1;
+  min-height: 200px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding-right: 2px;
+}
+
+.scenario-dialog-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.scenario-dialog-scroll::-webkit-scrollbar-thumb {
+  background: #c7d2fe;
+  border-radius: 3px;
+}
+
+.scenario-results-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #f5f3ff;
+  border: 1px solid #ddd6fe;
+  font-size: 12px;
+}
+
+.scenario-results-topbar-label {
+  font-weight: 600;
+  color: #5b21b6;
+}
+
+.scenario-results-topbar-hint {
+  color: #94a3b8;
+}
+
+:deep(.case-gen-dialog .el-dialog__footer) {
+  padding: 12px 20px 18px;
+  border-top: 1px solid rgba(99, 102, 241, 0.08);
+  background: rgba(255, 255, 255, 0.75);
+}
+
+.case-dialog-header {
+  padding: 16px 52px 16px 20px;
+}
+
+.case-dialog-header-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.case-dialog-badge {
+  width: 44px;
+  height: 44px;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.case-dialog-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: #1e1b4b;
+}
+
+.case-dialog-sub {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.case-dialog-shell {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-height: min(68vh, 640px);
   overflow-y: auto;
 }
 
-.case-output {
-  background: #fafbff;
-  border: 1px solid #e2e8f0;
+.case-dialog-shell:not(.scenario-dialog-shell) {
+  max-height: min(68vh, 640px);
+  overflow-y: auto;
+}
+
+/* 功能说明 */
+.case-intro {
+  padding: 14px 16px;
   border-radius: 12px;
+  background: linear-gradient(135deg, #eef2ff 0%, #faf5ff 100%);
+  border: 1px solid #e0e7ff;
+}
+
+.case-intro-text {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.75;
+  color: #475569;
+}
+
+.case-intro-text strong {
+  color: #4f46e5;
+  font-weight: 600;
+}
+
+/* 测试要求输入 */
+.case-composer {
+  flex-shrink: 0;
+}
+
+.case-input-label {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #334155;
+}
+
+.case-composer-inner {
+  padding: 10px 12px;
+  border: 1.5px solid #c7d2fe;
+  border-radius: 14px;
+  background: #fff;
+  box-shadow: 0 2px 12px rgba(99, 102, 241, 0.06);
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.case-composer-inner:focus-within {
+  border-color: #818cf8;
+  box-shadow: 0 4px 20px rgba(99, 102, 241, 0.12);
+}
+
+.case-composer-input :deep(.el-textarea__inner) {
+  border: none;
+  box-shadow: none !important;
+  padding: 2px 0;
+  font-size: 14px;
+  line-height: 1.65;
+  color: #1e293b;
+  background: transparent;
+}
+
+/* 三路进度卡片 — 同 think-block 风格 */
+.case-stream-cards {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.case-stream-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+
+.case-stream-card.active {
+  border-color: #c7d2fe;
+  box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.08);
+}
+
+.case-stream-card.done {
+  border-color: #bbf7d0;
+  background: linear-gradient(135deg, #fff, #f0fdf4);
+}
+
+.case-stream-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #cbd5e1;
+  flex-shrink: 0;
+}
+
+.case-stream-card.active .case-stream-dot {
+  background: #6366f1;
+  animation: dotPulse 1.2s ease-in-out infinite;
+}
+
+.case-stream-card.done .case-stream-dot {
+  background: #22c55e;
+}
+
+.case-stream-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.case-stream-status {
+  margin-left: auto;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.case-stream-status.done {
+  color: #15803d;
+  font-weight: 500;
+}
+
+/* 导入条 */
+.case-import-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  background: linear-gradient(135deg, #eef2ff, #f5f3ff);
+  border: 1px solid #c7d2fe;
+  border-radius: 12px;
+}
+
+.case-import-count {
+  font-size: 12px;
+  color: #64748b;
+  margin-left: auto;
+}
+
+.case-import-count strong {
+  color: #4f46e5;
+}
+
+.case-import-btn {
+  padding: 7px 16px;
+  border: none;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #6366f1, #7c3aed);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(99, 102, 241, 0.35);
+  transition: opacity 0.15s, transform 0.15s;
+}
+
+.case-import-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.case-import-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.csv-table tr.selected td {
+  background: #eef2ff !important;
+}
+
+/* Tabs — 胶囊风格 */
+.case-tabs {
+  margin: 0;
+}
+
+.case-tabs :deep(.el-tabs__header) {
+  margin: 0 0 10px;
+  border: none;
+}
+
+.case-tabs :deep(.el-tabs__nav-wrap::after) {
+  display: none;
+}
+
+.case-tabs :deep(.el-tabs__nav) {
+  gap: 6px;
+  border: none;
+}
+
+.case-tabs :deep(.el-tabs__item) {
+  height: 34px;
+  padding: 0 16px !important;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #64748b;
+  border: 1px solid transparent;
+  transition: all 0.15s;
+}
+
+.case-tabs :deep(.el-tabs__item:hover) {
+  color: #6366f1;
+  background: #f8fafc;
+}
+
+.case-tabs :deep(.el-tabs__item.is-active) {
+  color: #4f46e5;
+  background: #fff;
+  border-color: #c7d2fe;
+  box-shadow: 0 2px 8px rgba(99, 102, 241, 0.12);
+}
+
+.case-tabs :deep(.el-tabs__active-bar) {
+  display: none;
+}
+
+.case-tab-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 200px;
+}
+
+.case-result-card {
+  border-radius: 14px;
+  background: #fff;
+  border: 1px solid #e2e8f0;
   overflow: hidden;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
 }
 
 .case-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 14px;
-  background: #f8fafc;
-  border-bottom: 1px solid #e2e8f0;
+  padding: 10px 14px;
+  background: rgba(248, 250, 252, 0.9);
+  border-bottom: 1px solid #f1f5f9;
 }
 
 .case-stat {
@@ -1449,47 +5310,228 @@ function renderMarkdown(text: string): string {
   color: #94a3b8;
 }
 
+.case-stat-num {
+  font-size: 15px;
+  font-weight: 600;
+  color: #4f46e5;
+}
+
+.case-toolbar-btn {
+  border: none;
+  background: transparent;
+  font-size: 12px;
+  color: #6366f1;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 6px;
+  transition: background 0.15s;
+}
+
+.case-toolbar-btn:hover {
+  background: #eef2ff;
+}
+
+.case-stream-panel {
+  padding: 14px 16px;
+}
+
+.case-stream-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #6366f1;
+}
+
 .case-markdown {
-  padding: 16px;
+  padding: 14px 16px;
   margin: 0;
   font-size: 13px;
   line-height: 1.7;
-  color: #334155;
+  color: #475569;
   white-space: pre-wrap;
   word-break: break-word;
   font-family: 'SF Mono', 'Menlo', 'Consolas', monospace;
-  background: #fff;
-  max-height: 50vh;
+  background: #fafbff;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  max-height: 28vh;
   overflow-y: auto;
 }
 
-.case-empty {
+.case-welcome {
   text-align: center;
-  padding: 40px;
-  color: #94a3b8;
+  padding: 48px 24px;
+  border-radius: 14px;
+  background: #fff;
+  border: 1px dashed #c7d2fe;
 }
 
-/* 表格样式 */
-.case-markdown :deep(table) {
+.case-welcome-icon {
+  width: 56px;
+  height: 56px;
+  margin: 0 auto 16px;
+  border-radius: 16px;
+  background: linear-gradient(135deg, #eef2ff, #ede9fe);
+  color: #6366f1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 28px;
+}
+
+.case-welcome-title {
+  margin: 0 0 8px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.case-welcome-desc {
+  margin: 0;
+  font-size: 13px;
+  color: #94a3b8;
+  line-height: 1.6;
+}
+
+.case-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.case-dialog-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.case-footer-ghost {
+  padding: 9px 20px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #fff;
+  color: #64748b;
+  font-size: 14px;
+  cursor: pointer;
+  transition: border-color 0.15s, color 0.15s;
+}
+
+.case-footer-ghost:hover {
+  border-color: #c7d2fe;
+  color: #4f46e5;
+}
+
+.case-footer-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 22px;
+  border: none;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #6366f1, #7c3aed);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(99, 102, 241, 0.35);
+  transition: transform 0.15s, opacity 0.15s;
+}
+
+.case-footer-primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+}
+
+.case-footer-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  transform: none;
+  box-shadow: none;
+}
+
+.case-footer-stop {
+  padding: 9px 22px;
+  border: none;
+  border-radius: 10px;
+  background: #ef4444;
+  color: #fff;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: 0 2px 10px rgba(239, 68, 68, 0.35);
+}
+
+.case-table-wrap {
+  max-height: 42vh;
+  overflow: auto;
+}
+
+.csv-table {
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
 }
 
-.case-markdown :deep(th),
-.case-markdown :deep(td) {
-  border: 1px solid #e2e8f0;
-  padding: 6px 8px;
+.csv-table th,
+.csv-table td {
+  border-bottom: 1px solid #f1f5f9;
+  padding: 8px 10px;
   text-align: left;
+  white-space: nowrap;
 }
 
-.case-markdown :deep(th) {
-  background: #f1f5f9;
+.csv-table th {
+  background: #fafbff;
   font-weight: 600;
-  color: #475569;
+  color: #4338ca;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  border-bottom: 1px solid #e2e8f0;
 }
 
-.case-markdown :deep(tr:hover) {
+.csv-table tbody tr:hover td {
   background: #f8fafc;
+}
+
+.csv-table td code {
+  background: #f1f5f9;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: #6366f1;
+}
+
+.cell-scenario {
+  max-width: 180px;
+  white-space: normal !important;
+  word-break: break-word;
+}
+
+.direction-tag {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 10px;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.direction-tag.正向 {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.direction-tag.逆向 {
+  background: #fee2e2;
+  color: #dc2626;
+}
+
+.direction-tag.边界 {
+  background: #fef3c7;
+  color: #d97706;
 }
 </style>

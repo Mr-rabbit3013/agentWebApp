@@ -40,6 +40,19 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 128000
     vector_store_dir: str = "faiss_index"
 
+    # RPA 设备连接（engine_core.async_main_with_websocket）
+    rpa_target_id: str = ""
+    device_reconnect_on_startup: bool = True
+
+    # 牌型数据目录（all_card_types.txt）
+    card_types_data_dir: str = "data"
+
+    @property
+    def card_types_data_path(self) -> str:
+        path = os.path.join(_BACKEND_DIR, self.card_types_data_dir)
+        os.makedirs(path, exist_ok=True)
+        return path
+
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]

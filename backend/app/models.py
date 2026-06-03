@@ -68,6 +68,32 @@ class TestCaseModel(Base):
     created_at = Column(DateTime, default=_utcnow)
 
     app = relationship("AppIdModel", back_populates="test_cases")
+    scenarios = relationship(
+        "TestScenarioModel",
+        back_populates="test_case",
+        cascade="all, delete-orphan",
+    )
+
+
+# ========== 测试场景（关联测试用例） ==========
+class TestScenarioModel(Base):
+    __tablename__ = "test_scenarios"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    test_case_id = Column(
+        String(32),
+        ForeignKey("test_cases.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    app_id = Column(String(32), ForeignKey("app_ids.id", ondelete="CASCADE"), nullable=False, index=True)
+    title = Column(String(256), nullable=False, default="测试场景")
+    summary = Column(Text, default="", comment="场景摘要")
+    scenario_json = Column(JSON, default=dict, comment="完整场景 JSON")
+    status = Column(String(16), default="ready", comment="ready/running/done/fail")
+    created_at = Column(DateTime, default=_utcnow)
+
+    test_case = relationship("TestCaseModel", back_populates="scenarios")
 
 
 # ========== 聊天记录 ==========
@@ -138,3 +164,21 @@ class ModelConfigModel(Base):
     is_active = Column(Boolean, default=True)
     created_at = Column(DateTime, default=_utcnow)
     updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+# ========== RPA 客户端设备 ==========
+class ClientDeviceModel(Base):
+    __tablename__ = "client_devices"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    device_id = Column(String(128), unique=True, nullable=False, index=True, comment="客户端设备 ID")
+    device_name = Column(String(128), default="", comment="设备名称")
+    ip = Column(String(64), nullable=False, comment="客户端 IP")
+    port = Column(Integer, nullable=False, comment="客户端端口")
+    ws_url = Column(String(512), nullable=False, comment="WebSocket 连接地址")
+    target_id = Column(String(128), default="", comment="engine_core targetId")
+    status = Column(String(32), default="offline", comment="offline/connecting/connected/error")
+    last_error = Column(Text, default="", comment="最近一次连接错误")
+    extra = Column(JSON, default=dict, comment="扩展信息")
+    registered_at = Column(DateTime, default=_utcnow)
+    last_seen_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)

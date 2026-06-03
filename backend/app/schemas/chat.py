@@ -1,6 +1,6 @@
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ChatRecordSchema(BaseModel):
@@ -24,6 +24,20 @@ class ChatSendSchema(BaseModel):
     session_id: Optional[str] = None
     app_id: str
     content: str
+    hint: str = ""  # 测试用例生成的辅助提示词
+
+
+class ChatCaseImportSchema(BaseModel):
+    """导入测试用例"""
+    app_id: str
+    items: list[dict]  # [{"title":"...", "prompt":"...", "expected":"..."}, ...]
+
+
+class ChatScenarioGenerateSchema(BaseModel):
+    """根据测试用例批量并行生成可执行测试场景（最多 3 条用例）"""
+    app_id: str
+    test_case_ids: list[str] = Field(..., min_length=1, max_length=3)
+    hint: str = ""
 
 
 class ChatFileSendSchema(BaseModel):

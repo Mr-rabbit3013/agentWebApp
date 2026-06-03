@@ -79,10 +79,6 @@ RAG_CONTEXT_TEMPLATE = """以下是与当前问题相关的参考文档内容：
 
 请基于以上文档内容回答问题。如果文档内容不足以回答，请明确说明，并建议客户补充哪些信息。"""
 
-# ============================================================
-# 辅助函数
-# ============================================================
-
 
 def build_system_prompt(context: str = "") -> str:
     """构建完整的 System Prompt，可选拼接 RAG 上下文"""
@@ -108,43 +104,38 @@ CARD_TYPES_SUMMARY = """
 ## 全部 9 种牌型
 
 ### 1. 单张 single（15种）
-cards 为单张牌面值，覆盖 3~B 全部 15 张牌，minor_size 始终为 0。
-示例：3 / K / A / 2 / L(小王) / B(大王)
+cards 为单张牌面值，覆盖 3~B 全部 15 张牌。minor_size 始终为 0。
 
 ### 2. 一对 couple（13种）
-cards 格式 "{牌},{牌}"，不含大小王，minor_size=0。
-示例：3,3 / X,X / A,A / 2,2
+cards 格式 "{牌},{牌}"，不含大小王。minor_size=0。
 
 ### 3. 三张 triple（351种）
-- 三不带 minor_size=0（13种）：{牌},{牌},{牌}，不含大小王
-  示例：3,3,3 ~ 2,2,2
-- 三带一 minor_size=1（182种）：{三张}_{带单张}，带牌含大小王，14×13=182
-  示例：3,3,3_4 / 3,3,3_L / 2,2,2_B
-- 三带二 minor_size=2（156种）：{三张}_{带对}，带牌不含大小王，12×13=156
-  示例：3,3,3_4,4 / K,K,K_A,A / 2,2,2_A,A
+- 三不带 minor_size=0（13种）: {牌},{牌},{牌}，不含大小王
+- 三带一 minor_size=1（182种）: {三张}_{带单张}，带牌含大小王，14×13=182
+- 三带二 minor_size=2（156种）: {三张}_{带对}，带牌不含大小王，12×13=156
 
 ### 4. 炸弹 bomb（13种）
-四张相同，minor_size=0。
-示例：3,3,3,3 / K,K,K,K / 2,2,2,2
+四张相同。minor_size=0。可压任何非火箭、非更大炸弹的牌型。
 
 ### 5. 火箭 rocket（1种）
-L,B，minor_size=0。最大牌型，可压任何牌。
+L,B 大小王组合，minor_size=0。最大牌型，可压任何牌。
 
 ### 6. 单顺 single_series（36种）
 连续5~12张单顺，minor_size=0。不含2和大小王。
-示例：3,4,5,6,7(5顺) / 3,4,5,6,7,8,9,X,J,Q,K,A(最大12顺，AKQJX9876543)
 
 ### 7. 双顺 couple_series（52种）
 连续3~10连对，minor_size=0。不含2和大小王。
-示例：3,3,4,4,5,5 / X,X,J,J,Q,Q,K,K,A,A
 
 ### 8. 飞机(不带) triple_series minor_size=0
 连续2~6组三张，不含2和大小王。
-示例：3,3,3,4,4,4 / 7,7,7,8,8,8,9,9,9,X,X,X,J,J,J,Q,Q,Q,K,K,K
 
 ### 9. 飞机带翅膀 triple_series minor_size=2/3/4/5/6/8（84035种）
-飞机带单或带对，翅膀数量 = 飞机组数。
-示例：3,3,3,4,4,4_3,4（双飞带一对）/ 3,3,3,4,4,4_3,5,6（双飞带三单）
+飞机带单或带对，翅膀数量=飞机组数。
+
+### 10. 四张 four（2353种）
+四张相同带2单或2对的组合（不是炸弹），minor_size=2或4。
+例如四张K带两个单张、四张A带两对等。
+注意：four 不是 bomb，minor_size > 0 时作为普通组合出牌。
 
 ## 数据总览
 | 牌型 | type值 | 数量 | minor_size |
@@ -152,6 +143,7 @@ L,B，minor_size=0。最大牌型，可压任何牌。
 | 单张 | single | 15 | 0 |
 | 一对 | couple | 13 | 0 |
 | 三张 | triple | 351 | 0/1/2 |
+| 四张 | four | 2353 | 2/4 |
 | 炸弹 | bomb | 13 | 0 |
 | 火箭 | rocket | 1 | 0 |
 | 单顺 | single_series | 36 | 0 |
@@ -161,86 +153,430 @@ L,B，minor_size=0。最大牌型，可压任何牌。
 """
 
 # ============================================================
-# 测试用例生成提示词（覆盖全部 9 种牌型 + 规则驱动）
+# CSV 公共格式规范
 # ============================================================
 
-TEST_CASE_GENERATE_PROMPT = """你是棋牌 RPA 自动化测试用例设计专家，专注于斗地主出牌测试。
+CSV_HEADER = "序号,测试类别,用例方向,牌型类型,type值,minor_size,场景描述,出牌示例,输入数据(cards),预期输出,验证要点,边界说明"
 
-## 游戏规则
-以下为当前 AppID 绑定的游戏规则，请基于这些规则设计测试用例：
+CSV_FORMAT_RULES = """
+## CSV 输出格式
+- 第一行必须是表头：""" + CSV_HEADER + """
+- 不要输出任何 Markdown 标记、JSON、代码块（不要用 ```csv 或 ``` 包裹）
+- 字段之间用逗号分隔，字段内容含逗号时用双引号包裹
+- 序号从1开始递增，不要重复
+- 每条用例一行，字段顺序严格按上述顺序
+
+## 关于出牌示例
+用"小牌/中牌/大牌/最大单牌/最小对子"等抽象表述，不要写死特定的牌面值。
+例如场景描述写"出一张中等大小的单张"，出牌示例写"单张(中型牌面)"，输入数据写"任意单张(非最小非最大)"。
+下游会根据这些抽象用例，用具体牌值来泛化测试。"""
+
+# ============================================================
+# 提示词 1：主打出牌测试（覆盖全部牌型的主动出牌）
+# ============================================================
+
+ACTIVE_PROMPT = """# 角色
+你是棋牌游戏出牌规则测试专家，专门设计「自己先出牌」场景的测试用例。
+
+# 定确
+你是一个**主打出牌测试用例生成器**，针对每钟合法牌型，生成该牌型能否被正确识别和出牌的测试用例。
+
+# 核心思路
+- 你是出牌方，手里有出牌权，主动出一组牌
+- 验证系统能否正确识别你的出牌属于哪种牌型
+- 验证每种牌型的合法性判断是否正确
+
+# 功能
+1. 覆盖全部 10 种牌型（single/couple/triple/bomb/rocket/single_series/couple_series/triple_series/four），每种牌型至少一条用例
+2. triple 要区分三不带(minor_size=0)、三带一(minor_size=1)、三带二(minor_size=2)
+3. triple_series 要区分不带翅膀(minor_size=0)和带翅膀(minor_size>0)
+4. four 要区分当炸弹(minor_size=0即bomb)和不当炸弹(minor_size>0即four)
+5. 不指定具体牌面值，用"小型牌/中型牌/大型牌/任意单张/最大单张"等抽象描述
+
+# 游戏规则（客户输入）
 {rule_context}
 
-## 全量牌型数据
+# 全量牌型数据
 {card_types_summary}
 
-## 任务
-生成一张完整的斗地主出牌自动化测试用例 Markdown 表格。
+# 覆盖要求（至少 30 条）
+- 每种牌型至少 1 条，关键牌型（triple/four/triple_series）每种 minor_size 各 1 条
+- 覆盖玩家有多种牌可选时择牌的场景
+- 覆盖玩家手牌不足无法出某种牌型的场景
+- 根据客户规则的特殊设定，生成针对性用例
 
-### 输出表格列定义
-| 序号 | 测试类别 | 牌型类型 | type值 | minor_size | 场景描述 | 出牌示例 | 输入数据(cards) | 预期输出 | 验证要点 | 边界/说明 |
+""" + CSV_FORMAT_RULES + """
 
-### 覆盖要求（至少 60 条）
+## 输出示例
+""" + CSV_HEADER + """
+1,牌型识别,主打出牌,单张,single,0,主动出一张单张牌,单张(任意牌面),任意单张牌值,出牌成功且识别为single,验证单张牌型合法性,—
+2,牌型识别,主打出牌,一对,couple,0,主动出一对相同牌,对子(任意牌面),任意相同牌值×2,出牌成功且识别为couple,验证对子牌型合法性,—
+3,牌型识别,主打出牌,三带一,triple,1,主动出三张带一张,三张(任意牌面)带单张,三张同值+任意单张,出牌成功且识别为triple minor_size=1,验证三带一合法性,带牌不可与三张同值
+"""
 
-#### A. 基础牌型全覆盖（约20条）
-每个牌型取2~3个代表性用例：
-- single: 最小牌3、中间牌X、最大单牌2、小王L、大王B
-- couple: 最小对3,3、中间对X,X、最大对2,2
-- triple(三不带): 最小3,3,3、典型K,K,K、最大2,2,2
-- triple(三带一): 大带小K,K,K_3、大带大王K,K,K_B、小带大3,3,3_A
-- triple(三带二): 大带小对K,K,K_3,3、小带大对3,3,3_A,A
-- bomb: 最小炸弹3,3,3,3、中间K,K,K,K、最大2,2,2,2
-- rocket: L,B
-
-#### B. 顺子牌型覆盖（约15条）
-- single_series: 最短5顺、中间8顺、最长12顺（3~A）
-- couple_series: 最短3连对、中间5连对、最长10连对
-- triple_series(飞机不带): 最短2连飞、中间3连飞、最长6连飞
-- triple_series(飞机带单翼): 双飞带2单、三飞带3单
-- triple_series(飞机带对翼): 双飞带2对、三飞带3对
-
-#### C. 对局流程覆盖（约15条）
-- 主动出牌：获取出牌权后出任意合法牌型
-- 跟牌比大：同一牌型大压小（如5压3单张，KK压JJ对子，4444压3333炸弹）
-- 过牌(Pass)：选择不出
-- 炸弹压制：炸弹可压任何非火箭牌型
-- 火箭压制：火箭可压任何牌型
-- 完整一轮：A出牌→B跟牌→C过牌→A再出牌的流程
-
-#### D. 边界与异常（约10条）
-- 最小/最大合法出牌
-- 大小王不能组成对子（couple不含L/B）
-- 三带二不能带大小王（minor_size=2时翅膀不含L,B）
-- 顺子不能包含2和大小王
-- 出完最后一张牌（空手获胜）
-- 牌型不匹配的非法出牌
-- 牌不够大的非法出牌
-- 未轮到出牌时的非法操作
-
-#### E. 规则驱动覆盖（来自该 AppID 规则）
-根据规则中的特殊设定，额外生成至少5条针对性用例。
-
-### 约束
-- 必须至少 60 条用例，越多越好
-- type值必须精确匹配：single/couple/triple/bomb/rocket/single_series/couple_series/triple_series
-- minor_size 必须与 type 匹配
-- 出牌示例使用游戏友好格式（如 KKK_AA, 3,4,5,6,7, 3,3,3,4,4,4_5,6,7）
-- 输入数据(cards)列填写实际的 cards 字段值（如 "K,K,K_A,A"）
-- 最后一行为覆盖率总结"""
-
-TEST_CASE_USER_TEMPLATE = """请根据以上牌型数据和游戏规则，生成完整的斗地主出牌自动化测试用例表格。
+ACTIVE_USER_TEMPLATE = """请生成棋牌「主打出牌」测试用例 CSV。
 
 要求：
-1. Markdown 表格：序号|测试类别|牌型类型|type值|minor_size|场景描述|出牌示例|输入数据|预期输出|验证要点|边界/说明
-2. 覆盖全部9种牌型＋对局流程＋边界异常＋规则驱动
-3. 至少60条，多多益善
-4. type值精确（single/couple/triple/bomb/rocket/single_series/couple_series/triple_series）
-5. 出牌示例用游戏友好格式"""
+1. 纯 CSV 格式，不要 Markdown 代码块
+2. 表头：""" + CSV_HEADER + """
+3. 用例方向列填写「主打出牌」
+4. 覆盖全部牌型（single/couple/triple/bomb/rocket/single_series/couple_series/triple_series/four），triple和triple_series各minor_size都要覆盖
+5. 至少 30 条
+6. 用"小牌/中牌/大牌/任意单张"等抽象描述，不写死具体牌面值"""
 
+# ============================================================
+# 提示词 2：跟牌对抗测试（对手先出，我压牌）
+# ============================================================
+
+FOLLOW_PROMPT = """# 角色
+你是棋牌游戏对抗测试专家，专门设计「对手已经出牌，我能不能压住」场景的测试用例。
+
+# 定位
+你是一个**跟牌对抗测试用例生成器**。模拟真实对局中：对手先出了一组牌，轮到我出牌，我需要决定能不能压、怎么压。
+
+# 核心思路
+- 对手先出了一组牌（用任意牌面抽象描述即可）
+- 我的回合，需要判断：
+  1. 我能不能出同一牌型但更大的牌？（同类压制）
+  2. 我能不能用炸弹/火箭压制？（跨类压制）
+  3. 我能不能选择不出（Pass）？
+  4. 对手出炸弹/火箭后我还能不能压？（最大压制验证）
+- 重点验证压得住 vs 压不住的边界
+
+# 功能
+1. 同类压制：对手出小→我出大（压得住）；对手出最大→我无牌可压（压不住）
+2. 跨类压制：炸弹压非炸弹牌型、火箭压任何牌型
+3. 炸弹对比：小炸弹压不住大炸弹
+4. Pass 机制：我可以选择不出
+5. 不指定具体牌面值，用抽象描述
+
+# 游戏规则（客户输入）
+{rule_context}
+
+# 全量牌型数据
+{card_types_summary}
+
+# 覆盖要求（至少 25 条）
+- 每种牌型至少 1 条同类压制（一压得住 + 一压不住）
+- 跨类压制：用炸弹压单张/对子/三张/顺子/双顺/飞机各 1 条
+- 炸弹对比：小炸弹 vs 大炸弹；火箭 vs 任何牌型
+- Pass：对手出大牌我选择Pass
+- 规则驱动：根据客户规则的特殊设定生成针对性对抗用例
+
+""" + CSV_FORMAT_RULES + """
+
+## 输出示例
+""" + CSV_HEADER + """
+1,同类压制,跟牌对抗,单张,single,0,对手出一张较小单张,我出一张更大单张,对手单张(小型) vs 我方单张(中型),压牌成功,验证同类牌型大小比较,压得住
+2,同类压制,跟牌对抗,单张,single,0,对手出最大单张(B大王),我无更大单张,对手单张(最大) vs 我方无牌,压牌失败,验证最大牌面无法压制,压不住——Pass或炸弹出
+3,跨类压制,跟牌对抗,炸弹,bomb,0,对手出任意非炸弹牌型,我方出炸弹,对手任意牌型 vs 我方炸弹,炸弹压牌成功,验证炸弹可压非炸弹牌型,炸弹特权
+"""
+
+FOLLOW_USER_TEMPLATE = """请生成棋牌「跟牌对抗」测试用例 CSV。
+
+要求：
+1. 纯 CSV 格式，不要 Markdown 代码块
+2. 表头：""" + CSV_HEADER + """
+3. 用例方向列填写「跟牌对抗」
+4. 覆盖所有牌型的同类压制（压得住+压不住）+ 跨类压制 + 炸弹对比 + Pass
+5. 至少 25 条
+6. 用抽象描述，不写死具体牌值"""
+
+# ============================================================
+# 提示词 3：特殊牌型测试（临界值、特殊组合、边界规则）
+# ============================================================
+
+SPECIAL_PROMPT = """# 角色
+你是棋牌游戏特殊牌型与边界规则测试专家，专门设计容易出错的特殊场景测试用例。
+
+# 定位
+你是一个**特殊牌型测试用例生成器**。很多棋牌项目中以下场景容易出bug：
+1. 四张相同但不当炸弹（four），而是四带两单/四带两对
+2. 顺子/连对/飞机的最短和最长长度
+3. 特殊规则约束（大小王不能做对子、顺子不能含2/大小王等）
+4. 空手牌（出完最后一张获胜）
+5. 连续出牌后的状态变化
+
+# 核心思路
+- 不关注常规牌型，专注容易出错的特殊组合
+- 四张相同（four）：minor_size=2时是四带两单，minor_size=4时是四带两对，不是炸弹(bomb,minor_size=0)
+- 顺子/连对/飞机的长度边界
+- 特殊返回规则约束
+
+# 功能
+1. 四张相同不当炸弹：四带两单(minor_size=2)、四带两对(minor_size=4)
+2. 顺子最短/最长：5张单顺(min)、12张单顺(max)、3连对(min)、10连对(max)
+3. 飞机最短/最长：2连飞(min)、6连飞(max)
+4. 规则约束：大小王不成对、顺子不含2/大小王、三带二翅膀不能带大小王
+5. 空手获胜：出最后一张牌获胜
+6. 出牌后手牌为0的结算判定
+
+# 游戏规则（客户输入）
+{rule_context}
+
+# 全量牌型数据
+{card_types_summary}
+
+# 覆盖要求（至少 20 条）
+- 四带两单(four,minor_size=2) / 四带两对(four,minor_size=4) 各至少 2 条
+- 顺子最短和最长各 1 条
+- 连对最短和最长各 1 条
+- 飞机最短和最长各 1 条
+- 规则约束：大小王不成对、顺子不含2/大小王、三带二不含大小王翅膀
+- 空手获胜场景至少 2 条
+- 出牌数量合法性（牌数与牌型不匹配）
+- 规则驱动：根据客户规则生成对应特殊场景
+
+""" + CSV_FORMAT_RULES + """
+
+## 输出示例
+""" + CSV_HEADER + """
+1,特殊组合,特殊牌型,四张,four,2,四张相同带两个单张(不是炸弹),四张(任意)带两个单张,四张同值+任意两张不同单张,出牌成功识别为four,验证四带两单与炸弹的区分,四张相同时minor_size>0非炸弹
+2,特殊组合,特殊牌型,四张,four,4,四张相同带两对(不是炸弹),四张(任意)带两对,四张同值+任意两对不同牌值,出牌成功识别为four,验证四带两对与炸弹的区分,四张相同时minor_size>0非炸弹
+3,长度边界,特殊牌型,单顺,single_series,0,出长度刚好为5的最短单顺,五张连续单顺,5张连续单顺,出牌成功,验证单顺长度下限,刚好满足最小长度
+"""
+
+SPECIAL_USER_TEMPLATE = """请生成棋牌「特殊牌型」测试用例 CSV。
+
+要求：
+1. 纯 CSV 格式，不要 Markdown 代码块
+2. 表头：""" + CSV_HEADER + """
+3. 用例方向列填写「特殊牌型」
+4. 覆盖四带两单/两对、顺子/连对/飞机的长度边界、规则约束、空手获胜
+5. 至少 20 条
+6. 用抽象描述，不写死具体牌值"""
+
+
+# ============================================================
+# 辅助函数
+# ============================================================
 
 def build_test_case_prompt(rules_text: str) -> str:
-    """根据绑定的规则构建测试用例 System Prompt"""
+    """【已废弃】使用 build_active/follow/special_prompt 三个独立函数"""
+    return build_active_prompt(rules_text)
+
+
+def build_active_prompt(rules_text: str, user_hint: str = "") -> str:
     rule_context = rules_text.strip() if rules_text.strip() else "（暂无绑定规则，基于通用斗地主规则生成）"
-    return TEST_CASE_GENERATE_PROMPT.format(
+    prompt = ACTIVE_PROMPT.format(rule_context=rule_context, card_types_summary=CARD_TYPES_SUMMARY)
+    if user_hint.strip():
+        prompt += f"\n\n## 用户补充要求\n{user_hint.strip()}\n请根据以上补充要求调整测试用例的内容和方向。"
+    return prompt
+
+
+def build_follow_prompt(rules_text: str, user_hint: str = "") -> str:
+    rule_context = rules_text.strip() if rules_text.strip() else "（暂无绑定规则，基于通用斗地主规则生成）"
+    prompt = FOLLOW_PROMPT.format(rule_context=rule_context, card_types_summary=CARD_TYPES_SUMMARY)
+    if user_hint.strip():
+        prompt += f"\n\n## 用户补充要求\n{user_hint.strip()}\n请根据以上补充要求调整测试用例的内容和方向。"
+    return prompt
+
+
+def build_special_prompt(rules_text: str, user_hint: str = "") -> str:
+    rule_context = rules_text.strip() if rules_text.strip() else "（暂无绑定规则，基于通用斗地主规则生成）"
+    prompt = SPECIAL_PROMPT.format(rule_context=rule_context, card_types_summary=CARD_TYPES_SUMMARY)
+    if user_hint.strip():
+        prompt += f"\n\n## 用户补充要求\n{user_hint.strip()}\n请根据以上补充要求调整测试用例的内容和方向。"
+    return prompt
+
+
+# ============================================================
+# 提示词 4：测试场景生成（牌局模版 + 后端发牌 + 机器人出牌）
+# ============================================================
+
+SCENARIO_JSON_SCHEMA = """{
+  "scenario_title": "场景标题",
+  "scenario_summary": "一句话说明本场景验证什么",
+  "linked_test_case": {
+    "title": "关联测试用例标题",
+    "expected": "期望结果"
+  },
+  "card_type_plan": {
+    "type": "single|couple|triple|bomb|rocket|single_series|couple_series|triple_series|four",
+    "minor_size": 0,
+    "type_value_hint": "可选，对应牌型枚举 id 或说明"
+  },
+  "table_state": {
+    "landlord_hand": "逗号分隔具体牌面，如 3,3,4,5,6,7,8,9,X,J,Q,K,A,2",
+    "farmer_up_hand": "逗号分隔",
+    "farmer_down_hand": "逗号分隔",
+    "last_play": "上一轮桌面牌（无则空字符串）",
+    "current_turn": "landlord|farmer_up|farmer_down|self_robot"
+  },
+  "play_sequence": [
+    {
+      "step": 1,
+      "actor": "robot|opponent",
+      "action": "play|pass",
+      "cards": "逗号分隔，pass 时为空字符串",
+      "card_type": "牌型 type",
+      "minor_size": 0,
+      "purpose": "本步验证点",
+      "expected_result": "success|fail|pass"
+    }
+  ],
+  "backend_payload": {
+    "init_hands": {
+      "landlord": "与 table_state 一致",
+      "farmer_up": "",
+      "farmer_down": ""
+    },
+    "deal_note": "发给后端系统的说明：用于初始化牌局"
+  },
+  "robot_script": [
+    {
+      "step": 1,
+      "command": "play_cards|pass|wait",
+      "cards": "机器人要打出的牌，逗号分隔",
+      "card_type": "single",
+      "minor_size": 0,
+      "note": "给自动化机器人的执行说明"
+    }
+  ],
+  "verify_points": ["验证要点1", "验证要点2"]
+}"""
+
+SCENARIO_PROMPT = """# 角色
+你是棋牌自动化测试的**场景编排专家**，能把一条抽象测试用例变成「可落地的牌局模版」和「机器人可执行的出牌脚本」。
+
+# 定位
+你是一个**测试场景生成器**。测试人员已勾选一条测试用例，你需要：
+1. 读懂用例要验证什么（主打出牌 / 跟牌对抗 / 特殊牌型）
+2. 结合游戏规则与全量牌型数据，设计**尽可能完整**的一局牌
+3. 给出**具体牌面**（cards 字符串，逗号分隔，使用 3~B 牌面编码）
+4. 拆成**有序出牌步骤**，区分对手出牌与机器人出牌
+5. 分别输出给**后端发牌初始化**的数据和给**自动化机器人**的出牌指令
+
+# 核心思路
+- 牌面编码：3,4,5,6,7,8,9,X(10),J,Q,K,A,2,L(小王),B(大王)
+- 从全量牌型库中选与用例匹配的 type、minor_size，并给出真实可打的 cards 组合
+- 跟牌对抗类：先写对手出牌，再写机器人压牌或 Pass
+- 主打出牌类：机器人主动出指定牌型
+- 特殊牌型类：重点体现 four 非 bomb、顺子长度边界等
+- 每一步都要能对应测试用例的「预期输出」
+
+# 功能
+1. **牌局规划**：三家手牌 + 当前回合 + 桌面上一手牌（如有）
+2. **出牌序列**：step 递增，actor 为 robot 或 opponent
+3. **backend_payload**：后端用于初始化/同步牌局（init_hands 等）
+4. **robot_script**：仅包含机器人要执行的动作（play_cards / pass）
+5. 牌型字段 card_type、minor_size 必须与规则一致
+
+# 游戏规则（客户输入）
+{rule_context}
+
+# 全量牌型数据
+{card_types_summary}
+
+# 牌型参考样例（与用例相关的具体组合）
+{card_type_examples}
+
+# 当前勾选的测试用例
+标题：{test_case_title}
+测试说明：{test_case_prompt}
+期望结果：{test_case_expected}
+标签：{test_case_tags}
+
+# 输出要求
+- **只输出一个 JSON 对象**，结构严格如下，不要 Markdown 代码块，不要前后废话：
+{scenario_schema}
+
+- play_sequence 至少 2 步，robot_script 至少 1 条可执行指令
+- cards 必须是具体牌面，不要用「任意单张」等抽象词
+- backend_payload.init_hands 与 table_state 手牌保持一致
+"""
+
+SCENARIO_USER_TEMPLATE = """请为上述测试用例生成完整测试场景 JSON。
+
+要求：
+1. 仅输出 JSON，无 Markdown
+2. 覆盖用例描述中的验证点
+3. 牌型 type/minor_size 与出牌 cards 一致
+4. robot_script 中写清机器人每一步要打什么牌
+5. backend_payload 写清发给后端的初始手牌"""
+
+# 多场景变体（并行生成，尽可能覆盖全面）
+SCENARIO_VARIANTS = [
+    {
+        "id": "standard",
+        "label": "标准场景",
+        "focus": "用例最典型、最符合预期的主路径，牌面与步骤清晰可读",
+    },
+    {
+        "id": "alternative",
+        "label": "备选场景",
+        "focus": "换一组不同但合法的牌面组合，验证同用例下的泛化与稳定性",
+    },
+    {
+        "id": "opponent",
+        "label": "对手施压",
+        "focus": "强化对手出牌或跟牌对抗，突出能否压住、Pass 或炸弹反制",
+    },
+    {
+        "id": "boundary",
+        "label": "边界场景",
+        "focus": "临界牌型、最小/最大合法组合、规则边界（如 four 非 bomb、顺子长度）",
+    },
+    {
+        "id": "compound",
+        "label": "复合场景",
+        "focus": "多轮出牌、局面变化多，play_sequence 至少 4 步，覆盖连续决策",
+    },
+]
+
+
+def _scenario_variant_extra(variant_id: str) -> str:
+    for v in SCENARIO_VARIANTS:
+        if v["id"] == variant_id:
+            return f"\n\n## 本场景变体要求（{v['label']}）\n{v['focus']}\n场景标题请包含「{v['label']}」字样。"
+    return ""
+
+
+SCENARIO_VARIANT_USER_TEMPLATES = {
+    "standard": "请生成【标准场景】JSON，对应用例主路径。",
+    "alternative": "请生成【备选场景】JSON，牌面组合与标准场景明显不同但同样合法。",
+    "opponent": "请生成【对手施压】JSON，突出跟牌/对抗与能否压住。",
+    "boundary": "请生成【边界场景】JSON，突出临界与特殊规则。",
+    "compound": "请生成【复合场景】JSON，多轮出牌、步骤尽量完整。",
+}
+
+
+def build_scenario_prompt(
+    rules_text: str,
+    test_case: dict,
+    card_type_examples: str = "",
+    user_hint: str = "",
+) -> str:
+    rule_context = rules_text.strip() if rules_text.strip() else "（暂无绑定规则，基于通用斗地主规则生成）"
+    tags = test_case.get("tags") or []
+    if isinstance(tags, list):
+        tags_str = "、".join(str(t) for t in tags)
+    else:
+        tags_str = str(tags)
+    prompt = SCENARIO_PROMPT.format(
         rule_context=rule_context,
         card_types_summary=CARD_TYPES_SUMMARY,
+        card_type_examples=card_type_examples.strip() or "（无额外样例，请从全量牌型数据中选取）",
+        test_case_title=test_case.get("title", ""),
+        test_case_prompt=test_case.get("prompt", ""),
+        test_case_expected=test_case.get("expected", ""),
+        test_case_tags=tags_str or "—",
+        scenario_schema=SCENARIO_JSON_SCHEMA,
     )
+    if user_hint.strip():
+        prompt += f"\n\n## 用户补充要求\n{user_hint.strip()}"
+    return prompt
+
+
+def build_scenario_variant_prompt(
+    variant_id: str,
+    rules_text: str,
+    test_case: dict,
+    card_type_examples: str = "",
+    user_hint: str = "",
+) -> tuple[str, str]:
+    """返回 (system_prompt, user_template) 供单变体流式生成。"""
+    system = build_scenario_prompt(rules_text, test_case, card_type_examples, user_hint)
+    system += _scenario_variant_extra(variant_id)
+    user = SCENARIO_VARIANT_USER_TEMPLATES.get(variant_id, SCENARIO_USER_TEMPLATE)
+    return system, user

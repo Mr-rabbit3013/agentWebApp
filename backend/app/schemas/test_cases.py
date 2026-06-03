@@ -11,6 +11,7 @@ class TestCaseSchema(BaseModel):
     priority: int = 0
     tags: list[str] = []
     created_at: str = ""
+    scenario_count: int = 0
 
 
 class TestCaseCreate(BaseModel):

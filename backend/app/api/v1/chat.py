@@ -13,16 +13,28 @@ import json
 import time
 from typing import Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.schemas.chat import ChatRecordSchema, ChatSessionSchema, ChatSendSchema, ChatFileSendSchema
+from app.schemas.chat import (
+    ChatRecordSchema,
+    ChatSessionSchema,
+    ChatSendSchema,
+    ChatFileSendSchema,
+    ChatCaseImportSchema,
+    ChatScenarioGenerateSchema,
+)
 from app.services.chat_service import ChatService
 from app.services.app_id_service import AppIdService
+from app.services.document_service import DocumentService
 from app.services.game_rule_service import GameRuleService
+from app.services.test_case_service import TestCaseService
+from app.services.card_type_service import card_type_service
+from app.core.prompts import SCENARIO_VARIANTS
 from app.services.llm_service import LLMConfig, LLMService
+from app.services.model_config_service import ModelConfigService
 
 router = APIRouter(prefix="/chat", tags=["chat"])
 
@@ -205,11 +217,12 @@ async def generate_test_cases(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    根据该 AppID 绑定的游戏规则 + 全量牌型数据，生成测试用例 Markdown 表格，流式 SSE 返回。
+    三路并行生成测试用例：正向 + 逆向 + 边界
+    SSE 事件 type: active/follow/special/done/error
     """
     llm_svc, _ = await _prepare_llm(db, payload.app_id)
 
-    # 加载该 AppID 绑定的游戏规则
+    # 加载规则
     rule_svc = GameRuleService(db)
     rules = await rule_svc.list_by_app(payload.app_id)
     rules_text_parts: list[str] = []
@@ -219,31 +232,30 @@ async def generate_test_cases(
 
     async def event_generator():
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue = asyncio.Queue()
+        q: asyncio.Queue = asyncio.Queue()
 
         def _producer():
             try:
-                gen = llm_svc.generate_test_cases_stream(payload.app_id, rules_text)
-                for phase, token in gen:
-                    loop.call_soon_threadsafe(queue.put_nowait, (phase, token))
+                gen = llm_svc.generate_test_cases_parallel(payload.app_id, rules_text, payload.hint or "")
+                for label, token in gen:
+                    loop.call_soon_threadsafe(q.put_nowait, (label, token))
             except Exception as e:
-                loop.call_soon_threadsafe(queue.put_nowait, ("error", str(e)))
-            finally:
-                loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+                loop.call_soon_threadsafe(q.put_nowait, ("error", str(e)))
 
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         executor.submit(_producer)
 
         while True:
-            kind, value = await queue.get()
-            if kind in ("thinking", "answer"):
-                yield f"data: {json.dumps({'type': kind, 'content': value})}\n\n"
-            elif kind == "error":
+            kind, value = await q.get()
+            if kind == "error":
                 yield f"data: {json.dumps({'type': 'error', 'content': value})}\n\n"
                 break
             elif kind == "done":
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 break
+            else:
+                # kind is active/follow/special
+                yield f"data: {json.dumps({'type': kind, 'content': value})}\n\n"
 
         executor.shutdown(wait=True)
 
@@ -278,3 +290,177 @@ async def list_records(session_id: str, db: AsyncSession = Depends(get_db)):
     svc = ChatService(db)
     records = await svc.list_records(session_id)
     return [_record_to_schema(r) for r in records]
+
+
+# ==================== 测试场景生成 ====================
+
+_CARD_TYPE_KEYWORDS = {
+    "single_series": ["单顺", "顺子"],
+    "couple_series": ["双顺", "连对"],
+    "triple_series": ["飞机"],
+    "rocket": ["火箭", "王炸"],
+    "bomb": ["炸弹"],
+    "four": ["四张", "四带"],
+    "triple": ["三张", "三带", "三代"],
+    "couple": ["一对", "对子"],
+    "single": ["单张"],
+}
+
+
+def _infer_card_type_from_test_case(title: str, prompt: str, tags: list) -> tuple:
+    """从用例文本推断牌型 type，供拉取样例。"""
+    blob = f"{title} {prompt} {' '.join(str(t) for t in (tags or []))}"
+    for card_type, keywords in _CARD_TYPE_KEYWORDS.items():
+        for kw in keywords:
+            if kw in blob:
+                minor = None
+                if card_type == "triple":
+                    if "三带二" in blob or "带二" in blob or "minor_size=2" in blob:
+                        minor = 2
+                    elif "三带一" in blob or "带一" in blob or "minor_size=1" in blob:
+                        minor = 1
+                if card_type == "four":
+                    if "四带两对" in blob or "minor_size=4" in blob:
+                        minor = 4
+                    elif "四带" in blob:
+                        minor = 2
+                return card_type, minor
+    return "single", None
+
+
+@router.post("/generate-scenario")
+async def generate_test_scenario(
+    payload: ChatScenarioGenerateSchema,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    根据勾选的测试用例批量并行生成牌局场景 JSON（SSE，完成后汇总推送）。
+    事件 type: progress / scenario（含 test_case_id + variant）/ done / error
+    最多 3 条测试用例，每条 5 类变体，全并行执行。
+    """
+    case_ids = list(dict.fromkeys(payload.test_case_ids or []))
+    if not case_ids:
+        raise HTTPException(status_code=400, detail="请至少选择一条测试用例")
+    if len(case_ids) > 3:
+        raise HTTPException(status_code=400, detail="最多同时选择 3 条测试用例生成场景")
+
+    tc_svc = TestCaseService(db)
+    test_cases_payload: list[dict] = []
+    for cid in case_ids:
+        test_case = await tc_svc.get_by_id(cid)
+        if not test_case:
+            raise HTTPException(status_code=404, detail=f"测试用例不存在: {cid}")
+        if test_case.app_id != payload.app_id:
+            raise HTTPException(status_code=400, detail="测试用例与当前应用不匹配")
+        card_type, minor_size = _infer_card_type_from_test_case(
+            test_case.title or "",
+            test_case.prompt or "",
+            test_case.tags or [],
+        )
+        examples = card_type_service.format_samples_text(card_type, minor_size=minor_size, limit=8)
+        test_cases_payload.append({
+            "id": test_case.id,
+            "title": test_case.title,
+            "prompt": test_case.prompt,
+            "expected": test_case.expected,
+            "tags": test_case.tags or [],
+            "card_type_examples": examples,
+        })
+
+    llm_svc, _ = await _prepare_llm(db, payload.app_id)
+    rule_svc = GameRuleService(db)
+    rules = await rule_svc.list_by_app(payload.app_id)
+    rules_text_parts: list[str] = []
+    for r in rules:
+        rules_text_parts.append(f"### {r.rule_name}\n{r.content or '(无内容)'}")
+    rules_text = "\n\n".join(rules_text_parts) if rules_text_parts else ""
+
+    total_tasks = len(test_cases_payload) * len(SCENARIO_VARIANTS)
+
+    async def event_generator():
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue = asyncio.Queue()
+
+        def _producer():
+            try:
+                gen = llm_svc.generate_test_scenarios_batch_parallel(
+                    rules_text,
+                    test_cases_payload,
+                    payload.hint or "",
+                )
+                for label, token in gen:
+                    loop.call_soon_threadsafe(q.put_nowait, (label, token))
+            except Exception as e:
+                loop.call_soon_threadsafe(q.put_nowait, ("error", str(e)))
+
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        executor.submit(_producer)
+
+        yield f"data: {json.dumps({'type': 'meta', 'total': total_tasks, 'case_count': len(test_cases_payload)})}\n\n"
+
+        while True:
+            kind, value = await q.get()
+            if kind == "error":
+                yield f"data: {json.dumps({'type': 'error', 'content': value})}\n\n"
+            elif kind == "progress":
+                parts = str(value).split("/")
+                completed = int(parts[0]) if parts and parts[0].isdigit() else 0
+                total = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else total_tasks
+                yield f"data: {json.dumps({'type': 'progress', 'completed': completed, 'total': total})}\n\n"
+            elif kind == "done":
+                yield f"data: {json.dumps({'type': 'done', 'total': total_tasks})}\n\n"
+                break
+            elif ":" in kind:
+                case_id, variant = kind.split(":", 1)
+                yield f"data: {json.dumps({'type': 'scenario', 'test_case_id': case_id, 'variant': variant, 'content': value})}\n\n"
+
+        executor.shutdown(wait=True)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+# ==================== 测试用例导入 ====================
+
+@router.post("/import-test-cases")
+async def import_test_cases(
+    payload: ChatCaseImportSchema,
+    db: AsyncSession = Depends(get_db),
+):
+    """将AI生成的测试用例批量导入数据库"""
+    app = await AppIdService(db).get_by_id(payload.app_id)
+    if not app:
+        raise HTTPException(status_code=404, detail="应用不存在，请先在右侧选择测试应用")
+
+    if not payload.items:
+        raise HTTPException(status_code=400, detail="没有可导入的测试用例")
+
+    svc = TestCaseService(db)
+    data = []
+    for item in payload.items:
+        title = (item.get("title") or "").strip()
+        if not title:
+            title = "测试用例"
+        scenario = (item.get("scenario") or "").strip()
+        prompt = (item.get("prompt") or scenario or title).strip()
+        expected = (item.get("expected") or item.get("expectedOutput") or "").strip()
+        tags = item.get("tags") or []
+        if item.get("tab") and item.get("tab") not in tags:
+            tags = list(tags) + [str(item.get("tab"))]
+        data.append({
+            "app_id": payload.app_id,
+            "title": title[:256],
+            "prompt": prompt,
+            "expected": expected,
+            "priority": int(item.get("priority", 0) or 0),
+            "tags": tags,
+        })
+    objs = await svc.batch_create(data)
+    return {"imported": len(objs), "ids": [o.id for o in objs]}

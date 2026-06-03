@@ -21,3 +21,6 @@ faiss-cpu>=1.9.0
 
 # DashScope embeddings
 dashscope>=1.20.0
+
+# WebSocket（engine_core 未安装时的备用长连接）
+websockets>=13.0

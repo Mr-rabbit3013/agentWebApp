@@ -30,9 +30,13 @@ class TestCaseService:
         return obj
 
     async def batch_create(self, items: list[dict]) -> list[TestCaseModel]:
+        if not items:
+            return []
         objs = [TestCaseModel(**d) for d in items]
         self.db.add_all(objs)
         await self.db.commit()
+        for obj in objs:
+            await self.db.refresh(obj)
         return objs
 
     async def update(self, id: str, data: dict) -> Optional[TestCaseModel]:
@@ -45,6 +49,14 @@ class TestCaseService:
         await self.db.commit()
         await self.db.refresh(obj)
         return obj
+
+    async def reset_status_by_app(self, app_id: str, status: str = "pending") -> int:
+        cases = await self.list_by_app(app_id)
+        for case in cases:
+            case.status = status
+        if cases:
+            await self.db.commit()
+        return len(cases)
 
     async def delete(self, id: str) -> bool:
         obj = await self.get_by_id(id)
