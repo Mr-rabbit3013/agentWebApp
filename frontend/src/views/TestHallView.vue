@@ -33,6 +33,7 @@ import {
   type CardTypeSummary,
   type CardTypeItem,
 } from '@/api/cardTypes'
+import { formatAutomationBtn, formatAutomationCards } from '@/constants/automationEnums'
 
 const apps = ref<AppIdRule[]>([])
 const selectedAppId = ref('')
@@ -881,7 +882,7 @@ interface ScenarioTimelineStep {
   actor?: string
   action?: string
   command?: string
-  cards: string
+  cards: unknown
   card_type?: string
   minor_size?: number
   purpose?: string
@@ -903,7 +904,7 @@ function buildScenarioTimeline(scenario: Record<string, unknown>): ScenarioTimel
         source: 'play_sequence',
         actor: r.actor != null ? String(r.actor) : undefined,
         action: r.action != null ? String(r.action) : undefined,
-        cards: String(r.cards ?? ''),
+        cards: r.cards,
         card_type: r.card_type != null ? String(r.card_type) : undefined,
         minor_size: typeof r.minor_size === 'number' ? r.minor_size : undefined,
         purpose: r.purpose != null ? String(r.purpose) : undefined,
@@ -922,7 +923,7 @@ function buildScenarioTimeline(scenario: Record<string, unknown>): ScenarioTimel
         step: Number(r.step) || 0,
         source: 'robot_script',
         command: r.command != null ? String(r.command) : undefined,
-        cards: String(r.cards ?? ''),
+        cards: r.cards,
         card_type: r.card_type != null ? String(r.card_type) : undefined,
         minor_size: typeof r.minor_size === 'number' ? r.minor_size : undefined,
         note: r.note != null ? String(r.note) : undefined,
@@ -1065,10 +1066,20 @@ function selectTimelineStep(stepId: string) {
 
 function timelineStepLabel(step: ScenarioTimelineStep): string {
   if (step.source === 'robot_script') {
-    return `机器人 · ${step.command || '指令'}`
+    return `机器人 · ${formatAutomationBtn(step.command)}`
   }
   const who = step.actor === 'robot' ? '机器人' : step.actor === 'opponent' ? '对手' : step.actor || '出牌'
-  return `${who} · ${step.action || 'play'}`
+  return `${who} · ${formatAutomationBtn(step.action)}`
+}
+
+function formatStepCards(cards: unknown): string {
+  return formatAutomationCards(cards)
+}
+
+function hasStepCards(cards: unknown): boolean {
+  if (cards == null) return false
+  if (Array.isArray(cards)) return cards.length > 0
+  return String(cards).trim().length > 0
 }
 
 // ---- 测试用例详情 ----
@@ -2500,7 +2511,9 @@ const caseActiveTab = ref('active')
                           </span>
                           <span class="scenario-timeline-action">{{ timelineStepLabel(step) }}</span>
                         </div>
-                        <p v-if="step.cards" class="scenario-timeline-cards">{{ step.cards }}</p>
+                        <p v-if="hasStepCards(step.cards)" class="scenario-timeline-cards">
+                          {{ formatStepCards(step.cards) }}
+                        </p>
                         <p v-if="step.card_type" class="scenario-timeline-meta">
                           牌型 {{ step.card_type }}<template v-if="step.minor_size != null"> · minor {{ step.minor_size }}</template>
                         </p>
@@ -2512,8 +2525,8 @@ const caseActiveTab = ref('active')
                     <dl class="scenario-step-dl">
                       <template v-if="activeScenarioStepDetail.source === 'play_sequence'">
                         <dt>角色</dt><dd>{{ activeScenarioStepDetail.actor || '—' }}</dd>
-                        <dt>动作</dt><dd>{{ activeScenarioStepDetail.action || '—' }}</dd>
-                        <dt>牌面</dt><dd>{{ activeScenarioStepDetail.cards || '—' }}</dd>
+                        <dt>动作</dt><dd>{{ formatAutomationBtn(activeScenarioStepDetail.action) }}</dd>
+                        <dt>牌面</dt><dd>{{ formatStepCards(activeScenarioStepDetail.cards) }}</dd>
                         <dt>牌型</dt>
                         <dd>{{ activeScenarioStepDetail.card_type || '—' }}
                           <template v-if="activeScenarioStepDetail.minor_size != null"> ({{ activeScenarioStepDetail.minor_size }})</template>
@@ -2524,8 +2537,8 @@ const caseActiveTab = ref('active')
                         <dd v-if="activeScenarioStepDetail.expected_result">{{ activeScenarioStepDetail.expected_result }}</dd>
                       </template>
                       <template v-else>
-                        <dt>指令</dt><dd>{{ activeScenarioStepDetail.command || '—' }}</dd>
-                        <dt>牌面</dt><dd>{{ activeScenarioStepDetail.cards || '—' }}</dd>
+                        <dt>指令</dt><dd>{{ formatAutomationBtn(activeScenarioStepDetail.command) }}</dd>
+                        <dt>牌面</dt><dd>{{ formatStepCards(activeScenarioStepDetail.cards) }}</dd>
                         <dt>牌型</dt>
                         <dd>{{ activeScenarioStepDetail.card_type || '—' }}
                           <template v-if="activeScenarioStepDetail.minor_size != null"> ({{ activeScenarioStepDetail.minor_size }})</template>

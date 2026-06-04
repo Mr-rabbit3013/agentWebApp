@@ -8,6 +8,8 @@
 - 产出完整测试报告
 """
 
+from app.core.automation_enums import SCENARIO_AUTOMATION_ENUM_SECTION
+
 # ============================================================
 # 系统主提示词
 # ============================================================
@@ -394,22 +396,22 @@ SCENARIO_JSON_SCHEMA = """{
   "card_type_plan": {
     "type": "single|couple|triple|bomb|rocket|single_series|couple_series|triple_series|four",
     "minor_size": 0,
-    "type_value_hint": "可选，对应牌型枚举 id 或说明"
+    "type_value_hint": "可选，对应牌型规则 type 说明"
   },
   "table_state": {
-    "landlord_hand": "逗号分隔具体牌面，如 3,3,4,5,6,7,8,9,X,J,Q,K,A,2",
-    "farmer_up_hand": "逗号分隔",
-    "farmer_down_hand": "逗号分隔",
-    "last_play": "上一轮桌面牌（无则空字符串）",
+    "landlord_hand": ["Card_R3", "Card_B3", "Card_R4"],
+    "farmer_up_hand": ["Card_R5", "Card_B5"],
+    "farmer_down_hand": ["Card_R6", "Card_B6"],
+    "last_play": [],
     "current_turn": "landlord|farmer_up|farmer_down|self_robot"
   },
   "play_sequence": [
     {
       "step": 1,
       "actor": "robot|opponent",
-      "action": "play|pass",
-      "cards": "逗号分隔，pass 时为空字符串",
-      "card_type": "牌型 type",
+      "action": "Btn_Throw|Btn_Pass|Btn_NoAfford|Btn_Tips 等 Btn_* 枚举",
+      "cards": ["Card_R5", "Card_B5"],
+      "card_type": "couple",
       "minor_size": 0,
       "purpose": "本步验证点",
       "expected_result": "success|fail|pass"
@@ -417,18 +419,18 @@ SCENARIO_JSON_SCHEMA = """{
   ],
   "backend_payload": {
     "init_hands": {
-      "landlord": "与 table_state 一致",
-      "farmer_up": "",
-      "farmer_down": ""
+      "landlord": ["Card_R3", "Card_B3"],
+      "farmer_up": ["Card_R5"],
+      "farmer_down": ["Card_R6"]
     },
     "deal_note": "发给后端系统的说明：用于初始化牌局"
   },
   "robot_script": [
     {
       "step": 1,
-      "command": "play_cards|pass|wait",
-      "cards": "机器人要打出的牌，逗号分隔",
-      "card_type": "single",
+      "command": "Btn_Throw",
+      "cards": ["Card_R5", "Card_B5"],
+      "card_type": "couple",
       "minor_size": 0,
       "note": "给自动化机器人的执行说明"
     }
@@ -443,23 +445,27 @@ SCENARIO_PROMPT = """# 角色
 你是一个**测试场景生成器**。测试人员已勾选一条测试用例，你需要：
 1. 读懂用例要验证什么（主打出牌 / 跟牌对抗 / 特殊牌型）
 2. 结合游戏规则与全量牌型数据，设计**尽可能完整**的一局牌
-3. 给出**具体牌面**（cards 字符串，逗号分隔，使用 3~B 牌面编码）
-4. 拆成**有序出牌步骤**，区分对手出牌与机器人出牌
-5. 分别输出给**后端发牌初始化**的数据和给**自动化机器人**的出牌指令
+3. 所有牌面必须使用 **Card_* 枚举**，且 **cards 字段必须是 JSON 数组**（禁止逗号字符串）
+4. 机器人/UI 操作必须使用 **Btn_* 枚举**（如 Btn_Throw、Btn_Pass）
+5. 拆成**有序出牌步骤**，区分对手出牌与机器人出牌
+6. 分别输出给**后端发牌初始化**的数据和给**自动化机器人**的脚本
+
+{automation_enums}
 
 # 核心思路
-- 牌面编码：3,4,5,6,7,8,9,X(10),J,Q,K,A,2,L(小王),B(大王)
-- 从全量牌型库中选与用例匹配的 type、minor_size，并给出真实可打的 cards 组合
-- 跟牌对抗类：先写对手出牌，再写机器人压牌或 Pass
-- 主打出牌类：机器人主动出指定牌型
-- 特殊牌型类：重点体现 four 非 bomb、顺子长度边界等
+- 手牌、出牌、桌面牌：一律为 Card_* 字符串数组，如 ["Card_RA","Card_BA"]
+- 不出牌、过牌、要不起：cards 为 []，action/command 为 Btn_Pass 或 Btn_NoAfford
+- 出牌：action/command 为 Btn_Throw，cards 为本次打出的 Card_* 数组
+- 从全量牌型库中选与用例匹配的 card_type、minor_size，并与 cards 数组一致
+- 跟牌对抗类：先写对手出牌，再写机器人压牌或 Btn_Pass / Btn_NoAfford
+- 主打出牌类：机器人主动 Btn_Throw 出指定牌型
 - 每一步都要能对应测试用例的「预期输出」
 
 # 功能
-1. **牌局规划**：三家手牌 + 当前回合 + 桌面上一手牌（如有）
-2. **出牌序列**：step 递增，actor 为 robot 或 opponent
-3. **backend_payload**：后端用于初始化/同步牌局（init_hands 等）
-4. **robot_script**：仅包含机器人要执行的动作（play_cards / pass）
+1. **牌局规划**：三家手牌（数组）+ 当前回合 + 桌面上一手牌 last_play（数组）
+2. **出牌序列**：step 递增，actor 为 robot 或 opponent，action 为 Btn_*
+3. **backend_payload**：init_hands 内 landlord/farmer_up/farmer_down 均为 Card_* 数组
+4. **robot_script**：仅机器人步骤，command 为 Btn_*，cards 为 Card_* 数组
 5. 牌型字段 card_type、minor_size 必须与规则一致
 
 # 游戏规则（客户输入）
@@ -482,8 +488,9 @@ SCENARIO_PROMPT = """# 角色
 {scenario_schema}
 
 - play_sequence 至少 2 步，robot_script 至少 1 条可执行指令
-- cards 必须是具体牌面，不要用「任意单张」等抽象词
-- backend_payload.init_hands 与 table_state 手牌保持一致
+- 所有 cards、init_hands、last_play 必须是 **Card_* 数组**，禁止 "3,4,5" 字符串
+- robot_script.command 与 play_sequence.action 必须使用 **Btn_* 枚举**
+- backend_payload.init_hands 与 table_state 三家手牌数组一致
 """
 
 SCENARIO_USER_TEMPLATE = """请为上述测试用例生成完整测试场景 JSON。
@@ -491,9 +498,10 @@ SCENARIO_USER_TEMPLATE = """请为上述测试用例生成完整测试场景 JSO
 要求：
 1. 仅输出 JSON，无 Markdown
 2. 覆盖用例描述中的验证点
-3. 牌型 type/minor_size 与出牌 cards 一致
-4. robot_script 中写清机器人每一步要打什么牌
-5. backend_payload 写清发给后端的初始手牌"""
+3. cards 全部为 Card_* 枚举数组；command/action 为 Btn_* 枚举
+4. 牌型 card_type/minor_size 与 cards 数组所出牌型一致
+5. robot_script 写清每一步 Btn_* 与 Card_* 数组
+6. backend_payload.init_hands 为 Card_* 数组"""
 
 # 多场景变体（并行生成，尽可能覆盖全面）
 SCENARIO_VARIANTS = [
@@ -555,6 +563,7 @@ def build_scenario_prompt(
         tags_str = str(tags)
     prompt = SCENARIO_PROMPT.format(
         rule_context=rule_context,
+        automation_enums=SCENARIO_AUTOMATION_ENUM_SECTION,
         card_types_summary=CARD_TYPES_SUMMARY,
         card_type_examples=card_type_examples.strip() or "（无额外样例，请从全量牌型数据中选取）",
         test_case_title=test_case.get("title", ""),
