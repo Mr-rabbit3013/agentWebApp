@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-独立子进程：engine_core WebSocket 建连 + 定时调用业务方法。
+独立子进程：engine_core WebSocket 建连 + 一次性牌局流程调用。
 
 由 DeviceWsManager 按设备拉起，stdout 输出 JSON 状态行供父进程解析。
 """
@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import random
 import signal
 import sys
 import time
@@ -58,27 +57,40 @@ def main() -> int:
 
         _emit("status", "connected")
 
-        game_device_id = args.target_id
-        card_click_cards = ["Card_R5", "Card_B5"]
+        game_device_id = "RFCX60B0LBN"
 
+        # 测试进入牌局
+        enter_result = invoke_native_method(
+            className="game_hall.game_entry_module",
+            methodName="enter_game_hall",
+            parameterTypes=["str"],
+            params=[game_device_id],
+        )
+        _emit("invoke", "enter_game_hall", str(enter_result))
+        time.sleep(1)
+
+        # 测试地主功能
+        bid_result = invoke_native_method(
+            className="game_hall.game_entry_module",
+            methodName="bid_landlord",
+            parameterTypes=["str", "str"],
+            params=["pass", game_device_id],
+        )
+        _emit("invoke", "bid_landlord", str(bid_result))
+        time.sleep(12)
+
+        # 测试开启托管
+        hosting_result = invoke_native_method(
+            className="game_hall.game_entry_module",
+            methodName="enable_hosting",
+            parameterTypes=["str"],
+            params=[game_device_id],
+        )
+        _emit("invoke", "enable_hosting", str(hosting_result))
+
+        # 一次性流程执行完毕，保持空闲等待
         while running:
-            enter_result = invoke_native_method(
-                className="game_hall.game_entry_module",
-                methodName="enter_game_hall",
-                parameterTypes=["str"],
-                params=[game_device_id],
-            )
-            _emit("invoke", "enter_game_hall", str(enter_result))
-
-            capture_result = invoke_native_method(
-                className="card_game.card_click_screenshot_module",
-                methodName="capture_card_click",
-                parameterTypes=["list"],
-                params=[card_click_cards],
-            )
-            _emit("invoke", "capture_card_click", str(capture_result))
-
-            time.sleep(random.uniform(5, 10))
+            time.sleep(1)
 
     except BaseException as exc:
         _emit("status", "error", str(exc))

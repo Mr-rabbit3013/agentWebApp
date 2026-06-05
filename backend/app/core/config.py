@@ -40,8 +40,11 @@ class Settings(BaseSettings):
     llm_max_tokens: int = 128000
     vector_store_dir: str = "faiss_index"
 
-    # RPA 设备连接（engine_core.async_main_with_websocket）
+    # RPA 设备连接（engine_core.async_main_with_websocket，子进程隔离）
     rpa_target_id: str = ""
+    rpa_ws_role: str = "robot"
+    rpa_logger_switch: bool = True
+    rpa_ws_connect_timeout: float = 30.0
     device_reconnect_on_startup: bool = True
 
     # 牌型数据目录（all_card_types.txt）

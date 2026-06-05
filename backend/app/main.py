@@ -1,3 +1,7 @@
+from app.core.bootstrap_libs import ensure_libs_installed
+
+ensure_libs_installed()
+
 from contextlib import asynccontextmanager
 
 import uvicorn

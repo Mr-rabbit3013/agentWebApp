@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import AsyncSessionLocal, get_db
 from app.models import ClientDeviceModel
 from app.schemas.devices import (
@@ -60,26 +61,37 @@ async def register_client(
     """
     客户端设备注册接口。
 
-    上报 IP、端口、设备 ID、WebSocket URL 等信息后，
-    服务端通过 engine_core.async_main_with_websocket 建立长连接，拉齐 RPA work 服务。
+    上报 IP、端口、设备 ID、WebSocket URL、target_id 后，
+    服务端为每台设备启动**独立子进程**，在其中调用
+    engine_core.async_main_with_websocket 与 robot 建立长连接。
     """
+    target_id = (body.target_id or "").strip() or settings.rpa_target_id
+    if not target_id:
+        raise HTTPException(
+            status_code=400,
+            detail="缺少 target_id（机器人目标 ID，如 R28M701VJTJ），请在注册体或环境变量 RPA_TARGET_ID 中配置",
+        )
+
     svc = DeviceService(db)
-    obj = await svc.register(body.model_dump())
+    payload = body.model_dump()
+    if not payload.get("target_id"):
+        payload["target_id"] = target_id
+    obj = await svc.register(payload)
     await svc.update_status(obj.device_id, "connecting", "")
 
-    await device_ws_manager.connect(
+    ok = await device_ws_manager.connect(
         device_id=obj.device_id,
         ws_url=obj.ws_url,
-        target_id=obj.target_id or "",
+        target_id=obj.target_id or target_id,
         on_status_change=_status_callback,
     )
 
     await db.refresh(obj)
     conn = device_ws_manager.get_runtime_status(obj.device_id)
-    ws_ok = conn in ("connecting", "connected")
+    ws_ok = ok and conn in ("connecting", "connected")
 
     return ClientDeviceRegisterResponse(
-        message="设备注册成功，正在建立 WebSocket 长连接",
+        message="设备注册成功，已启动独立子进程建立 robot WebSocket 长连接",
         device=_to_out(obj),
         ws_connected=ws_ok,
     )
