@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     llm_base_url: str = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     llm_temperature: float = 0.5
     llm_max_tokens: int = 128000
+    llm_request_timeout: int = 900  # DashScope HTTP 读超时（秒），默认 300 易在长输出时超时
     vector_store_dir: str = "faiss_index"
 
     # RPA 设备连接（engine_core.async_main_with_websocket，子进程隔离）

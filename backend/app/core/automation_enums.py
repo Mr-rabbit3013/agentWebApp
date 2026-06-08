@@ -75,6 +75,15 @@ def format_card_enum_doc() -> str:
     return "\n".join(lines)
 
 
+# 精简版（P5 牌局剧本等长输出场景，减少 token）
+PLAY_SCRIPT_AUTOMATION_ENUM_SECTION = """
+# 枚举约束（禁止自造名称）
+- 按钮：Btn_Throw(出牌)、Btn_Pass(不出)、Btn_NoAfford(要不起)、Btn_Tips(提示)；叫地主/加倍等用 Btn_CallLord/Btn_NoCall/Btn_Double
+- 牌面：Card_R3~Card_RB，红R/黑B前缀，如 Card_R5、Card_BA、Card_BL(小王)、Card_RB(大王)
+- cards 必须为 JSON 数组 ["Card_R5","Card_B5"]，禁止逗号字符串
+- 出牌：Btn_Throw + cards≥1；不出/要不起：Btn_Pass/Btn_NoAfford + cards=[]
+"""
+
 SCENARIO_AUTOMATION_ENUM_SECTION = """
 # 自动化枚举（必须严格遵守，禁止自造枚举名）
 

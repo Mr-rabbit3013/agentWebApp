@@ -51,12 +51,14 @@ class LLMConfig:
         base_url: str = "",
         temperature: float = 0.5,
         max_tokens: int = 128000,
+        request_timeout: int = 0,
     ):
         self.api_key = api_key or settings.dashscope_api_key
         self.model = model or settings.llm_model
         self.base_url = base_url or settings.llm_base_url
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.request_timeout = request_timeout or settings.llm_request_timeout
 
     @property
     def is_valid(self) -> bool:
@@ -74,6 +76,8 @@ class LLMService:
         model_kwargs: dict = {}
         if self.config.max_tokens and self.config.max_tokens > 0:
             model_kwargs["max_tokens"] = self.config.max_tokens
+        if self.config.request_timeout and self.config.request_timeout > 0:
+            model_kwargs["request_timeout"] = self.config.request_timeout
         return ChatTongyi(
             dashscope_api_key=self.config.api_key,
             model_name=self.config.model,

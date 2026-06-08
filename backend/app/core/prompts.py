@@ -8,7 +8,10 @@
 - 产出完整测试报告
 """
 
-from app.core.automation_enums import SCENARIO_AUTOMATION_ENUM_SECTION
+from app.core.automation_enums import (
+    PLAY_SCRIPT_AUTOMATION_ENUM_SECTION,
+    SCENARIO_AUTOMATION_ENUM_SECTION,
+)
 
 # ============================================================
 # 系统主提示词
@@ -152,6 +155,13 @@ L,B 大小王组合，minor_size=0。最大牌型，可压任何牌。
 | 双顺 | couple_series | 52 | 0 |
 | 飞机 | triple_series | 84035 | 0/2/3/4/5/6/8 |
 | **合计** | | **86869** | |
+"""
+
+# P5 牌局剧本用精简牌型摘要（避免重复注入全量 CARD_TYPES_SUMMARY）
+CARD_TYPES_SUMMARY_COMPACT = """
+10 种 type：single/couple/triple/bomb/rocket/single_series/couple_series/triple_series/four
+triple minor_size=0/1/2；four minor_size=2(四带两单)/4(四带两对)，≠bomb；triple_series minor_size=0 或带翅膀
+大小：3<4<5<6<7<8<9<X<J<Q<K<A<2<L<B；顺子/连对/飞机不含2和大小王
 """
 
 # ============================================================
@@ -588,4 +598,90 @@ def build_scenario_variant_prompt(
     system = build_scenario_prompt(rules_text, test_case, card_type_examples, user_hint)
     system += _scenario_variant_extra(variant_id)
     user = SCENARIO_VARIANT_USER_TEMPLATES.get(variant_id, SCENARIO_USER_TEMPLATE)
+    return system, user
+
+
+# ============================================================
+# 提示词 5：完整牌局剧本编排（全角色可控 + 多牌组轮测）
+# ============================================================
+
+PLAY_SCRIPT_JSON_SCHEMA = """{"script_title":"","robot_role":"farmer_up","card_groups":[{"group_id":"G1","group_label":"","focus_card_types":["single"],"init_hands":{"landlord":["Card_R3"],"farmer_up":["Card_R5"],"farmer_down":["Card_B6"]},"play_script":[{"step":1,"role":"farmer_up","controlled_by":"script","action":"Btn_Throw","cards":["Card_R3"],"card_type":"single","minor_size":0,"expected":"success"}],"robot_commands":[{"step":2,"command":"Btn_Throw","cards":["Card_R5"],"card_type":"single","minor_size":0}],"verify_points":[]}],"backend_batch_payload":{"groups":[{"group_id":"G1","init_hands":{"landlord":["Card_R3"],"farmer_up":["Card_R5"],"farmer_down":["Card_B6"]}}]},"coverage_matrix":[{"card_type":"single","minor_size":0,"covered_in_groups":["G1"]}]}"""
+
+PLAY_SCRIPT_PROMPT = """# 角色
+你是棋牌自动化测试的**牌局剧本编排专家**，输出测试机器人可执行的「全角色可控」打牌剧本 JSON。
+
+{automation_enums}
+
+# 规则
+{rule_context}
+
+# 牌型速查
+{card_types_summary}
+
+# 剧本需求
+标题：{script_title} | 目标：{script_objective}
+机器人座位：{robot_role} | 优先牌型：{target_card_types}
+备注：{script_notes}
+
+# 编排要点
+1. **card_groups ≥2 组**，每组测不同牌型组合，组间牌面应有差异
+2. **init_hands 只列本组剧本用到的控牌子集**（不必写满20/17张），三家均为 Card_* 数组，组内牌不重复
+3. **play_script ≥4 步/组**：每步含 step/role/controlled_by/action/cards/card_type/minor_size/expected
+   - controlled_by=robot → 同步写入 robot_commands
+   - controlled_by=script → 对手出牌由平台模拟
+4. **coverage_matrix** 标明各 card_type 出现在哪些 group_id
+5. 仅输出 JSON，无 Markdown；结构参考：
+{play_script_schema}
+"""
+
+PLAY_SCRIPT_USER_TEMPLATE = """生成牌局剧本 JSON。card_groups≥2，每组 play_script≥4 步、robot_commands≥1。
+init_hands 只写剧本用到的牌（控牌子集）。优先覆盖：{target_card_types}。仅输出 JSON。"""
+
+
+def build_play_script_prompt(
+    rules_text: str,
+    script_brief: dict,
+    card_type_examples: str = "",
+    user_hint: str = "",
+) -> str:
+    """构建完整牌局剧本 System Prompt。"""
+    rule_context = rules_text.strip() if rules_text.strip() else "（暂无绑定规则，基于通用斗地主规则生成）"
+    targets = script_brief.get("target_card_types") or []
+    if isinstance(targets, list):
+        targets_str = "、".join(str(t) for t in targets) if targets else "尽可能覆盖全部 10 种牌型"
+    else:
+        targets_str = str(targets)
+    notes = script_brief.get("notes", "—")
+    if card_type_examples.strip():
+        notes = f"{notes}；参考：{card_type_examples.strip()[:200]}"
+    prompt = PLAY_SCRIPT_PROMPT.format(
+        rule_context=rule_context,
+        automation_enums=PLAY_SCRIPT_AUTOMATION_ENUM_SECTION,
+        card_types_summary=CARD_TYPES_SUMMARY_COMPACT,
+        script_title=script_brief.get("title", "完整牌局剧本"),
+        script_objective=script_brief.get("objective", "验证多种牌型组合下的机器人出牌与对手脚本协同"),
+        target_card_types=targets_str,
+        robot_role=script_brief.get("robot_role", "farmer_up"),
+        script_notes=notes,
+        play_script_schema=PLAY_SCRIPT_JSON_SCHEMA,
+    )
+    if user_hint.strip():
+        prompt += f"\n\n## 用户补充要求\n{user_hint.strip()}"
+    return prompt
+
+
+def build_play_script_messages(
+    rules_text: str,
+    script_brief: dict,
+    card_type_examples: str = "",
+    user_hint: str = "",
+) -> tuple[str, str]:
+    """返回 (system_prompt, user_template) 供 LLM 调用。"""
+    system = build_play_script_prompt(rules_text, script_brief, card_type_examples, user_hint)
+    targets = script_brief.get("target_card_types") or []
+    if isinstance(targets, list):
+        targets_str = "、".join(str(t) for t in targets) if targets else "全部主要牌型"
+    else:
+        targets_str = str(targets)
+    user = PLAY_SCRIPT_USER_TEMPLATE.format(target_card_types=targets_str)
     return system, user
