@@ -1,13 +1,14 @@
 """RPA 客户端 WebSocket 长连接管理。
 
-每个注册设备在**独立子进程**中运行 engine_core.async_main_with_websocket，
-避免多设备连接在同一进程内互相干扰。
-未安装 engine_core 时回退为 asyncio + websockets 备用连接。
+设备注册后，为每台设备启动**独立子进程**（device_ws_worker），
+由子进程内 engine_core.async_main_with_websocket 发起连接请求；
+主进程仅监控子进程状态，不直接连接 WebSocket。
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import logging
 import os
@@ -15,23 +16,19 @@ import signal
 import subprocess
 import sys
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Callable, Dict, Optional
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
-BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent
-WORKER_SCRIPT = BACKEND_ROOT / "app" / "workers" / "device_ws_worker.py"
+# device_ws_manager.py 位于 app/services/，向上两级为 backend 根目录
+_BACKEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+WORKER_SCRIPT = os.path.join(_BACKEND_ROOT, "app", "workers", "device_ws_worker.py")
 
-_ENGINE_CORE_AVAILABLE = False
-try:
-    import engine_core  # noqa: F401
 
-    _ENGINE_CORE_AVAILABLE = True
-except ImportError:
-    pass
+def _is_engine_core_importable() -> bool:
+    return importlib.util.find_spec("engine_core") is not None
 
 
 @dataclass
@@ -55,7 +52,14 @@ class DeviceWsManager:
 
     @property
     def engine_core_available(self) -> bool:
-        return _ENGINE_CORE_AVAILABLE and WORKER_SCRIPT.is_file()
+        return _is_engine_core_importable() and os.path.isfile(WORKER_SCRIPT)
+
+    def _connect_prerequisite_error(self) -> str:
+        if not os.path.isfile(WORKER_SCRIPT):
+            return f"worker 脚本不存在: {WORKER_SCRIPT}"
+        if not _is_engine_core_importable():
+            return "engine_core 未安装，请使用 Python 3.9 启动并确保 backend/libs wheel 已安装"
+        return ""
 
     def get_runtime_status(self, device_id: str) -> str:
         rt = self._runtime.get(device_id)
@@ -103,44 +107,42 @@ class DeviceWsManager:
         if on_status_change:
             on_status_change(device_id, "connecting", "")
 
-        if self.engine_core_available:
-            try:
-                rt.process = self._spawn_worker_subprocess(rt)
-                rt.task = asyncio.create_task(
-                    self._monitor_subprocess(rt, on_status_change),
-                    name=f"ws-monitor-{device_id}",
-                )
-                logger.info(
-                    "设备 %s 已启动 robot 连接子进程 pid=%s ws=%s target=%s",
-                    device_id,
-                    rt.process.pid,
-                    ws_url,
-                    resolved_target,
-                )
-            except Exception as exc:
-                rt.status = "error"
-                rt.error = str(exc)
-                logger.exception("设备 %s 启动子进程失败", device_id)
-                if on_status_change:
-                    on_status_change(device_id, "error", rt.error)
-                return False
-        else:
-            logger.warning(
-                "engine_core 未安装，设备 %s 使用 websockets 备用长连接: %s",
-                device_id,
-                ws_url,
-            )
+        prereq_error = self._connect_prerequisite_error()
+        if prereq_error:
+            rt.status = "error"
+            rt.error = prereq_error
+            logger.error("设备 %s 无法启动连接子进程: %s", device_id, rt.error)
+            if on_status_change:
+                on_status_change(device_id, "error", rt.error)
+            return False
+
+        try:
+            rt.process = self._spawn_worker_subprocess(rt)
             rt.task = asyncio.create_task(
-                self._run_fallback_ws(rt, on_status_change),
-                name=f"fallback-ws-{device_id}",
+                self._monitor_subprocess(rt, on_status_change),
+                name=f"ws-monitor-{device_id}",
             )
+            logger.info(
+                "设备 %s 已启动 robot 连接子进程 pid=%s ws=%s target=%s",
+                device_id,
+                rt.process.pid,
+                ws_url,
+                resolved_target,
+            )
+        except Exception as exc:
+            rt.status = "error"
+            rt.error = str(exc)
+            logger.exception("设备 %s 启动子进程失败", device_id)
+            if on_status_change:
+                on_status_change(device_id, "error", rt.error)
+            return False
         return True
 
     def _spawn_worker_subprocess(self, rt: _ConnectionRuntime) -> subprocess.Popen:
         cmd = [
             sys.executable,
             "-u",
-            str(WORKER_SCRIPT),
+            WORKER_SCRIPT,
             "--device-id",
             rt.device_id,
             "--target-id",
@@ -158,9 +160,9 @@ class DeviceWsManager:
         return subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=None,  # 继承父进程 stderr，engine_core 日志直接输出到控制台
             stdin=subprocess.DEVNULL,
-            cwd=str(BACKEND_ROOT),
+            cwd=_BACKEND_ROOT,
             env=os.environ.copy(),
             start_new_session=True,
             text=True,
@@ -192,10 +194,10 @@ class DeviceWsManager:
                 line = line.strip()
                 if not line:
                     continue
+                logger.info("[worker:%s] %s", rt.device_id, line)
                 try:
                     msg = json.loads(line)
                 except json.JSONDecodeError:
-                    logger.debug("设备 %s worker 输出: %s", rt.device_id, line[:200])
                     continue
                 if msg.get("event") != "status":
                     continue
@@ -206,12 +208,6 @@ class DeviceWsManager:
                     rt.error = error if status == "error" else ""
                     if on_status_change:
                         on_status_change(rt.device_id, status, rt.error)
-                    logger.info(
-                        "设备 %s 连接状态: %s%s",
-                        rt.device_id,
-                        status,
-                        f" ({error})" if error else "",
-                    )
 
             # 子进程已退出
             stderr_tail = ""
@@ -232,41 +228,6 @@ class DeviceWsManager:
             rt.status = "error"
             rt.error = str(exc)
             logger.exception("设备 %s 子进程监控异常", rt.device_id)
-            if on_status_change:
-                on_status_change(rt.device_id, "error", rt.error)
-
-    async def _run_fallback_ws(
-        self,
-        rt: _ConnectionRuntime,
-        on_status_change: Optional[Callable[[str, str, str], None]],
-    ) -> None:
-        import websockets
-
-        try:
-            async with websockets.connect(rt.ws_url, ping_interval=20, ping_timeout=60) as ws:
-                rt.status = "connected"
-                if on_status_change:
-                    on_status_change(rt.device_id, "connected", "")
-                logger.info("设备 %s 备用 WS 已连接: %s", rt.device_id, rt.ws_url)
-                while not rt.stop_event.is_set():
-                    try:
-                        msg = await asyncio.wait_for(ws.recv(), timeout=30.0)
-                        logger.debug(
-                            "设备 %s WS 消息: %s",
-                            rt.device_id,
-                            msg[:200] if msg else "",
-                        )
-                    except asyncio.TimeoutError:
-                        await ws.ping()
-        except asyncio.CancelledError:
-            rt.status = "disconnected"
-            if on_status_change:
-                on_status_change(rt.device_id, "disconnected", "")
-            raise
-        except Exception as exc:
-            rt.status = "error"
-            rt.error = str(exc)
-            logger.exception("设备 %s 备用 WS 连接失败", rt.device_id)
             if on_status_change:
                 on_status_change(rt.device_id, "error", rt.error)
 

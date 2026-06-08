@@ -20,26 +20,23 @@ from engine_api.remote.remote_controller import invoke_native_method, called_rem
 from engine_api.remote.remote_object import RemoteObject
 from engine_api.selector.by import By
 from engine_api.automator.uiautomation import *
-from engine_core import finish_script, cloud_rpa_context, get_bounds_to_rects
+from engine_core import finish_script, get_bounds_to_rects
 from engine_core.app import async_main_with_websocket
 from engine_core.client_devices_manager import client_device_manager
+from engine_core.engine_route.cloud_rpa_run_context import cloud_rpa_context
 
 from engine_core.logger import logger
 
 # WebSocket 配置（与 wy_robot_websocket.py 的 WyRobotWebSocketConfig 保持一致）
-WS_URL = "ws://0.0.0.0:8765"  # 客户端连接地址（服务端在 0.0.0.0:8765 监听）
+# WS_URL = "ws://0.0.0.0:8765"  # 客户端连接地址（服务端在 0.0.0.0:8765 监听）
 # WS_URL = "ws://127.0.0.1:8765"  # 客户端连接地址（服务端在 0.0.0.0:8765 监听）
-TARGET_ID = "R28M701VJTJ"  # 机器人目标 ID
+# TARGET_ID = "R28M701VJTJ"  # 机器人目标 ID
 
+WS_URL = 'ws://192.168.58.27:8765'  # 客户端连接地址（服务端在 0.0.0.0:8765 监听）
+TARGET_ID = "robot_target_id"  # 机器人目标 ID
 APP_PKG = "com.autoengine.engine.app"
 APP_ACTIVITY = "com.cloud.engine.app.MainActivity"
 
-def test_native_function(test_code):
-    result = invoke_native_method(className='auto_engine_client.llm_tests.test_remote_api',
-                                  methodName='get_dom_tree',
-                                  parameterTypes=['str', 'str'],
-                                  params=[test_code, "hello from cloud"])
-    return result
 
 
 def test_pyclip_function():
@@ -72,7 +69,6 @@ def test_remote_object():
     result = TestRemoteObject()
     result.print_obj("this is message from cloud")
     print(result.get_native_string())
-
 
 
 def smoking_test():

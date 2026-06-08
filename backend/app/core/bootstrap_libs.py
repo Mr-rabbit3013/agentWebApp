@@ -15,7 +15,13 @@ BACKEND_ROOT = Path(__file__).resolve().parent.parent.parent
 LIBS_DIR = BACKEND_ROOT / "libs"
 
 REQUIRED_PYTHON = (3, 9)
-LIB_PACKAGES = ("engine_core", "engine_api", "enginebridge")
+
+# wheel 文件名前缀 -> (Python import 名, pip 发行版名)
+ENGINE_WHEEL_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("engine_core", "engine_core", "engine_core"),
+    ("engine_api", "engine_api", "engine_api"),
+    ("enginebridge", "engine_bridge", "engineBridge"),
+)
 
 
 def check_python_version() -> None:
@@ -31,11 +37,11 @@ def _is_importable(name: str) -> bool:
     return importlib.util.find_spec(name) is not None
 
 
-def _installed_version(name: str) -> Optional[str]:
+def _installed_version(dist_name: str) -> Optional[str]:
     try:
         from importlib.metadata import version
 
-        return version(name)
+        return version(dist_name)
     except Exception:
         return None
 
@@ -46,6 +52,14 @@ def _wheel_version(wheel_path: Path) -> Optional[str]:
     return m.group(1) if m else None
 
 
+def _spec_for_wheel(wheel_path: Path) -> Optional[tuple[str, str, str]]:
+    prefix = wheel_path.name.split("-")[0]
+    for spec in ENGINE_WHEEL_SPECS:
+        if spec[0] == prefix:
+            return spec
+    return None
+
+
 def list_lib_wheels() -> list[Path]:
     if not LIBS_DIR.is_dir():
         return []
@@ -54,11 +68,14 @@ def list_lib_wheels() -> list[Path]:
 
 def _needs_install(wheels: Iterable[Path]) -> bool:
     for whl in wheels:
-        pkg = whl.name.split("-")[0]
-        if not _is_importable(pkg):
+        spec = _spec_for_wheel(whl)
+        if not spec:
+            continue
+        _prefix, import_name, dist_name = spec
+        if not _is_importable(import_name):
             return True
         expected = _wheel_version(whl)
-        installed = _installed_version(pkg.replace("_", "-"))
+        installed = _installed_version(dist_name)
         if expected and installed and installed != expected:
             return True
     return False
@@ -90,7 +107,8 @@ def ensure_libs_installed(*, force: bool = False) -> None:
     if not wheels:
         return
 
-    missing = [p for p in LIB_PACKAGES if not _is_importable(p)]
+    import_names = [spec[1] for spec in ENGINE_WHEEL_SPECS]
+    missing = [name for name in import_names if not _is_importable(name)]
     if missing:
         print(f"[bootstrap] 未检测到本地包: {', '.join(missing)}")
 
@@ -98,10 +116,11 @@ def ensure_libs_installed(*, force: bool = False) -> None:
         install_libs_from_dir(wheels)
     else:
         versions = []
-        for p in LIB_PACKAGES:
-            v = _installed_version(p.replace("_", "-"))
-            if v:
-                versions.append(f"{p}=={v}")
+        for _prefix, import_name, dist_name in ENGINE_WHEEL_SPECS:
+            if _is_importable(import_name):
+                v = _installed_version(dist_name)
+                if v:
+                    versions.append(f"{import_name}=={v}")
         if versions:
             print(f"[bootstrap] engine 依赖已就绪: {', '.join(versions)}")
 

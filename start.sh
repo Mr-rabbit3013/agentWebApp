@@ -8,6 +8,7 @@ esac
 ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 BACKEND_DIR="$ROOT_DIR/backend"
 FRONTEND_DIR="$ROOT_DIR/frontend"
+OS_NAME="$(uname -s 2>/dev/null)"
 
 venv_activate() {
     if [ -f "$BACKEND_DIR/.venv/Scripts/activate" ]; then
@@ -25,6 +26,56 @@ run_python39() {
     else
         "$PYTHON_BIN" "$@"
     fi
+}
+
+# 查找 Python 3.9（含 macOS Homebrew / Framework / pyenv 常见路径）
+find_python39() {
+    local candidates=(
+        python3.9
+        /opt/homebrew/bin/python3.9
+        /opt/homebrew/opt/python@3.9/bin/python3.9
+        /usr/local/bin/python3.9
+        /usr/local/opt/python@3.9/bin/python3.9
+        /Library/Frameworks/Python.framework/Versions/3.9/bin/python3.9
+    )
+    if command -v pyenv >/dev/null 2>&1; then
+        local pyenv_bin
+        pyenv_bin="$(pyenv which python3.9 2>/dev/null || true)"
+        if [ -n "$pyenv_bin" ] && [ -x "$pyenv_bin" ]; then
+            candidates=("$pyenv_bin" "${candidates[@]}")
+        fi
+    fi
+    local cmd
+    for cmd in "${candidates[@]}"; do
+        if command -v "$cmd" >/dev/null 2>&1 || [ -x "$cmd" ]; then
+            if "$cmd" -c 'import sys; assert sys.version_info[:2]==(3,9)' >/dev/null 2>&1; then
+                echo "$cmd"
+                return 0
+            fi
+        fi
+    done
+    if command -v py >/dev/null 2>&1; then
+        if py -3.9 -c 'import sys; assert sys.version_info[:2]==(3,9)' >/dev/null 2>&1; then
+            echo "py -3.9"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+try_install_python39() {
+    case "$OS_NAME" in
+        MINGW*|MSYS*|CYGWIN*)
+            echo "  未找到 Python 3.9，正在调用 install_python39.bat..."
+            cmd.exe //c "\"$ROOT_DIR/scripts/install_python39.bat\""
+            ;;
+        Darwin|Linux)
+            if [ -x "$ROOT_DIR/scripts/install_python39.sh" ]; then
+                echo "  未找到 Python 3.9，正在调用 scripts/install_python39.sh..."
+                bash "$ROOT_DIR/scripts/install_python39.sh"
+            fi
+            ;;
+    esac
 }
 
 cleanup() {
@@ -50,45 +101,45 @@ kill_port() {
     fi
 }
 
+# 等待后端 /api/v1/health 可访问后再启动前端，避免 Vite 代理 ETIMEDOUT
+wait_for_backend() {
+    local url="http://127.0.0.1:8000/api/v1/health"
+    local max_wait="${BACKEND_WAIT_SECONDS:-90}"
+    local i=0
+    echo "  等待后端就绪 (最多 ${max_wait}s)..."
+    while [ "$i" -lt "$max_wait" ]; do
+        if curl -sf --max-time 2 "$url" >/dev/null 2>&1; then
+            echo "  后端已就绪: $url"
+            return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    echo "  警告: 后端 ${max_wait}s 内未响应，前端代理可能暂时失败"
+    return 1
+}
+
 # ===== 后端 =====
 echo "[1/5] 检查 Python 3.9..."
-PYTHON_BIN=""
-for cmd in python3.9 python3 python; do
-    if command -v "$cmd" >/dev/null 2>&1; then
-        if "$cmd" -c 'import sys; assert sys.version_info[:2]==(3,9)' >/dev/null 2>&1; then
-            PYTHON_BIN="$cmd"
-            break
-        fi
-    fi
-done
-if [ -z "$PYTHON_BIN" ] && command -v py >/dev/null 2>&1; then
-    if py -3.9 -c 'import sys; assert sys.version_info[:2]==(3,9)' >/dev/null 2>&1; then
-        PYTHON_BIN="py -3.9"
-    fi
+PYTHON_BIN="$(find_python39 || true)"
+if [ -z "$PYTHON_BIN" ]; then
+    try_install_python39
+    PYTHON_BIN="$(find_python39 || true)"
 fi
 if [ -z "$PYTHON_BIN" ]; then
-    case "$(uname -s 2>/dev/null)" in
+    echo "  错误: 未找到 Python 3.9（engine_core 依赖要求 Python 3.9）"
+    case "$OS_NAME" in
+        Darwin)
+            echo "  macOS 请执行: brew install python@3.9"
+            echo "  或运行: ./scripts/install_python39.sh"
+            ;;
         MINGW*|MSYS*|CYGWIN*)
-            echo "  未找到 Python 3.9，正在调用 install_python39.bat..."
-            cmd.exe //c "\"$ROOT_DIR/scripts/install_python39.bat\""
-            for cmd in python python3.9 python3; do
-                if command -v "$cmd" >/dev/null 2>&1; then
-                    if "$cmd" -c 'import sys; assert sys.version_info[:2]==(3,9)' >/dev/null 2>&1; then
-                        PYTHON_BIN="$cmd"
-                        break
-                    fi
-                fi
-            done
-            if [ -z "$PYTHON_BIN" ] && command -v py >/dev/null 2>&1; then
-                if py -3.9 -c 'import sys; assert sys.version_info[:2]==(3,9)' >/dev/null 2>&1; then
-                    PYTHON_BIN="py -3.9"
-                fi
-            fi
+            echo "  Windows 请运行: scripts/install_python39.bat 或 start.bat"
+            ;;
+        *)
+            echo "  请运行: ./scripts/install_python39.sh"
             ;;
     esac
-fi
-if [ -z "$PYTHON_BIN" ]; then
-    echo "  错误: 未找到 Python 3.9，请运行 scripts/install_python39.bat 或 start.bat"
     exit 1
 fi
 if [ "$PYTHON_BIN" = "py -3.9" ]; then
@@ -124,12 +175,13 @@ if [ ! -f "$BACKEND_DIR/.env" ] && [ -f "$BACKEND_DIR/.env.example" ]; then
     echo "  已从 .env.example 创建 .env"
 fi
 
-echo "[5/5] 启动后端 (http://127.0.0.1:8000)..."
+echo "[5/5] 启动后端 (0.0.0.0:8000)..."
 kill_port 8000
 cd "$BACKEND_DIR"
-python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 &
+python -m uvicorn app.main:app --reload --host 0.0.0.0 --port 8000 &
 BACKEND_PID=$!
 echo "  后端 PID: $BACKEND_PID"
+wait_for_backend || true
 
 # ===== 前端 =====
 echo "      启动前端 (0.0.0.0:5173)..."
@@ -147,17 +199,19 @@ echo "  前端 PID: $FRONTEND_PID"
 
 echo ""
 echo "============================================"
-echo "  后端 API:  http://127.0.0.1:8000"
+echo "  后端本机:  http://127.0.0.1:8000"
 echo "  API 文档:  http://127.0.0.1:8000/docs"
 echo "  前端本机:  http://127.0.0.1:5173"
 if command -v python >/dev/null 2>&1; then
     IPS=$(python "$ROOT_DIR/scripts/print_local_ips.py" 2>/dev/null || true)
-    if [ -n "$IPS" ]; then
-        echo "  本机局域网 IP:"
-        echo "$IPS" | while read -r ip; do
-            [ -n "$ip" ] && echo "    $ip  ->  http://${ip}:5173"
-        done
-    fi
+elif command -v python3 >/dev/null 2>&1; then
+    IPS=$(python3 "$ROOT_DIR/scripts/print_local_ips.py" 2>/dev/null || true)
+fi
+if [ -n "${IPS:-}" ]; then
+    echo "  本机局域网 IP:"
+    echo "$IPS" | while read -r ip; do
+        [ -n "$ip" ] && echo "    $ip  ->  后端 http://${ip}:8000  前端 http://${ip}:5173"
+    done
 fi
 echo "  Ctrl+C 停止所有服务"
 echo "============================================"
