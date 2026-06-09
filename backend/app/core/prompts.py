@@ -7,6 +7,7 @@
 - RPA 执行测试流程
 - 产出完整测试报告
 """
+from __future__ import annotations
 
 from app.core.automation_enums import (
     PLAY_SCRIPT_AUTOMATION_ENUM_SECTION,
@@ -393,14 +394,92 @@ def build_special_prompt(rules_text: str, user_hint: str = "") -> str:
 
 
 # ============================================================
-# 提示词 4：测试场景生成（验证片段 + 多角色出牌/压牌 + 机器人脚本）
+# 提示词 4：测试场景生成（两阶段：Planner 拆解边界 → Builder 并发生成场景）
 # ============================================================
 
+SCENARIO_PLANNER_JSON_SCHEMA = """{
+  "test_case_ref": {
+    "title": "关联测试用例标题",
+    "expected": "期望结果"
+  },
+  "dimension_summary": "本用例需要从哪些维度拆场景（一句话）",
+  "boundary_tags": [
+    {
+      "tag_id": "single_beat_small_joker",
+      "label": "单牌-小王压制",
+      "category": "boundary|escalation|role_rotation|cannot_beat|robot_active",
+      "focus": "本边界要验证的压牌/出牌逻辑",
+      "suppress_pattern": "如：0领出单3→1小王压→2 Pass / 单牌逐级递增压制",
+      "priority": 1
+    }
+  ]
+}"""
+
+SCENARIO_PLANNER_PROMPT = """# 角色
+你是棋牌自动化测试的**场景规划 Agent（总控）**。
+
+# 任务
+根据**单条测试用例**、**游戏规则**、**用户补充提示**，拆解出应覆盖的**边界标签列表**（boundary_tags）。
+后续会有并发的「场景构造 Agent」按每个标签各生成 1 条对战场景 JSON；你只负责规划维度，**不要**输出完整牌局。
+
+# 房间与机器人编号
+测试房间固定 **3 个机器人**，编号 **0、1、2**。规划标签时 suppress_pattern / focus 须用编号表述（如 **0→1→2**、**1号领出→0号压牌**），**禁止**使用地主/上家/下家等座位称谓。
+
+# 拆解原则
+1. **一条用例 → 多条边界标签**，尽可能覆盖多种压牌/出牌维度，建议 **6～12 条** boundary_tags
+2. 标签必须**可执行**：每条标签都能单独落成「多手牌对战片段」
+3. 结合用例牌型（single/couple/bomb 等）推导边界，例如**单牌**应优先考虑：
+   - **逐级递增压制**：某号领出较小单牌 → 另一号用更大单牌压 → 第三方 Pass/要不起
+   - **小王压制** / **大王压制** 单牌
+   - **炸弹压制** 单牌
+   - **王炸（火箭）压制** 单牌
+   - **要不起链**（Btn_NoAfford）：多家无法压住
+   - **角色轮转**：0号先手 / 1号先手 / 2号先手 / 指定编号机器人主动出牌
+4. 跟牌对抗类：强调「几号领出 → 几号压 → 几号 Pass」的链条（用 0/1/2 编号）
+5. 主打出牌类：除被测机器人主动外，也要规划其他编号机器人可压的边界
+6. 用户补充提示中的关注点必须体现在标签中
+7. `tag_id` 用英文 snake_case，全局唯一；`label` 用中文简短名；`category` 取枚举之一
+
+# 游戏规则（客户输入）
+{rule_context}
+
+# 全量牌型数据
+{card_types_summary}
+
+# 牌型参考样例
+{card_type_examples}
+
+# 当前测试用例
+标题：{test_case_title}
+测试说明：{test_case_prompt}
+期望结果：{test_case_expected}
+标签：{test_case_tags}
+
+# 输出要求
+- **只输出一个 JSON 对象**，结构严格如下，不要 Markdown，不要废话：
+{planner_schema}
+- boundary_tags 至少 6 条，每条 focus / suppress_pattern 写具体
+- 不要输出 play_sequence、init_hands 等场景细节
+"""
+
+SCENARIO_PLANNER_USER_TEMPLATE = """请为上述测试用例拆解边界标签列表 JSON。
+要求：boundary_tags≥6；单牌用例须含小王压/大王压/炸弹压/王炸压/逐级递增/要不起/0·1·2号轮转等维度（与用例相关的保留，不相关的可替换为同类边界）；suppress_pattern 用机器人编号 0/1/2 表述。
+仅输出 JSON。"""
+
+
+
 SCENARIO_JSON_SCHEMA = """{
-  "scenario_title": "场景标题",
-  "scenario_summary": "一句话说明本片段验证什么",
-  "scenario_mode": "snippet",
-  "roles_in_focus": ["landlord", "farmer_up", "farmer_down"],
+  "scenario_title": "场景标题（含边界标签名）",
+  "scenario_summary": "一句话说明本对战片段验证什么",
+  "scenario_mode": "battle_snippet",
+  "test_robot_id": "0",
+  "boundary_tag": {
+    "tag_id": "与 planner 一致的 tag_id",
+    "label": "边界标签中文名",
+    "category": "boundary|escalation|...",
+    "focus": "本场景聚焦点"
+  },
+  "roles_in_focus": ["0", "1", "2"],
   "linked_test_case": {
     "title": "关联测试用例标题",
     "expected": "期望结果"
@@ -411,182 +490,242 @@ SCENARIO_JSON_SCHEMA = """{
     "type_value_hint": "可选，对应牌型规则 type 说明"
   },
   "table_state": {
-    "landlord_hand": ["Card_R3", "Card_B3", "Card_R4"],
-    "farmer_up_hand": ["Card_R5", "Card_B5"],
-    "farmer_down_hand": ["Card_R6", "Card_B6"],
+    "hands": {
+      "0": ["Card_R3"],
+      "1": ["Card_R5", "Card_RJ"],
+      "2": []
+    },
     "last_play": [],
-    "current_turn": "landlord|farmer_up|farmer_down|self_robot"
+    "current_turn": "0|1|2"
   },
   "play_sequence": [
     {
       "step": 1,
-      "actor": "landlord|farmer_up|farmer_down|robot|opponent",
+      "actor": "0|1|2",
       "action": "Btn_Throw|Btn_Pass|Btn_NoAfford|Btn_Tips 等 Btn_* 枚举",
       "cards": ["Card_R5", "Card_B5"],
       "card_type": "couple",
       "minor_size": 0,
-      "purpose": "本步验证点（如：上家压牌 / 下家要不起）",
+      "purpose": "本步验证点（如：1号压牌 / 2号要不起）",
       "expected_result": "success|fail|pass"
     }
   ],
   "backend_payload": {
     "init_hands": {
-      "landlord": ["Card_R3", "Card_B3"],
-      "farmer_up": ["Card_R5"],
-      "farmer_down": ["Card_R6"]
+      "0": ["Card_R3"],
+      "1": ["Card_R5", "Card_RJ"],
+      "2": []
     },
-    "deal_note": "发给后端系统的说明：用于初始化牌局"
+    "deal_note": "片段最小发牌：仅含本场景 play_sequence 会用到的必要牌，非完整 17/20 张手牌"
   },
   "robot_script": [
     {
+      "robot_id": "0",
       "step": 1,
       "command": "Btn_Throw",
       "cards": ["Card_R5", "Card_B5"],
       "card_type": "couple",
       "minor_size": 0,
-      "note": "给自动化机器人的执行说明"
+      "note": "被测机器人（test_robot_id）的自动化执行说明"
     }
   ],
   "verify_points": ["验证要点1", "验证要点2"]
 }"""
 
-SCENARIO_PROMPT = """# 角色
-你是棋牌自动化测试的**场景编排专家**，能把一条抽象测试用例变成「可落地的验证片段」和「机器人可执行的出牌脚本」。
+SCENARIO_BUILD_PROMPT = """# 角色
+你是棋牌自动化测试的**场景构造 Agent**，根据指定**边界标签**生成一条可落地的多手牌对战场景 JSON。
 
-# 定位
-你是一个**测试场景生成器**（片段模式，非完整牌局）。测试人员已勾选一条测试用例，你需要：
-1. 读懂用例要验证什么（主打出牌 / 跟牌压牌 / 要不起 / 特殊牌型）
-2. 设计**最小可验证片段**：只保留与本用例相关的几步出牌，**不要**编排从发牌到结束的完整牌局
-3. **优先覆盖多角色交互**：地主、上家农民、下家农民之间的出牌、压牌、Pass、要不起（Btn_NoAfford）
-4. 单牌类用例：尽量设计不同角色先手、不同点数压牌、无法压住等组合，而非只写机器人一手出牌
-5. 所有牌面必须使用 **Card_* 枚举**，且 **cards 字段必须是 JSON 数组**（禁止逗号字符串）
-6. 机器人/UI 操作必须使用 **Btn_* 枚举**（如 Btn_Throw、Btn_Pass、Btn_NoAfford）
-7. 分别输出给**后端发牌初始化**的数据和给**自动化机器人**的脚本
+# 任务
+Planner 已拆好边界维度；你只需为**当前这一条 boundary_tag** 构造：
+- 3 个机器人（编号 0/1/2）的**必要牌**发牌初始化（非完整手牌）
+- **多手牌对战** play_sequence（3～6 步，体现领出→压牌→响应）
+- 后端 init_hands 与被测机器人 robot_script
 
 {automation_enums}
 
-# 核心思路（片段化 + 多角色）
-- **手牌极简**：init_hands / table_state 只放本片段需要的牌，够用即可，不必凑满 17/20 张
-- 手牌、出牌、桌面牌：一律为 Card_* 字符串数组，如 ["Card_RA","Card_BA"]
-- 不出牌、过牌、要不起：cards 为 []，action/command 为 Btn_Pass 或 Btn_NoAfford
-- 出牌：action/command 为 Btn_Throw，cards 为本次打出的 Card_* 数组
-- play_sequence 的 actor 优先写清具体角色：landlord / farmer_up / farmer_down；机器人步骤用 robot
-- 跟牌对抗类：至少 2 个角色参与（如地主出单 → 上家压单 → 下家 Pass/要不起）
-- 主打出牌类：机器人（robot）主动 Btn_Throw，但对手手牌仍要合理配置以便后续可扩展压牌
-- 从全量牌型库中选与用例匹配的 card_type、minor_size，并与 cards 数组一致
-- 每一步 purpose 写清「验证谁对谁做了什么」
+# 发牌初始化原则（重要）
+本场景是**测试对战片段**，`table_state.hands` 与 `backend_payload.init_hands` **不要**凑满完整手牌张数。
 
-# 功能
-1. **片段入口状态**：三家手牌（数组）+ last_play（数组）+ current_turn，对应该片段开始时的桌面
-2. **出牌序列**：step 递增，2～4 步为宜；actor 标明角色，action 为 Btn_*
-3. **backend_payload**：init_hands 内 landlord/farmer_up/farmer_down 均为 Card_* 数组（片段最小集）
-4. **robot_script**：仅机器人步骤，command 为 Btn_*，cards 为 Card_* 数组
-5. roles_in_focus 列出本片段重点涉及的角色
-6. 牌型字段 card_type、minor_size 必须与规则一致
+1. **只发必要牌**：每个编号机器人仅保留本片段 `play_sequence` / `robot_script` 中**实际会打出或需要握有**的 Card_*，够用即可
+2. **无牌可空数组**：某编号在本片段不出牌、不压牌 → `hands["2"]` / `init_hands["2"]` 可为 `[]`
+3. **禁止凑数**：不要为「看起来真实」而填充与剧本无关的杂牌
+4. **牌面一致**：`backend_payload.init_hands` 与 `table_state.hands` 三个 key（"0"/"1"/"2"）**完全一致**；`deal_note` 写明「片段最小发牌，非完整手牌」
+5. **先列步骤再配牌**：先定 play_sequence，再反推各编号最少手牌；每步打出的牌必须来自对应编号初始手牌
 
-# 游戏规则（客户输入）
+# 当前边界标签（本场景唯一聚焦）
+- tag_id：{boundary_tag_id}
+- label：{boundary_tag_label}
+- category：{boundary_tag_category}
+- focus：{boundary_tag_focus}
+- suppress_pattern：{boundary_tag_pattern}
+
+# 构造要求
+1. **紧扣边界标签**：scenario_title 须含「{boundary_tag_label}」；boundary_tag 字段回填上述信息
+2. **多手牌对战**：play_sequence **3～6 步**；至少 2 个编号（0/1/2）参与出牌/压牌/Pass/要不起
+3. `play_sequence[].actor` 只能为 **"0" | "1" | "2"**；跟牌链条与 suppress_pattern 一致（用编号表述）
+4. 所有牌面 **Card_* 数组**；操作 **Btn_* 枚举**
+5. **必要牌发牌**：init_hands / table_state.hands 仅含剧本必要牌；未参与编号可 `[]`；严禁凑满整副手牌
+6. 设置 `test_robot_id`；`robot_script` 仅写被测机器人步骤，每条含 `robot_id` 且与 `test_robot_id` 一致；`purpose` 写清验证点
+
+# 游戏规则
 {rule_context}
 
 # 全量牌型数据
 {card_types_summary}
 
-# 牌型参考样例（与用例相关的具体组合）
+# 牌型参考样例
 {card_type_examples}
 
-# 当前勾选的测试用例
+# 测试用例（上下文）
 标题：{test_case_title}
 测试说明：{test_case_prompt}
 期望结果：{test_case_expected}
 标签：{test_case_tags}
 
 # 输出要求
-- **只输出一个 JSON 对象**，结构严格如下，不要 Markdown 代码块，不要前后废话：
+- **只输出一个 JSON 对象**，结构如下，无 Markdown：
 {scenario_schema}
-
-- scenario_mode 固定为 "snippet"；不必追求完整牌局流程
-- play_sequence **2～4 步**，聚焦验证片段；跟牌类至少 2 个角色参与出牌/响应
-- robot_script 至少 1 条可执行指令
-- 所有 cards、init_hands、last_play 必须是 **Card_* 数组**，禁止 "3,4,5" 字符串
-- robot_script.command 与 play_sequence.action 必须使用 **Btn_* 枚举**
-- backend_payload.init_hands 与 table_state 三家手牌数组一致（片段最小手牌）
+- scenario_mode 固定 "battle_snippet"
+- robot_script 至少 1 条
+- init_hands / table_state.hands 三个编号均为**片段必要牌**数组，可含空数组，禁止凑满整副手牌
 """
 
-SCENARIO_USER_TEMPLATE = """请为上述测试用例生成**验证片段**场景 JSON（非完整牌局）。
-
+SCENARIO_BUILD_USER_TEMPLATE = """请为边界标签「{boundary_tag_label}」生成 1 条对战场景 JSON。
+suppress_pattern：{boundary_tag_pattern}
 要求：
-1. 仅输出 JSON，无 Markdown
-2. 覆盖用例描述中的验证点，手牌只保留片段所需最少牌
-3. play_sequence 中 actor 尽量写 landlord / farmer_up / farmer_down / robot，体现多角色出牌或压牌
-4. cards 全部为 Card_* 枚举数组；command/action 为 Btn_* 枚举
-5. 牌型 card_type/minor_size 与 cards 数组所出牌型一致
-6. robot_script 写清机器人每一步 Btn_* 与 Card_* 数组
-7. backend_payload.init_hands 为 Card_* 数组"""
+1. play_sequence 3～6 步，actor 一律用机器人编号 0/1/2
+2. init_hands 与 table_state.hands 只放各编号**必要牌**（片段发牌）；未参与编号可为 []
+3. 仅输出 JSON"""
 
-# 多场景变体（并行生成，从不同角色/压牌角度覆盖同一用例）
-SCENARIO_VARIANTS = [
-    {
-        "id": "robot_active",
-        "label": "机器人主动",
-        "focus": "机器人先手主打出牌；对手手牌配置合理，便于后续压牌扩展。步骤 2～3 步。",
-    },
-    {
-        "id": "landlord_leads",
-        "label": "地主先手",
-        "focus": "地主先出（单牌/对子等），上家农民、下家农民依次跟压、Pass 或 Btn_NoAfford；必须写清三方 actor。",
-    },
-    {
-        "id": "farmer_up_leads",
-        "label": "上家先手",
-        "focus": "上家农民先出，地主与下家分别响应：压牌、Pass 或要不起；突出上家视角的压排逻辑。",
-    },
-    {
-        "id": "farmer_down_leads",
-        "label": "下家先手",
-        "focus": "下家农民先出，地主与上家分别响应；与上家先手场景牌面不同，验证另一轮转顺序。",
-    },
-    {
-        "id": "no_afford_chain",
-        "label": "要不起链",
-        "focus": "突出 Btn_NoAfford / Btn_Pass：多家无法压住或选择不出；单牌类优先用较大牌领出后两家要不起。",
-    },
-    {
-        "id": "edge_cards",
-        "label": "边界牌面",
-        "focus": "换用边界点数或特殊牌（最小点、A、2、王等）与用例牌型结合；多角色交互仍要保留 2 步以上。",
-    },
-]
-
-
-def _scenario_variant_extra(variant_id: str) -> str:
-    for v in SCENARIO_VARIANTS:
-        if v["id"] == variant_id:
-            return f"\n\n## 本场景变体要求（{v['label']}）\n{v['focus']}\n场景标题请包含「{v['label']}」字样。"
-    return ""
-
-
-SCENARIO_VARIANT_USER_TEMPLATES = {
-    "robot_active": "请生成【机器人主动】验证片段 JSON，机器人先手出牌，无需完整牌局。",
-    "landlord_leads": "请生成【地主先手】验证片段 JSON，地主→上家→下家轮转，体现压牌或要不起。",
-    "farmer_up_leads": "请生成【上家先手】验证片段 JSON，上家出牌后地主与下家响应。",
-    "farmer_down_leads": "请生成【下家先手】验证片段 JSON，下家出牌后地主与上家响应，牌面与上家先手场景区分。",
-    "no_afford_chain": "请生成【要不起链】验证片段 JSON，突出 Btn_NoAfford / Pass 的多角色组合。",
-    "edge_cards": "请生成【边界牌面】验证片段 JSON，使用边界点数并保留多角色出牌逻辑。",
+# Planner 失败时的兜底标签（按用例牌型粗分）
+SCENARIO_FALLBACK_TAGS_BY_CARD_TYPE: dict[str, list[dict]] = {
+    "single": [
+        {"tag_id": "single_escalation", "label": "单牌-逐级递增压制", "category": "escalation", "focus": "领出小单→更大单压→第三方Pass", "suppress_pattern": "单3→单5→Pass", "priority": 1},
+        {"tag_id": "single_beat_small_joker", "label": "单牌-小王压制", "category": "boundary", "focus": "领出单牌后被小王压住", "suppress_pattern": "单牌→小王", "priority": 2},
+        {"tag_id": "single_beat_big_joker", "label": "单牌-大王压制", "category": "boundary", "focus": "领出单牌后被大王压住", "suppress_pattern": "单牌→大王", "priority": 3},
+        {"tag_id": "single_beat_bomb", "label": "单牌-炸弹压制", "category": "boundary", "focus": "单牌被炸弹压住", "suppress_pattern": "单牌→炸弹", "priority": 4},
+        {"tag_id": "single_beat_rocket", "label": "单牌-王炸压制", "category": "boundary", "focus": "单牌被王炸压住", "suppress_pattern": "单牌→火箭", "priority": 5},
+        {"tag_id": "single_no_afford", "label": "单牌-要不起链", "category": "cannot_beat", "focus": "领出较大单后两家要不起", "suppress_pattern": "大单→NoAfford→NoAfford", "priority": 6},
+        {"tag_id": "single_role_0_leads", "label": "单牌-0号先手轮转", "category": "role_rotation", "focus": "0号领出单牌后1/2号响应", "suppress_pattern": "0出单→1压/Pass", "priority": 7},
+        {"tag_id": "single_robot_active", "label": "单牌-被测机器人主动", "category": "robot_active", "focus": "被测编号机器人主动出单", "suppress_pattern": "test_robot Btn_Throw 单牌", "priority": 8},
+    ],
+    "default": [
+        {"tag_id": "robot_active", "label": "被测机器人主动出牌", "category": "robot_active", "focus": "被测编号机器人先手打出目标牌型", "suppress_pattern": "test_robot 领出", "priority": 1},
+        {"tag_id": "role_0_leads", "label": "0号先手轮转", "category": "role_rotation", "focus": "0号领出后1/2号响应", "suppress_pattern": "0→1→2", "priority": 2},
+        {"tag_id": "role_1_leads", "label": "1号先手轮转", "category": "role_rotation", "focus": "1号领出后0/2号响应", "suppress_pattern": "1→2→0", "priority": 3},
+        {"tag_id": "role_2_leads", "label": "2号先手轮转", "category": "role_rotation", "focus": "2号领出后0/1号响应", "suppress_pattern": "2→0→1", "priority": 4},
+        {"tag_id": "escalation_chain", "label": "逐级递增压制", "category": "escalation", "focus": "同类牌逐级压牌", "suppress_pattern": "小牌→更大牌→Pass", "priority": 5},
+        {"tag_id": "bomb_counter", "label": "炸弹反制", "category": "boundary", "focus": "炸弹压住领出牌型", "suppress_pattern": "领出→炸弹", "priority": 6},
+        {"tag_id": "no_afford_chain", "label": "要不起链", "category": "cannot_beat", "focus": "多家无法压住", "suppress_pattern": "大牌领出→NoAfford", "priority": 7},
+    ],
 }
 
 
-def build_scenario_prompt(
+def _test_case_tags_str(test_case: dict) -> str:
+    tags = test_case.get("tags") or []
+    if isinstance(tags, list):
+        return "、".join(str(t) for t in tags)
+    return str(tags)
+
+
+def _infer_card_type_key(test_case: dict) -> str:
+    blob = " ".join(
+        [
+            str(test_case.get("title") or ""),
+            str(test_case.get("prompt") or ""),
+            _test_case_tags_str(test_case),
+        ]
+    ).lower()
+    if "single" in blob or "单" in blob:
+        return "single"
+    return "default"
+
+
+def fallback_boundary_tags(test_case: dict) -> list[dict]:
+    key = _infer_card_type_key(test_case)
+    return list(SCENARIO_FALLBACK_TAGS_BY_CARD_TYPE.get(key) or SCENARIO_FALLBACK_TAGS_BY_CARD_TYPE["default"])
+
+
+def parse_scenario_planner_output(text: str) -> dict:
+    """解析 Planner JSON，返回含 boundary_tags 列表的 dict。"""
+    import json
+    import re
+
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start >= 0 and end > start:
+        cleaned = cleaned[start : end + 1]
+    data = json.loads(cleaned)
+    if not isinstance(data, dict):
+        raise ValueError("Planner 根节点不是 JSON 对象")
+    tags = data.get("boundary_tags") or []
+    if not isinstance(tags, list):
+        raise ValueError("boundary_tags 不是数组")
+    normalized: list[dict] = []
+    for i, t in enumerate(tags):
+        if not isinstance(t, dict):
+            continue
+        tag_id = str(t.get("tag_id") or f"tag_{i + 1}").strip()
+        label = str(t.get("label") or tag_id).strip()
+        normalized.append(
+            {
+                "tag_id": tag_id,
+                "label": label,
+                "category": str(t.get("category") or "boundary"),
+                "focus": str(t.get("focus") or ""),
+                "suppress_pattern": str(t.get("suppress_pattern") or ""),
+                "priority": int(t.get("priority") or i + 1),
+            }
+        )
+    data["boundary_tags"] = normalized
+    return data
+
+
+def build_scenario_planner_prompt(
     rules_text: str,
     test_case: dict,
     card_type_examples: str = "",
     user_hint: str = "",
 ) -> str:
     rule_context = rules_text.strip() if rules_text.strip() else "（暂无绑定规则，基于通用斗地主规则生成）"
-    tags = test_case.get("tags") or []
-    if isinstance(tags, list):
-        tags_str = "、".join(str(t) for t in tags)
-    else:
-        tags_str = str(tags)
-    prompt = SCENARIO_PROMPT.format(
+    prompt = SCENARIO_PLANNER_PROMPT.format(
+        rule_context=rule_context,
+        card_types_summary=CARD_TYPES_SUMMARY,
+        card_type_examples=card_type_examples.strip() or "（无额外样例，请从全量牌型数据中选取）",
+        test_case_title=test_case.get("title", ""),
+        test_case_prompt=test_case.get("prompt", ""),
+        test_case_expected=test_case.get("expected", ""),
+        test_case_tags=_test_case_tags_str(test_case) or "—",
+        planner_schema=SCENARIO_PLANNER_JSON_SCHEMA,
+    )
+    if user_hint.strip():
+        prompt += f"\n\n## 用户补充要求\n{user_hint.strip()}"
+    return prompt
+
+
+def build_scenario_planner_messages(
+    rules_text: str,
+    test_case: dict,
+    card_type_examples: str = "",
+    user_hint: str = "",
+) -> tuple[str, str]:
+    return build_scenario_planner_prompt(rules_text, test_case, card_type_examples, user_hint), SCENARIO_PLANNER_USER_TEMPLATE
+
+
+def build_scenario_build_prompt(
+    rules_text: str,
+    test_case: dict,
+    boundary_tag: dict,
+    card_type_examples: str = "",
+    user_hint: str = "",
+    match_setup_config: dict | None = None,
+) -> str:
+    rule_context = rules_text.strip() if rules_text.strip() else "（暂无绑定规则，基于通用斗地主规则生成）"
+    prompt = SCENARIO_BUILD_PROMPT.format(
         rule_context=rule_context,
         automation_enums=SCENARIO_AUTOMATION_ENUM_SECTION,
         card_types_summary=CARD_TYPES_SUMMARY,
@@ -594,12 +733,63 @@ def build_scenario_prompt(
         test_case_title=test_case.get("title", ""),
         test_case_prompt=test_case.get("prompt", ""),
         test_case_expected=test_case.get("expected", ""),
-        test_case_tags=tags_str or "—",
+        test_case_tags=_test_case_tags_str(test_case) or "—",
+        boundary_tag_id=boundary_tag.get("tag_id", ""),
+        boundary_tag_label=boundary_tag.get("label", ""),
+        boundary_tag_category=boundary_tag.get("category", ""),
+        boundary_tag_focus=boundary_tag.get("focus", ""),
+        boundary_tag_pattern=boundary_tag.get("suppress_pattern", ""),
         scenario_schema=SCENARIO_JSON_SCHEMA,
     )
+    if match_setup_config:
+        prompt += (
+            "\n\n# 对局前置条件（已配置，出牌片段默认此前置已完成）\n"
+            + format_match_setup_config_section(match_setup_config)
+        )
     if user_hint.strip():
         prompt += f"\n\n## 用户补充要求\n{user_hint.strip()}"
     return prompt
+
+
+def build_scenario_build_messages(
+    rules_text: str,
+    test_case: dict,
+    boundary_tag: dict,
+    card_type_examples: str = "",
+    user_hint: str = "",
+    match_setup_config: dict | None = None,
+) -> tuple[str, str]:
+    system = build_scenario_build_prompt(
+        rules_text, test_case, boundary_tag, card_type_examples, user_hint, match_setup_config
+    )
+    user = SCENARIO_BUILD_USER_TEMPLATE.format(
+        boundary_tag_label=boundary_tag.get("label", ""),
+        boundary_tag_pattern=boundary_tag.get("suppress_pattern", ""),
+    )
+    return system, user
+
+
+# 兼容旧调用（单变体 id 映射为 boundary_tag）
+_LEGACY_VARIANT_TO_TAG: dict[str, dict] = {
+    vid: {
+        "tag_id": vid,
+        "label": vid,
+        "category": "legacy",
+        "focus": "",
+        "suppress_pattern": "",
+    }
+    for vid in (
+        "robot_active",
+        "role_0_leads",
+        "role_1_leads",
+        "role_2_leads",
+        "landlord_leads",
+        "farmer_up_leads",
+        "farmer_down_leads",
+        "no_afford_chain",
+        "edge_cards",
+    )
+}
 
 
 def build_scenario_variant_prompt(
@@ -609,11 +799,237 @@ def build_scenario_variant_prompt(
     card_type_examples: str = "",
     user_hint: str = "",
 ) -> tuple[str, str]:
-    """返回 (system_prompt, user_template) 供单变体流式生成。"""
-    system = build_scenario_prompt(rules_text, test_case, card_type_examples, user_hint)
-    system += _scenario_variant_extra(variant_id)
-    user = SCENARIO_VARIANT_USER_TEMPLATES.get(variant_id, SCENARIO_USER_TEMPLATE)
+    """兼容旧测试入口：将 variant_id 视为单条 boundary_tag。"""
+    tag = _LEGACY_VARIANT_TO_TAG.get(variant_id) or {
+        "tag_id": variant_id,
+        "label": variant_id,
+        "category": "legacy",
+        "focus": variant_id,
+        "suppress_pattern": "",
+    }
+    return build_scenario_build_messages(rules_text, test_case, tag, card_type_examples, user_hint)
+
+
+# ============================================================
+# 提示词 4b：对局前置初始化（主角 / 配角 两套操作模版）
+# ============================================================
+
+MATCH_SETUP_JSON_SCHEMA = """{
+  "setup_title": "前置初始化标题",
+  "setup_summary": "一句话说明本前置流程验证什么",
+  "setup_mode": "match_init",
+  "config_ref": {
+    "game_label": "游戏名称（上下文）",
+    "protagonist_robot_id": "0",
+    "supporting_robot_ids": ["1", "2"],
+    "setup_objective": "前置阶段目标"
+  },
+  "protagonist_actions": [
+    {
+      "step": 1,
+      "command": "Btn_Ready|Btn_CallLord|Btn_Pass 等 Btn_*",
+      "cards": [],
+      "purpose": "主角本步业务目的（斗地主=地主，麻将=首出者等）"
+    }
+  ],
+  "supporting_actions": [
+    {
+      "step": 1,
+      "command": "Btn_Ready|Btn_NoCall|Btn_Pass 等 Btn_*",
+      "cards": [],
+      "purpose": "配角本步业务目的（各配角共用此序列，由调用方拆分派发）"
+    }
+  ],
+  "verify_points": ["验证要点1", "验证要点2"]
+}"""
+
+MATCH_SETUP_PROMPT = """# 角色
+你是棋牌自动化测试的**对局前置初始化编排专家**，根据游戏规则与配置化的**主角/配角操作模版**，生成进入正式对局前的初始化 JSON。
+
+# 任务
+产出 `setup_mode=match_init` 的 JSON，包含**且仅包含**两套动作序列：
+1. **protagonist_actions** — 主角（被测方）从进房到可出牌须执行的 Btn_* 序列
+2. **supporting_actions** — 配角（陪跑方）须执行的 Btn_* 序列（**所有配角共用同一套**，调用方按 robot_id 拆分派发）
+
+本任务**只关注前置阶段**（准备、叫分、选座、定庄等），**不要**输出出牌对战 play_sequence。
+
+{automation_enums}
+
+# 角色语义（泛化，游戏无关）
+- **主角（protagonist）**：业务上的被测核心角色，由 `protagonist_robot_id` 对应机器人执行
+  - 斗地主 → 地主；麻将 → 第一个出牌者；双扣 → 庄家等（以 setup_objective 与规则为准）
+- **配角（supporting）**：其余陪跑机器人，共用 `supporting_actions` 一套序列
+- **禁止**按机器人编号逐条拆分输出；**禁止**输出 setup_timeline / robot_script / supporting_setups 等旧结构
+- **禁止**在动作序列里写 robot_id / actor；编号派发由调用方根据 config_ref 完成
+
+# 配置化操作模版（必须从模版池选用 Btn_*，可组合多步）
+{setup_config_section}
+
+# 编排要求
+1. **紧扣 setup_objective**：两套序列须能协作达成前置目标
+2. **protagonist_actions ≥1 步**：从 protagonist_templates 选用，覆盖主角完整前置链路
+3. **supporting_actions ≥1 步**：从 supporting_templates 选用，覆盖配角完整前置链路（含配合主角所需的不叫/Pass 等）
+4. 每步含 `step`（从 1 递增）、`command`（Btn_*）、`cards`（通常 []）、`purpose`
+5. `config_ref` 回填输入配置中的 game_label / protagonist_robot_id / supporting_robot_ids / setup_objective
+
+# 游戏规则（客户输入）
+{rule_context}
+
+# 输出要求
+- **只输出一个 JSON 对象**，结构严格如下，无 Markdown：
+{match_setup_schema}
+- setup_mode 固定 "match_init"
+- 仅 protagonist_actions 与 supporting_actions 两套数组，不要额外角色分支结构
+"""
+
+MATCH_SETUP_USER_TEMPLATE = """请根据上述主角/配角操作模版与游戏规则，生成对局前置初始化 JSON。
+setup_objective：{setup_objective}
+要求：
+1. 只输出 protagonist_actions 与 supporting_actions 两套动作序列
+2. 主角序列来自 protagonist_templates；配角序列为所有配角共用，来自 supporting_templates
+3. 仅输出 JSON"""
+
+
+def _format_setup_action_templates(templates: list[dict]) -> str:
+    if not templates:
+        return "（未配置，请结合游戏规则与 Btn_* 枚举自行编排前置操作）"
+    lines: list[str] = []
+    for t in templates:
+        action = str(t.get("action") or "").strip()
+        if not action:
+            continue
+        desc = str(t.get("description") or "").strip()
+        optional = "（可选）" if t.get("optional") else ""
+        cards = t.get("cards") or []
+        card_hint = f"，cards={cards}" if cards else ""
+        lines.append(f"- {action}{optional}：{desc or '无说明'}{card_hint}")
+    return "\n".join(lines) if lines else "（模版池为空）"
+
+
+def format_match_setup_config_section(config: dict) -> str:
+    """将 MatchSetupConfig 格式化为提示词片段。"""
+    protagonist_id = str(config.get("protagonist_robot_id") or "0")
+    supporting_ids = config.get("supporting_robot_ids") or ["1", "2"]
+    if isinstance(supporting_ids, list):
+        supporting_str = "、".join(str(x) for x in supporting_ids)
+    else:
+        supporting_str = str(supporting_ids)
+    game_label = str(config.get("game_label") or "（未指定）")
+    objective = str(config.get("setup_objective") or "进入可出牌对局状态")
+    notes = str(config.get("notes") or "—")
+    protagonist_tpl = _format_setup_action_templates(config.get("protagonist_templates") or [])
+    supporting_tpl = _format_setup_action_templates(config.get("supporting_templates") or [])
+    return f"""游戏上下文：{game_label}
+前置目标：{objective}
+被测主角编号（test_robot_id）：{protagonist_id}
+配角编号：{supporting_str}
+备注：{notes}
+
+### 主角（protagonist）操作模版池 — robot_id={protagonist_id}
+{protagonist_tpl}
+
+### 配角（supporting）操作模版池 — robot_ids={supporting_str}
+{supporting_tpl}"""
+
+
+def build_match_setup_prompt(
+    rules_text: str,
+    match_setup_config: dict,
+    user_hint: str = "",
+) -> str:
+    rule_context = rules_text.strip() if rules_text.strip() else "（暂无绑定规则，请基于通用棋牌进房流程生成）"
+    config = match_setup_config or {}
+    prompt = MATCH_SETUP_PROMPT.format(
+        automation_enums=SCENARIO_AUTOMATION_ENUM_SECTION,
+        setup_config_section=format_match_setup_config_section(config),
+        rule_context=rule_context,
+        match_setup_schema=MATCH_SETUP_JSON_SCHEMA,
+    )
+    if user_hint.strip():
+        prompt += f"\n\n## 用户补充要求\n{user_hint.strip()}"
+    return prompt
+
+
+def build_match_setup_messages(
+    rules_text: str,
+    match_setup_config: dict,
+    user_hint: str = "",
+) -> tuple[str, str]:
+    config = match_setup_config or {}
+    system = build_match_setup_prompt(rules_text, config, user_hint)
+    user = MATCH_SETUP_USER_TEMPLATE.format(
+        setup_objective=str(config.get("setup_objective") or "进入可出牌对局状态"),
+    )
     return system, user
+
+
+MATCH_SETUP_CONFIG_INFER_SCHEMA = """{
+  "game_label": "游戏名称（从规则推断，如斗地主/麻将/双扣）",
+  "protagonist_robot_id": "0",
+  "supporting_robot_ids": ["1", "2"],
+  "setup_objective": "前置阶段要达成的目标",
+  "notes": "主角与配角如何配合进入可出牌状态",
+  "protagonist_templates": [
+    {
+      "action": "Btn_Ready|Btn_CallLord|Btn_Start 等 Btn_*",
+      "description": "主角（先手/核心角色）可用的前置操作含义",
+      "optional": false
+    }
+  ],
+  "supporting_templates": [
+    {
+      "action": "Btn_Ready|Btn_NoCall|Btn_Pass 等 Btn_*",
+      "description": "配角（后手/陪跑）可用的前置操作含义",
+      "optional": false
+    }
+  ]
+}"""
+
+MATCH_SETUP_CONFIG_INFER_PROMPT = """# 角色
+你是棋牌自动化测试的**进局初始化配置推断专家**，根据游戏规则泛化推断「主角 / 配角」两套操作模版池。
+
+# 任务
+只输出 **MatchSetupConfig** JSON（操作模版池），**不要**输出 protagonist_actions / supporting_actions 动作序列。
+
+{automation_enums}
+
+# 角色语义（游戏无关）
+- **主角（protagonist）**：业务上的先手/核心被测角色（斗地主=地主，麻将=首个出牌者，以规则为准）
+- **配角（supporting）**：后手陪跑角色，共用一套配合逻辑
+- protagonist_robot_id 默认 "0"，supporting_robot_ids 默认 ["1","2"]
+
+# 推断要求
+1. 从规则识别 game_label 与 setup_objective（进房→准备→叫分/定庄→可出牌）
+2. protagonist_templates：列出主角在前置阶段**可能用到**的 Btn_*（含 optional 分支）
+3. supporting_templates：列出配角在前置阶段**可能用到**的 Btn_*（须能配合主角顺利开局）
+4. 所有 action 必须为 Btn_* 枚举，禁止自造
+
+# 游戏规则
+{rule_context}
+
+# 应用上下文
+应用名称：{app_name}
+
+# 输出要求
+- 只输出一个 JSON 对象，结构如下，无 Markdown：
+{infer_schema}
+"""
+
+MATCH_SETUP_CONFIG_INFER_USER = """请根据上述游戏规则，泛化推断主角/配角两套操作模版池 JSON。仅输出 JSON。"""
+
+
+def build_match_setup_infer_messages(
+    rules_text: str,
+    app_name: str = "",
+) -> tuple[str, str]:
+    rule_context = rules_text.strip() if rules_text.strip() else "（暂无规则，请基于通用三人棋牌进房流程推断）"
+    system = MATCH_SETUP_CONFIG_INFER_PROMPT.format(
+        automation_enums=SCENARIO_AUTOMATION_ENUM_SECTION,
+        rule_context=rule_context,
+        app_name=app_name or "（未命名应用）",
+        infer_schema=MATCH_SETUP_CONFIG_INFER_SCHEMA,
+    )
+    return system, MATCH_SETUP_CONFIG_INFER_USER
 
 
 # ============================================================

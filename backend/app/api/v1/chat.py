@@ -25,6 +25,7 @@ from app.schemas.chat import (
     ChatFileSendSchema,
     ChatCaseImportSchema,
     ChatScenarioGenerateSchema,
+    ChatMatchSetupGenerateSchema,
 )
 from app.services.chat_service import ChatService
 from app.services.app_id_service import AppIdService
@@ -32,7 +33,6 @@ from app.services.document_service import DocumentService
 from app.services.game_rule_service import GameRuleService
 from app.services.test_case_service import TestCaseService
 from app.services.card_type_service import card_type_service
-from app.core.prompts import SCENARIO_VARIANTS
 from app.services.llm_service import LLMConfig, LLMService
 from app.services.model_config_service import ModelConfigService
 
@@ -334,9 +334,12 @@ async def generate_test_scenario(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    根据勾选的测试用例批量并行生成牌局场景 JSON（SSE，完成后汇总推送）。
-    事件 type: progress / scenario（含 test_case_id + variant）/ done / error
-    最多 3 条测试用例，每条 5 类变体，全并行执行。
+    两阶段生成测试场景（SSE）：
+    1. Planner（串联）：每条用例拆解 boundary_tags 边界标签列表
+    2. Builder（并发）：每个标签生成 1 条多手牌对战场景 JSON
+
+    事件 type: meta / planner / progress / scenario / done / error
+    最多 3 条测试用例。
     """
     case_ids = list(dict.fromkeys(payload.test_case_ids or []))
     if not case_ids:
@@ -375,11 +378,10 @@ async def generate_test_scenario(
         rules_text_parts.append(f"### {r.rule_name}\n{r.content or '(无内容)'}")
     rules_text = "\n\n".join(rules_text_parts) if rules_text_parts else ""
 
-    total_tasks = len(test_cases_payload) * len(SCENARIO_VARIANTS)
-
     async def event_generator():
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
+        total_tasks = 0
 
         def _producer():
             try:
@@ -387,6 +389,7 @@ async def generate_test_scenario(
                     rules_text,
                     test_cases_payload,
                     payload.hint or "",
+                    payload.match_setup_config,
                 )
                 for label, token in gen:
                     loop.call_soon_threadsafe(q.put_nowait, (label, token))
@@ -396,19 +399,30 @@ async def generate_test_scenario(
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         executor.submit(_producer)
 
-        yield f"data: {json.dumps({'type': 'meta', 'total': total_tasks, 'case_count': len(test_cases_payload)})}\n\n"
+        yield f"data: {json.dumps({'type': 'meta', 'total': 0, 'case_count': len(test_cases_payload), 'phase': 'planning'})}\n\n"
 
         while True:
             kind, value = await q.get()
             if kind == "error":
                 yield f"data: {json.dumps({'type': 'error', 'content': value})}\n\n"
+            elif kind == "meta_total":
+                total_tasks = int(value) if str(value).isdigit() else 0
+                yield f"data: {json.dumps({'type': 'meta', 'total': total_tasks, 'case_count': len(test_cases_payload), 'phase': 'building'})}\n\n"
+            elif kind == "match_setup":
+                yield f"data: {json.dumps({'type': 'match_setup', 'content': value})}\n\n"
+            elif kind == "planner":
+                try:
+                    planner_payload = json.loads(value)
+                except json.JSONDecodeError:
+                    planner_payload = {"tags": []}
+                yield f"data: {json.dumps({'type': 'planner', **planner_payload})}\n\n"
             elif kind == "progress":
                 parts = str(value).split("/")
                 completed = int(parts[0]) if parts and parts[0].isdigit() else 0
                 total = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else total_tasks
                 yield f"data: {json.dumps({'type': 'progress', 'completed': completed, 'total': total})}\n\n"
             elif kind == "done":
-                yield f"data: {json.dumps({'type': 'done', 'total': total_tasks})}\n\n"
+                yield f"data: {json.dumps({'type': 'done', 'total': total_tasks or int(value or 0)})}\n\n"
                 break
             elif ":" in kind:
                 case_id, variant = kind.split(":", 1)
@@ -425,6 +439,39 @@ async def generate_test_scenario(
             "Connection": "keep-alive",
         },
     )
+
+
+# ==================== 对局前置初始化 ====================
+
+@router.post("/generate-match-setup")
+async def generate_match_setup(
+    payload: ChatMatchSetupGenerateSchema,
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    根据主角/配角两套操作模版，生成对局前置初始化 JSON（非流式）。
+    适用于斗地主、双扣、麻将等——通过 match_setup_config 配置具体操作池。
+    """
+    llm_svc, _ = await _prepare_llm(db, payload.app_id)
+    rule_svc = GameRuleService(db)
+    rules = await rule_svc.list_by_app(payload.app_id)
+    rules_text_parts: list[str] = []
+    for r in rules:
+        rules_text_parts.append(f"### {r.rule_name}\n{r.content or '(无内容)'}")
+    rules_text = "\n\n".join(rules_text_parts) if rules_text_parts else ""
+
+    try:
+        raw = llm_svc.generate_match_setup(
+            rules_text,
+            payload.match_setup_config,
+            payload.hint or "",
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    return {"content": raw}
 
 
 # ==================== 测试用例导入 ====================

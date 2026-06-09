@@ -20,10 +20,14 @@ P3  提示词 3：特殊牌型测试
     User    → SPECIAL_USER_TEMPLATE
     测试入口 → gen_special
 
-P4  提示词 4：测试场景生成（单用例→单场景）
-    System  → SCENARIO_PROMPT + build_scenario_prompt() + _scenario_variant_extra()
-    User    → SCENARIO_VARIANT_USER_TEMPLATES[variant]
-    测试入口 → scenario_*（见下方各 case 的 variant 字段）
+P4  提示词 4：测试场景生成（两阶段 Agent，样例用例：主打出牌-单张）
+    直接生成  scenario_direct_single   → pipeline（Planner + Builder 首条场景）
+    边界列表  scenario_planner_single  → build_scenario_planner_messages()
+    边界搭建  scenario_build_single    → build_scenario_build_messages(boundary_tag)
+    全部场景  scenario_all_single      → Planner + 全部 boundary_tags 并行 Builder
+
+P4b 提示词 4b：对局前置初始化（主角/配角两套操作模版）
+    测试入口  match_setup_ddz          → LLMService.generate_match_setup()
 
 P5  提示词 5：完整牌局剧本（全角色可控 + 多牌组）
     System  → PLAY_SCRIPT_PROMPT + build_play_script_prompt()
@@ -67,6 +71,33 @@ SAMPLE_RULES = """## 斗地主规则（样例）
 
 SAMPLE_USER_HINT = "请额外覆盖「手牌只剩一张时主动出牌」的边界场景。"
 
+SAMPLE_SCENARIO_USER_HINT = "单牌场景须覆盖小王压、大王压、炸弹压、王炸压与逐级递增压制。"
+
+# ---- 提示词 4b：对局前置初始化（斗地主样例配置，结构可复用于双扣/麻将等）----
+
+SAMPLE_MATCH_SETUP_CONFIG_DDZ = {
+    "game_label": "斗地主",
+    "protagonist_robot_id": "0",
+    "supporting_robot_ids": ["1", "2"],
+    "setup_objective": "三名机器人完成准备与叫地主流程，主角成为地主并进入出牌阶段",
+    "notes": "配角配合让主角叫地主成功；若主角不叫则配角不叫或 Pass",
+    "protagonist_templates": [
+        {"action": "Btn_Ready", "description": "点击准备，进入待开局状态"},
+        {"action": "Btn_CallLord", "description": "叫地主"},
+        {"action": "Btn_NoCall", "description": "不叫地主", "optional": True},
+        {"action": "Btn_RobeLord", "description": "抢地主", "optional": True},
+        {"action": "Btn_Double", "description": "加倍", "optional": True},
+        {"action": "Btn_Pass", "description": "跳过当前可选操作", "optional": True},
+    ],
+    "supporting_templates": [
+        {"action": "Btn_Ready", "description": "点击准备"},
+        {"action": "Btn_NoCall", "description": "不叫地主，配合主角拿地主"},
+        {"action": "Btn_CallLord", "description": "叫地主", "optional": True},
+        {"action": "Btn_Pass", "description": "不出/跳过"},
+        {"action": "Btn_NoAfford", "description": "要不起（若规则适用）", "optional": True},
+    ],
+}
+
 SAMPLE_CARD_TYPE_EXAMPLES = """样例组合（single）：
 - cards 抽象：任意单张中型牌面
 - type=single, minor_size=0
@@ -95,6 +126,24 @@ SAMPLE_TEST_CASE_SPECIAL = {
     "prompt": "验证四张相同带两个单张（four, minor_size=2）与炸弹的区分",
     "expected": "出牌成功识别为 four，非 bomb",
     "tags": ["特殊组合", "特殊牌型", "four"],
+}
+
+SAMPLE_BOUNDARY_TAG_SMALL_JOKER = {
+    "tag_id": "single_beat_small_joker",
+    "label": "单牌-小王压制",
+    "category": "boundary",
+    "focus": "领出单牌后被小王压住",
+    "suppress_pattern": "单牌→小王",
+    "priority": 1,
+}
+
+SAMPLE_BOUNDARY_TAG_ESCALATION = {
+    "tag_id": "single_escalation",
+    "label": "单牌-逐级递增压制",
+    "category": "escalation",
+    "focus": "领出小单→更大单压→第三方Pass",
+    "suppress_pattern": "单3→单5→Pass",
+    "priority": 2,
 }
 
 # ---- 1. 测试用例生成（CSV）----
@@ -141,98 +190,85 @@ LLM_TEST_CASE_GEN_CASES = [
     },
 ]
 
-# ---- 2. 测试场景生成（JSON）----
+# ---- 2. 测试场景生成（Planner + Builder）----
+
+# 单张出牌（主打出牌）场景测试共用样例
+SAMPLE_SCENARIO_TEST_CASE_SINGLE = SAMPLE_TEST_CASE_ACTIVE
 
 LLM_SCENARIO_GEN_CASES = [
     {
-        "id": "scenario_robot_active",
-        "name": "场景生成-主打出牌×机器人主动",
-        "variant": "robot_active",
-        "variant_label": "机器人主动",
-        "test_case": SAMPLE_TEST_CASE_ACTIVE,
+        "id": "scenario_direct_single",
+        "name": "场景生成-单张用例直接生成场景",
+        "stage": "pipeline",
+        "test_case": SAMPLE_SCENARIO_TEST_CASE_SINGLE,
         "rules": SAMPLE_RULES,
         "card_type_examples": SAMPLE_CARD_TYPE_EXAMPLES,
-        "user_hint": "",
+        "user_hint": SAMPLE_SCENARIO_USER_HINT,
         "prompt_index": "P4",
-        "prompt_index_label": "提示词 4：测试场景生成 × 机器人主动",
-        "prompt_system": "SCENARIO_PROMPT + _scenario_variant_extra('robot_active') → build_scenario_variant_prompt()",
-        "prompt_user": "SCENARIO_VARIANT_USER_TEMPLATES['robot_active']",
-        "prompt_location": "prompts.py SCENARIO_PROMPT, SCENARIO_VARIANTS, build_scenario_variant_prompt()",
+        "prompt_index_label": "提示词 4：用例→Planner→Builder 首条场景",
+        "prompt_system": "build_scenario_planner_messages() + build_scenario_build_messages()",
+        "prompt_user": "pipeline",
+        "prompt_location": "prompts.py build_scenario_planner_messages + build_scenario_build_messages",
     },
     {
-        "id": "scenario_landlord_leads",
-        "name": "场景生成-跟牌对抗×地主先手",
-        "variant": "landlord_leads",
-        "variant_label": "地主先手",
-        "test_case": SAMPLE_TEST_CASE_FOLLOW,
+        "id": "scenario_planner_single",
+        "name": "场景生成-单张用例拆解边界标签列表",
+        "stage": "planner",
+        "test_case": SAMPLE_SCENARIO_TEST_CASE_SINGLE,
         "rules": SAMPLE_RULES,
         "card_type_examples": SAMPLE_CARD_TYPE_EXAMPLES,
-        "user_hint": "",
+        "user_hint": SAMPLE_SCENARIO_USER_HINT,
         "prompt_index": "P4",
-        "prompt_index_label": "提示词 4：测试场景生成 × 地主先手",
-        "prompt_system": "SCENARIO_PROMPT + _scenario_variant_extra('landlord_leads') → build_scenario_variant_prompt()",
-        "prompt_user": "SCENARIO_VARIANT_USER_TEMPLATES['landlord_leads']",
-        "prompt_location": "prompts.py SCENARIO_PROMPT, SCENARIO_VARIANTS, build_scenario_variant_prompt()",
+        "prompt_index_label": "提示词 4 阶段1：Planner 边界标签列表",
+        "prompt_system": "SCENARIO_PLANNER_PROMPT → build_scenario_planner_messages()",
+        "prompt_user": "SCENARIO_PLANNER_USER_TEMPLATE",
+        "prompt_location": "prompts.py SCENARIO_PLANNER_PROMPT, build_scenario_planner_messages()",
     },
     {
-        "id": "scenario_farmer_up_leads",
-        "name": "场景生成-跟牌对抗×上家先手",
-        "variant": "farmer_up_leads",
-        "variant_label": "上家先手",
-        "test_case": SAMPLE_TEST_CASE_FOLLOW,
+        "id": "scenario_build_single",
+        "name": "场景生成-单张边界标签搭建场景",
+        "stage": "build",
+        "boundary_tag": SAMPLE_BOUNDARY_TAG_SMALL_JOKER,
+        "test_case": SAMPLE_SCENARIO_TEST_CASE_SINGLE,
         "rules": SAMPLE_RULES,
         "card_type_examples": SAMPLE_CARD_TYPE_EXAMPLES,
-        "user_hint": "",
+        "user_hint": SAMPLE_SCENARIO_USER_HINT,
         "prompt_index": "P4",
-        "prompt_index_label": "提示词 4：测试场景生成 × 上家先手",
-        "prompt_system": "SCENARIO_PROMPT + _scenario_variant_extra('farmer_up_leads') → build_scenario_variant_prompt()",
-        "prompt_user": "SCENARIO_VARIANT_USER_TEMPLATES['farmer_up_leads']",
-        "prompt_location": "prompts.py SCENARIO_PROMPT, SCENARIO_VARIANTS, build_scenario_variant_prompt()",
+        "prompt_index_label": "提示词 4 阶段2：Builder 按边界标签造场景",
+        "prompt_system": "SCENARIO_BUILD_PROMPT → build_scenario_build_messages()",
+        "prompt_user": "SCENARIO_BUILD_USER_TEMPLATE",
+        "prompt_location": "prompts.py SCENARIO_BUILD_PROMPT, build_scenario_build_messages()",
     },
     {
-        "id": "scenario_no_afford_chain",
-        "name": "场景生成-跟牌对抗×要不起链",
-        "variant": "no_afford_chain",
-        "variant_label": "要不起链",
-        "test_case": SAMPLE_TEST_CASE_FOLLOW,
+        "id": "scenario_all_single",
+        "name": "场景生成-单张用例全部边界场景",
+        "stage": "all",
+        "test_case": SAMPLE_SCENARIO_TEST_CASE_SINGLE,
         "rules": SAMPLE_RULES,
         "card_type_examples": SAMPLE_CARD_TYPE_EXAMPLES,
-        "user_hint": "",
+        "user_hint": SAMPLE_SCENARIO_USER_HINT,
         "prompt_index": "P4",
-        "prompt_index_label": "提示词 4：测试场景生成 × 要不起链",
-        "prompt_system": "SCENARIO_PROMPT + _scenario_variant_extra('no_afford_chain') → build_scenario_variant_prompt()",
-        "prompt_user": "SCENARIO_VARIANT_USER_TEMPLATES['no_afford_chain']",
-        "prompt_location": "prompts.py SCENARIO_PROMPT, SCENARIO_VARIANTS, build_scenario_variant_prompt()",
+        "prompt_index_label": "提示词 4：Planner + 全部 boundary_tags 并行 Builder",
+        "prompt_system": "build_scenario_planner_messages() + build_scenario_build_messages() × N",
+        "prompt_user": "all tags parallel build",
+        "prompt_location": "test_prompts.py _run_scenario_all()",
     },
+]
+
+# ---- 2b. 对局前置初始化（P4b）----
+
+LLM_MATCH_SETUP_CASES = [
     {
-        "id": "scenario_edge_cards",
-        "name": "场景生成-特殊牌型×边界牌面",
-        "variant": "edge_cards",
-        "variant_label": "边界牌面",
-        "test_case": SAMPLE_TEST_CASE_SPECIAL,
+        "id": "match_setup_ddz",
+        "name": "对局前置初始化-斗地主样例（主角叫地主）",
         "rules": SAMPLE_RULES,
-        "card_type_examples": SAMPLE_CARD_TYPE_EXAMPLES,
-        "user_hint": "",
-        "prompt_index": "P4",
-        "prompt_index_label": "提示词 4：测试场景生成 × 边界牌面",
-        "prompt_system": "SCENARIO_PROMPT + _scenario_variant_extra('edge_cards') → build_scenario_variant_prompt()",
-        "prompt_user": "SCENARIO_VARIANT_USER_TEMPLATES['edge_cards']",
-        "prompt_location": "prompts.py SCENARIO_PROMPT, SCENARIO_VARIANTS, build_scenario_variant_prompt()",
-    },
-    {
-        "id": "scenario_farmer_down_leads",
-        "name": "场景生成-主打出牌×下家先手",
-        "variant": "farmer_down_leads",
-        "variant_label": "下家先手",
-        "test_case": SAMPLE_TEST_CASE_ACTIVE,
-        "rules": SAMPLE_RULES,
-        "card_type_examples": SAMPLE_CARD_TYPE_EXAMPLES,
-        "user_hint": "",
-        "prompt_index": "P4",
-        "prompt_index_label": "提示词 4：测试场景生成 × 下家先手",
-        "prompt_system": "SCENARIO_PROMPT + _scenario_variant_extra('farmer_down_leads') → build_scenario_variant_prompt()",
-        "prompt_user": "SCENARIO_VARIANT_USER_TEMPLATES['farmer_down_leads']",
-        "prompt_location": "prompts.py SCENARIO_PROMPT, SCENARIO_VARIANTS, build_scenario_variant_prompt()",
+        "match_setup_config": SAMPLE_MATCH_SETUP_CONFIG_DDZ,
+        "user_hint": "主角走叫地主路径；配角序列须含不叫（Btn_NoCall）配合主角成为地主。",
+        "prompt_index": "P4b",
+        "prompt_index_label": "提示词 4b：对局前置初始化（主角/配角模版）",
+        "prompt_system": "MATCH_SETUP_PROMPT → build_match_setup_messages()",
+        "prompt_user": "MATCH_SETUP_USER_TEMPLATE",
+        "prompt_location": "prompts.py MATCH_SETUP_PROMPT, build_match_setup_messages(); llm_service.generate_match_setup()",
     },
 ]
 
@@ -245,9 +281,9 @@ LLM_PLAY_SCRIPT_CASES = [
         "script_brief": SAMPLE_PLAY_SCRIPT_BRIEF_MULTI,
         "rules": SAMPLE_RULES,
         "card_type_examples": SAMPLE_CARD_TYPE_EXAMPLES,
-        "user_hint": "2 个牌组：G1主打出牌、G2跟牌对抗；init_hands 只写用到的控牌。",
+        "user_hint": "",
         "prompt_index": "P5",
-        "prompt_index_label": "提示词 5：完整牌局剧本 × 多牌组轮测",
+        "prompt_index_label": "提示词 5：完整牌局剧本",
         "prompt_system": "PLAY_SCRIPT_PROMPT → build_play_script_prompt()",
         "prompt_user": "PLAY_SCRIPT_USER_TEMPLATE → build_play_script_messages()",
         "prompt_location": "prompts.py PLAY_SCRIPT_PROMPT, build_play_script_prompt(), build_play_script_messages()",
@@ -260,7 +296,7 @@ LLM_PLAY_SCRIPT_CASES = [
         "card_type_examples": SAMPLE_CARD_TYPE_EXAMPLES,
         "user_hint": "",
         "prompt_index": "P5",
-        "prompt_index_label": "提示词 5：完整牌局剧本 × 跟牌对抗专项",
+        "prompt_index_label": "提示词 5：完整牌局剧本（对抗）",
         "prompt_system": "PLAY_SCRIPT_PROMPT → build_play_script_prompt()",
         "prompt_user": "PLAY_SCRIPT_USER_TEMPLATE → build_play_script_messages()",
         "prompt_location": "prompts.py PLAY_SCRIPT_PROMPT, build_play_script_prompt(), build_play_script_messages()",
@@ -269,5 +305,5 @@ LLM_PLAY_SCRIPT_CASES = [
 
 ALL_LLM_CASES = {
     c["id"]: c
-    for c in LLM_TEST_CASE_GEN_CASES + LLM_SCENARIO_GEN_CASES + LLM_PLAY_SCRIPT_CASES
+    for c in LLM_TEST_CASE_GEN_CASES + LLM_SCENARIO_GEN_CASES + LLM_MATCH_SETUP_CASES + LLM_PLAY_SCRIPT_CASES
 }

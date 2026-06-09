@@ -773,15 +773,13 @@ function stopCaseGenerate() {
   caseAbort.value = null
 }
 
-// ---- 测试场景生成（多用例 × 六变体全并行，完成后汇总展示）----
-const SCENARIO_VARIANT_ORDER = [
-  { id: 'robot_active', label: '机器人主动' },
-  { id: 'landlord_leads', label: '地主先手' },
-  { id: 'farmer_up_leads', label: '上家先手' },
-  { id: 'farmer_down_leads', label: '下家先手' },
-  { id: 'no_afford_chain', label: '要不起链' },
-  { id: 'edge_cards', label: '边界牌面' },
-] as const
+// ---- 测试场景生成（Planner 串联拆解 → Builder 按边界标签并发）----
+interface ScenarioTagMeta {
+  id: string
+  label: string
+}
+
+const scenarioTagsByCase = ref<Record<string, ScenarioTagMeta[]>>({})
 
 const MAX_SCENARIO_CASES = 3
 
@@ -794,7 +792,8 @@ const scenarioAbort = ref<AbortController | null>(null)
 const selectedScenarioCaseId = ref('')
 const scenarioSelectedCaseIds = ref<string[]>([])
 const scenarioActiveCaseId = ref('')
-const scenarioActiveVariant = ref('robot_active')
+const scenarioActiveVariant = ref('')
+const scenarioPlanningPhase = ref(false)
 const scenarioResultTab = ref<'timeline' | 'json'>('timeline')
 const scenarioSelectedStepId = ref('')
 const scenarioSavingAll = ref(false)
@@ -935,9 +934,14 @@ function buildScenarioTimeline(scenario: Record<string, unknown>): ScenarioTimel
   return items.sort((a, b) => a.step - b.step || (a.source === 'play_sequence' ? -1 : 1))
 }
 
+function scenarioVariantOrderForCase(caseId: string): ScenarioTagMeta[] {
+  return scenarioTagsByCase.value[caseId] || []
+}
+
 const scenarioParsedList = computed(() => {
   const byVariant = scenarioOutputsByCase.value[scenarioActiveCaseId.value] || {}
-  return SCENARIO_VARIANT_ORDER.map((v) => {
+  const variants = scenarioVariantOrderForCase(scenarioActiveCaseId.value)
+  return variants.map((v) => {
     const raw = byVariant[v.id] || ''
     const parsed = parseScenarioFromRaw(raw)
     return {
@@ -957,16 +961,20 @@ const scenarioTotalParsedCount = computed(() => {
   let n = 0
   for (const cid of scenarioSelectedCaseIds.value) {
     const byVariant = scenarioOutputsByCase.value[cid] || {}
-    for (const v of SCENARIO_VARIANT_ORDER) {
+    for (const v of scenarioVariantOrderForCase(cid)) {
       if (parseScenarioFromRaw(byVariant[v.id] || '')) n += 1
     }
   }
   return n
 })
 
-const scenarioTotalExpected = computed(
-  () => scenarioSelectedCaseIds.value.length * SCENARIO_VARIANT_ORDER.length,
-)
+const scenarioTotalExpected = computed(() => {
+  let n = 0
+  for (const cid of scenarioSelectedCaseIds.value) {
+    n += scenarioVariantOrderForCase(cid).length
+  }
+  return n
+})
 
 const activeScenarioEntry = computed(() =>
   scenarioParsedList.value.find((x) => x.id === scenarioActiveVariant.value) || null,
@@ -996,8 +1004,9 @@ function openScenarioDialog() {
   scenarioGenerating.value = false
   scenarioResultsReady.value = false
   scenarioOutputsByCase.value = {}
+  scenarioTagsByCase.value = {}
   scenarioHint.value = ''
-  scenarioActiveVariant.value = 'robot_active'
+  scenarioActiveVariant.value = ''
   scenarioResultTab.value = 'timeline'
   scenarioSelectedStepId.value = ''
   scenarioProgress.value = { completed: 0, total: 0 }
@@ -1052,7 +1061,8 @@ function removeSelectedCasesFromChosen() {
 
 function selectScenarioActiveCase(caseId: string) {
   scenarioActiveCaseId.value = caseId
-  scenarioActiveVariant.value = 'robot_active'
+  const tags = scenarioVariantOrderForCase(caseId)
+  scenarioActiveVariant.value = tags[0]?.id || ''
   scenarioSelectedStepId.value = ''
 }
 
@@ -1067,16 +1077,21 @@ function selectTimelineStep(stepId: string) {
 
 function timelineStepLabel(step: ScenarioTimelineStep): string {
   if (step.source === 'robot_script') {
-    return `机器人 · ${formatAutomationBtn(step.command)}`
+    const rid = step.raw.robot_id != null ? String(step.raw.robot_id) : ''
+    const who = rid ? `机器人${rid}` : '被测机器人'
+    return `${who} · ${formatAutomationBtn(step.command)}`
   }
   const actorLabels: Record<string, string> = {
-    robot: '机器人',
+    '0': '机器人0',
+    '1': '机器人1',
+    '2': '机器人2',
+    robot: '被测机器人',
     opponent: '对手',
     landlord: '地主',
     farmer_up: '上家',
     farmer_down: '下家',
   }
-  const who = actorLabels[step.actor] || step.actor || '出牌'
+  const who = actorLabels[step.actor ?? ''] || (step.actor ? `机器人${step.actor}` : '出牌')
   return `${who} · ${formatAutomationBtn(step.action)}`
 }
 
@@ -1165,7 +1180,7 @@ async function saveAllScenariosToHistory() {
   const tasks: Array<{ caseId: string; parsed: Record<string, unknown>; label: string }> = []
   for (const cid of scenarioSelectedCaseIds.value) {
     const byVariant = scenarioOutputsByCase.value[cid] || {}
-    for (const v of SCENARIO_VARIANT_ORDER) {
+    for (const v of scenarioVariantOrderForCase(cid)) {
       const parsed = parseScenarioFromRaw(byVariant[v.id] || '')
       if (parsed) tasks.push({ caseId: cid, parsed, label: v.label })
     }
@@ -1211,10 +1226,12 @@ function startGenerateScenario() {
   scenarioGenerating.value = true
   scenarioResultsReady.value = false
   scenarioOutputsByCase.value = {}
+  scenarioTagsByCase.value = {}
   scenarioSelectedStepId.value = ''
-  scenarioActiveVariant.value = 'robot_active'
+  scenarioActiveVariant.value = ''
+  scenarioPlanningPhase.value = true
   scenarioActiveCaseId.value = scenarioSelectedCaseIds.value[0]
-  scenarioProgress.value = { completed: 0, total: scenarioSelectedCaseIds.value.length * SCENARIO_VARIANT_ORDER.length }
+  scenarioProgress.value = { completed: 0, total: 0 }
   scenarioAbort.value = streamGenerateScenario(
     {
       app_id: selectedAppId.value,
@@ -1222,10 +1239,24 @@ function startGenerateScenario() {
       hint: scenarioHint.value,
     },
     {
-      onMeta: (total) => {
+      onMeta: (total, _caseCount, phase) => {
+        scenarioPlanningPhase.value = phase === 'planning'
         scenarioProgress.value = { completed: 0, total }
       },
+      onPlanner: (testCaseId, tags) => {
+        scenarioTagsByCase.value = {
+          ...scenarioTagsByCase.value,
+          [testCaseId]: tags.map((t) => ({
+            id: t.tag_id,
+            label: t.label || t.tag_id,
+          })),
+        }
+        if (!scenarioActiveVariant.value && testCaseId === scenarioActiveCaseId.value && tags.length) {
+          scenarioActiveVariant.value = tags[0].tag_id
+        }
+      },
       onProgress: (completed, total) => {
+        scenarioPlanningPhase.value = false
         scenarioProgress.value = { completed, total }
       },
       onScenario: (testCaseId, variant, content) => {
@@ -2326,7 +2357,7 @@ const caseActiveTab = ref('active')
         <div v-if="!scenarioResultsReady" class="case-intro">
           <p class="case-intro-text">
             根据<strong>游戏规则</strong>、<strong>牌型数据</strong>与所选<strong>测试用例</strong>，
-            并行生成<strong>标准 / 备选 / 对手施压 / 边界 / 复合</strong>五类场景，尽可能覆盖全面。
+            先由 <strong>Planner Agent</strong> 拆解边界标签（如单牌小王压/炸弹压/逐级递增），再<strong>并发</strong>为每条标签生成多手牌对战场景。
           </p>
         </div>
 
@@ -2436,7 +2467,7 @@ const caseActiveTab = ref('active')
         <div v-if="scenarioGenerating" class="scenario-output-wrap scenario-output-wrap--loading">
           <div class="scenario-batch-progress">
             <span class="think-dot pulse" />
-            <span>正在全并行生成（{{ scenarioSelectedCaseIds.length }} 条用例 × 5 类变体）…</span>
+            <span>{{ scenarioPlanningPhase ? '正在拆解边界标签（Planner）…' : `正在并发生成场景（${scenarioSelectedCaseIds.length} 条用例 × 边界标签）…` }}</span>
             <span class="scenario-batch-progress-num">
               {{ scenarioProgress.completed }} / {{ scenarioProgress.total || scenarioTotalExpected }}
             </span>

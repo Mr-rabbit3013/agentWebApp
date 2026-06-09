@@ -38,6 +38,20 @@ class ChatScenarioGenerateSchema(BaseModel):
     app_id: str
     test_case_ids: list[str] = Field(..., min_length=1, max_length=3)
     hint: str = ""
+    match_setup_config: Optional[dict] = Field(
+        default=None,
+        description="可选：对局前置初始化配置（主角/配角操作模版），见 MatchSetupConfig",
+    )
+
+
+class ChatMatchSetupGenerateSchema(BaseModel):
+    """根据主角/配角操作模版生成对局前置初始化流程 JSON"""
+    app_id: str
+    match_setup_config: dict = Field(
+        ...,
+        description="对局前置配置：protagonist_templates + supporting_templates 等",
+    )
+    hint: str = ""
 
 
 class ChatFileSendSchema(BaseModel):

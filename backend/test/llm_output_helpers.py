@@ -135,6 +135,43 @@ def _collect_btn_tokens(obj: Any, found: list[str]) -> None:
             _collect_btn_tokens(v, found)
 
 
+def validate_scenario_planner_json(text: str) -> dict[str, Any]:
+    """校验场景 Planner 输出（边界标签列表 JSON）。"""
+    issues: list[str] = []
+    cleaned = strip_markdown_fence(text)
+
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        return {"ok": False, "issues": [f"JSON 解析失败: {exc}"], "data": None, "text": cleaned}
+
+    if not isinstance(data, dict):
+        issues.append("根节点不是 JSON 对象")
+
+    tags = data.get("boundary_tags") or []
+    if not isinstance(tags, list):
+        issues.append("boundary_tags 不是数组")
+    elif len(tags) < 6:
+        issues.append(f"boundary_tags 仅 {len(tags)} 条，建议至少 6 条")
+
+    for i, t in enumerate(tags if isinstance(tags, list) else []):
+        if not isinstance(t, dict):
+            issues.append(f"boundary_tags[{i}] 不是对象")
+            continue
+        if not t.get("tag_id"):
+            issues.append(f"boundary_tags[{i}] 缺少 tag_id")
+        if not t.get("label"):
+            issues.append(f"boundary_tags[{i}] 缺少 label")
+
+    return {
+        "ok": not issues,
+        "issues": issues,
+        "data": data,
+        "tag_count": len(tags) if isinstance(tags, list) else 0,
+        "text": cleaned,
+    }
+
+
 def validate_scenario_json(text: str) -> dict[str, Any]:
     """校验测试场景生成输出（JSON）。"""
     issues: list[str] = []
@@ -162,8 +199,8 @@ def validate_scenario_json(text: str) -> dict[str, Any]:
             issues.append(f"缺少字段: {key}")
 
     play_seq = data.get("play_sequence") or []
-    if not isinstance(play_seq, list) or len(play_seq) < 2:
-        issues.append("play_sequence 至少 2 步")
+    if not isinstance(play_seq, list) or len(play_seq) < 3:
+        issues.append("play_sequence 至少 3 步（多手牌对战）")
 
     robot_script = data.get("robot_script") or []
     if not isinstance(robot_script, list) or len(robot_script) < 1:
@@ -186,6 +223,35 @@ def validate_scenario_json(text: str) -> dict[str, Any]:
     init_hands = (data.get("backend_payload") or {}).get("init_hands")
     if init_hands and not isinstance(init_hands, dict):
         issues.append("backend_payload.init_hands 应为对象")
+    elif isinstance(init_hands, dict) and init_hands:
+        robot_keys = {str(k) for k in init_hands}
+        legacy_keys = {"landlord", "farmer_up", "farmer_down"}
+        if robot_keys & legacy_keys:
+            issues.append("init_hands 应使用机器人编号 key（0/1/2），勿用 landlord/farmer_up/farmer_down")
+        elif not robot_keys <= {"0", "1", "2"}:
+            issues.append('init_hands 的 key 只能为 "0" | "1" | "2"')
+
+    table_state = data.get("table_state") or {}
+    if isinstance(table_state, dict):
+        hands = table_state.get("hands")
+        if hands is not None:
+            if not isinstance(hands, dict):
+                issues.append("table_state.hands 应为对象")
+            else:
+                hand_keys = {str(k) for k in hands}
+                if {"landlord", "farmer_up", "farmer_down"} & hand_keys:
+                    issues.append("table_state.hands 应使用机器人编号 key（0/1/2）")
+                elif hand_keys and not hand_keys <= {"0", "1", "2"}:
+                    issues.append('table_state.hands 的 key 只能为 "0" | "1" | "2"')
+
+        for step in play_seq if isinstance(play_seq, list) else []:
+            if not isinstance(step, dict):
+                continue
+            actor = step.get("actor")
+            if actor is not None and str(actor) not in ("0", "1", "2"):
+                if str(actor) in ("landlord", "farmer_up", "farmer_down", "robot", "opponent"):
+                    issues.append(f'play_sequence actor 应使用 "0"|"1"|"2"，勿用 {actor}')
+                break
 
     return {
         "ok": not issues,
@@ -194,6 +260,89 @@ def validate_scenario_json(text: str) -> dict[str, Any]:
         "card_count": len(cards),
         "btn_count": len(btns),
         "play_steps": len(play_seq) if isinstance(play_seq, list) else 0,
+        "text": cleaned,
+    }
+
+
+def _validate_action_sequence(name: str, seq: Any, issues: list[str]) -> int:
+    if not isinstance(seq, list) or len(seq) < 1:
+        issues.append(f"{name} 至少 1 步")
+        return 0
+    for i, step in enumerate(seq):
+        if not isinstance(step, dict):
+            issues.append(f"{name}[{i}] 不是对象")
+            continue
+        if not step.get("command"):
+            issues.append(f"{name}[{i}] 缺少 command")
+        cmd = str(step.get("command") or "")
+        if cmd and not cmd.startswith("Btn_"):
+            issues.append(f"{name}[{i}] command 须为 Btn_* 枚举")
+        if "robot_id" in step or "actor" in step:
+            issues.append(f"{name}[{i}] 不应包含 robot_id/actor，编号由调用方派发")
+            break
+    return len(seq)
+
+
+def validate_match_setup_json(text: str) -> dict[str, Any]:
+    """校验对局前置初始化输出（P4b JSON）：仅 protagonist_actions + supporting_actions。"""
+    issues: list[str] = []
+    cleaned = strip_markdown_fence(text)
+
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        return {"ok": False, "issues": [f"JSON 解析失败: {exc}"], "data": None, "text": cleaned}
+
+    if not isinstance(data, dict):
+        issues.append("根节点不是 JSON 对象")
+
+    for key in (
+        "setup_title",
+        "setup_summary",
+        "setup_mode",
+        "config_ref",
+        "protagonist_actions",
+        "supporting_actions",
+        "verify_points",
+    ):
+        if key not in data:
+            issues.append(f"缺少字段: {key}")
+
+    if data.get("setup_mode") != "match_init":
+        issues.append('setup_mode 应为 "match_init"')
+
+    deprecated = ("protagonist_setup", "supporting_setups", "setup_timeline", "test_robot_id")
+    for key in deprecated:
+        if key in data:
+            issues.append(f"不应包含已废弃字段: {key}")
+
+    protagonist_actions = data.get("protagonist_actions")
+    supporting_actions = data.get("supporting_actions")
+    pro_steps = _validate_action_sequence("protagonist_actions", protagonist_actions, issues)
+    sup_steps = _validate_action_sequence("supporting_actions", supporting_actions, issues)
+
+    config_ref = data.get("config_ref") or {}
+    if not isinstance(config_ref, dict):
+        issues.append("config_ref 应为对象")
+    elif not config_ref.get("protagonist_robot_id"):
+        issues.append("config_ref 缺少 protagonist_robot_id")
+
+    cards: list[str] = []
+    btns: list[str] = []
+    _collect_card_tokens(data, cards)
+    _collect_btn_tokens(data, btns)
+    if not btns:
+        issues.append("未使用 Btn_* 枚举")
+
+    return {
+        "ok": not issues,
+        "issues": issues,
+        "data": data,
+        "setup_title": data.get("setup_title", "") if isinstance(data, dict) else "",
+        "protagonist_action_steps": pro_steps,
+        "supporting_action_steps": sup_steps,
+        "btn_count": len(btns),
+        "card_count": len(cards),
         "text": cleaned,
     }
 

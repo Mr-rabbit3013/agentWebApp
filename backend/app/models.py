@@ -25,6 +25,7 @@ class AppIdModel(Base):
     app_id = Column(String(64), unique=True, nullable=False, index=True, comment="业务 AppID 标识")
     name = Column(String(128), nullable=False, comment="应用名称")
     description = Column(Text, default="", comment="描述")
+    match_setup = Column(JSON, nullable=True, default=None, comment="进局初始化：主角/配角动作序列")
     created_at = Column(DateTime, default=_utcnow, comment="创建时间")
     updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow, comment="更新时间")
 

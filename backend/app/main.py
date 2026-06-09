@@ -17,11 +17,23 @@ from app.services.device_service import DeviceService
 from app.services.device_ws_manager import device_ws_manager
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # 启动时自动建表
+async def _ensure_schema_columns():
+    """为已有库补列（create_all 不会 ALTER 旧表）。"""
+    from sqlalchemy import text
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        try:
+            await conn.execute(
+                text("ALTER TABLE app_ids ADD COLUMN match_setup JSON")
+            )
+        except Exception:
+            pass
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await _ensure_schema_columns()
 
     # 启动时重连已注册设备，拉齐 RPA work 服务
     if settings.device_reconnect_on_startup:

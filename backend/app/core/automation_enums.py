@@ -84,8 +84,21 @@ PLAY_SCRIPT_AUTOMATION_ENUM_SECTION = """
 - 出牌：Btn_Throw + cards≥1；不出/要不起：Btn_Pass/Btn_NoAfford + cards=[]
 """
 
+SCENARIO_ROBOT_ROLE_SECTION = """
+## 房间机器人编号（必须严格遵守）
+- 测试房间固定 **3 个机器人**，编号为字符串 **"0"**、**"1"**、**"2"**
+- **禁止**使用 landlord / farmer_up / farmer_down / 地主 / 上家 / 下家 等座位称谓
+- `play_sequence[].actor`、`table_state.current_turn` 只能为 **"0" | "1" | "2"**
+- `backend_payload.init_hands` 与 `table_state.hands` 的 key 只能为 **"0" | "1" | "2"**
+- `test_robot_id`：本场景自动化**被测**机器人编号；`robot_script[].robot_id` 须与 `test_robot_id` 一致
+- `robot_script` 仅写被测机器人的可执行步骤；其余机器人动作用 `play_sequence` 描述
+- 出牌轮转与 suppress_pattern 用编号表述，如 **0→1→2**、**1号领出→0号压牌→2号Pass**
+"""
+
 SCENARIO_AUTOMATION_ENUM_SECTION = """
 # 自动化枚举（必须严格遵守，禁止自造枚举名）
+
+{robot_roles}
 
 ## 按钮类 command / action 只能使用以下 Btn_*：
 {btn_enums}
@@ -102,6 +115,7 @@ SCENARIO_AUTOMATION_ENUM_SECTION = """
 
 {legacy_hint}
 """.format(
+    robot_roles=SCENARIO_ROBOT_ROLE_SECTION.strip(),
     btn_enums=format_btn_enum_doc(),
     card_enums=format_card_enum_doc(),
     legacy_hint=LEGACY_RANK_HINT.strip(),

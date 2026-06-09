@@ -17,14 +17,24 @@ export interface ChatSession {
   created_at: string
 }
 
+export interface ScenarioBoundaryTag {
+  tag_id: string
+  label: string
+  category?: string
+  focus?: string
+  suppress_pattern?: string
+}
+
 export interface StreamEvent {
-  type: 'thinking' | 'answer' | 'active' | 'follow' | 'special' | 'scenario' | 'progress' | 'meta' | 'done' | 'error'
+  type: 'thinking' | 'answer' | 'active' | 'follow' | 'special' | 'scenario' | 'progress' | 'meta' | 'planner' | 'done' | 'error'
   content?: string
   variant?: string
   test_case_id?: string
+  tags?: ScenarioBoundaryTag[]
   completed?: number
   total?: number
   case_count?: number
+  phase?: string
   session_id?: string
   record_id?: string
   full_content?: string
@@ -134,7 +144,8 @@ export function importTestCases(appId: string, items: Record<string, any>[]) {
 export function streamGenerateScenario(
   payload: { app_id: string; test_case_ids: string[]; hint?: string },
   handlers: {
-    onMeta?: (total: number, caseCount: number) => void
+    onMeta?: (total: number, caseCount: number, phase?: string) => void
+    onPlanner?: (testCaseId: string, tags: ScenarioBoundaryTag[]) => void
     onProgress?: (completed: number, total: number) => void
     onScenario: (testCaseId: string, variant: string, content: string) => void
     onDone: () => void
@@ -178,11 +189,13 @@ export function streamGenerateScenario(
           try {
             const evt: StreamEvent = JSON.parse(line.slice(6))
             if (evt.type === 'meta' && evt.total != null) {
-              handlers.onMeta?.(evt.total, evt.case_count ?? 0)
+              handlers.onMeta?.(evt.total, evt.case_count ?? 0, evt.phase)
+            } else if (evt.type === 'planner' && evt.test_case_id && evt.tags) {
+              handlers.onPlanner?.(evt.test_case_id, evt.tags)
             } else if (evt.type === 'progress' && evt.completed != null && evt.total != null) {
               handlers.onProgress?.(evt.completed, evt.total)
             } else if (evt.type === 'scenario' && evt.content && evt.test_case_id) {
-              handlers.onScenario(evt.test_case_id, evt.variant || 'robot_active', evt.content)
+              handlers.onScenario(evt.test_case_id, evt.variant || 'tag_1', evt.content)
             } else if (evt.type === 'done') handlers.onDone()
             else if (evt.type === 'error') handlers.onError(evt.content || '')
           } catch { /* skip */ }
