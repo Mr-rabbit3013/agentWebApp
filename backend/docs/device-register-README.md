@@ -122,7 +122,7 @@ curl -X POST "http://127.0.0.1:8000/api/v1/devices/register" \
 | `ws_connected` | 注册瞬间连接是否处于 `connecting` 或 `connected` |
 | `device.status` | 持久化到数据库的设备状态 |
 | `device.connection_status` | 运行时 WebSocket 管理器中的实时连接状态 |
-| `device.engine_core_available` | 服务端是否已安装 `engine_core`（未安装时会走 websockets 备用连接） |
+| `device.engine_core_available` | 服务端是否已安装 `engine_core` 且 worker 脚本可用 |
 
 > 注意：`ws_connected=true` 仅表示子进程已成功拉起并进入连接流程；完全建连后 `connection_status` 会异步变为 `connected`，可通过 `GET /api/v1/devices/{device_id}` 轮询。
 
@@ -157,7 +157,7 @@ curl -X POST "http://127.0.0.1:8000/api/v1/devices/register" \
            │       --device-id ... --target-id ... --ws-url ...
            │     └─ async_main_with_websocket(targetId, ws_url, role, ...)
            │
-           ├─ [无 engine_core] asyncio + websockets 备用长连接
+           ├─ [无 engine_core] 返回 error，不启动子进程
            │
            └─ 监控子进程 stdout JSON 状态 → 回调更新 DB
                   connecting → connected → disconnected / error
@@ -175,7 +175,8 @@ curl -X POST "http://127.0.0.1:8000/api/v1/devices/register" \
 | `connected` | 长连接已建立，robot 可被远程调度 |
 | `disconnected` | 连接已断开或子进程正常退出 |
 | `error` | 建连失败或子进程异常退出（详见 `last_error`） |
-| `offline` | 主动断开或注销后的持久化状态 |
+| `offline` | 主动断开后的持久化状态 |
+| `unregistered` | 已解除注册（`POST /unregister`），记录保留 |
 
 ---
 
@@ -199,6 +200,7 @@ curl -X POST "http://127.0.0.1:8000/api/v1/devices/register" \
 |------|------|------|
 | `GET` | `/api/v1/devices` | 列出所有已注册设备 |
 | `GET` | `/api/v1/devices/{device_id}` | 查询单台设备及实时 `connection_status` |
+| `POST` | `/api/v1/devices/unregister` | 解除注册：终止子进程，状态置为 `unregistered`（见 [device-unregister-README.md](./device-unregister-README.md)） |
 | `POST` | `/api/v1/devices/{device_id}/disconnect` | 断开长连接，状态置为 `offline` |
 | `DELETE` | `/api/v1/devices/{device_id}` | 断开连接并删除注册记录 |
 

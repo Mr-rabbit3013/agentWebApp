@@ -8,6 +8,8 @@ from app.schemas.devices import (
     ClientDeviceOut,
     ClientDeviceRegister,
     ClientDeviceRegisterResponse,
+    ClientDeviceUnregister,
+    ClientDeviceUnregisterResponse,
 )
 from app.services.device_service import DeviceService
 from app.services.device_ws_manager import device_ws_manager
@@ -94,6 +96,57 @@ async def register_client(
         message="设备注册成功，已启动独立子进程建立 robot WebSocket 长连接",
         device=_to_out(obj),
         ws_connected=ws_ok,
+    )
+
+
+@router.post(
+    "/unregister",
+    response_model=ClientDeviceUnregisterResponse,
+    summary="客户端设备解除注册",
+    response_description="已终止子进程并将设备状态标记为 unregistered",
+)
+async def unregister_client(
+    body: ClientDeviceUnregister,
+    db: AsyncSession = Depends(get_db),
+) -> ClientDeviceUnregisterResponse:
+    """
+    客户端设备解除注册。
+
+    与 `POST /devices/register` 对称，用于主动下线 robot 连接：
+
+    1. **终止子进程**：调用 `DeviceWsManager.disconnect()`，向 robot 连接子进程发送 SIGTERM 并回收监控任务
+    2. **更新数据库**：`client_devices.status` 置为 `unregistered`，清空 `last_error`，**不删除**设备记录
+
+    与 `disconnect`、`DELETE` 的区别：
+
+    | 接口 | 子进程 | 数据库记录 | 持久化状态 |
+    |------|--------|------------|------------|
+    | `POST /unregister` | 终止 | 保留 | `unregistered` |
+    | `POST /{id}/disconnect` | 终止 | 保留 | `offline` |
+    | `DELETE /{id}` | 终止 | 删除 | — |
+
+    详细说明见 `backend/docs/device-unregister-README.md`。
+    """
+    device_id = body.device_id.strip()
+    if not device_id:
+        raise HTTPException(status_code=400, detail="device_id 不能为空")
+
+    svc = DeviceService(db)
+    obj = await svc.get_by_device_id(device_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="设备不存在")
+
+    had_subprocess = device_ws_manager.get_subprocess_pid(device_id) is not None
+    await device_ws_manager.disconnect(device_id)
+    obj = await svc.unregister(device_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="设备不存在")
+
+    await db.refresh(obj)
+    return ClientDeviceUnregisterResponse(
+        message="设备已解除注册，子进程已结束",
+        device=_to_out(obj),
+        subprocess_stopped=had_subprocess,
     )
 
 

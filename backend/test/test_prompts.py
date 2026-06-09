@@ -285,20 +285,23 @@ class TestLLMPlayScriptGeneration(unittest.TestCase):
 class TestLLMScenarioGeneration(unittest.TestCase):
     """P4：测试场景生成 JSON 输出。"""
 
-    def test_scenario_active_standard(self):
-        self._run_one("scenario_active_standard")
+    def test_scenario_robot_active(self):
+        self._run_one("scenario_robot_active")
 
-    def test_scenario_follow_opponent(self):
-        self._run_one("scenario_follow_opponent")
+    def test_scenario_landlord_leads(self):
+        self._run_one("scenario_landlord_leads")
 
-    def test_scenario_special_boundary(self):
-        self._run_one("scenario_special_boundary")
+    def test_scenario_farmer_up_leads(self):
+        self._run_one("scenario_farmer_up_leads")
 
-    def test_scenario_follow_compound(self):
-        self._run_one("scenario_follow_compound")
+    def test_scenario_no_afford_chain(self):
+        self._run_one("scenario_no_afford_chain")
 
-    def test_scenario_active_alternative(self):
-        self._run_one("scenario_active_alternative")
+    def test_scenario_edge_cards(self):
+        self._run_one("scenario_edge_cards")
+
+    def test_scenario_farmer_down_leads(self):
+        self._run_one("scenario_farmer_down_leads")
 
     def _run_one(self, case_id: str) -> None:
         report = _run_scenario_gen(ALL_LLM_CASES[case_id])

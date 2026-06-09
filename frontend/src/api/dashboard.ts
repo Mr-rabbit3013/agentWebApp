@@ -2,13 +2,19 @@ import http from './http'
 
 export interface Device {
   id: string
-  name: string
-  hostname: string
+  device_id: string
+  device_name: string
   ip: string
-  status: 'online' | 'offline'
-  os: string
-  cpu_usage: number
-  memory_usage: number
+  port: number
+  ws_url: string
+  target_id: string
+  status: string
+  connection_status: string
+  last_error: string
+  registered_at: string
+  last_seen_at: string
+  subprocess_pid: number | null
+  engine_core_available: boolean
 }
 
 export interface DashboardStats {

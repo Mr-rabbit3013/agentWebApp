@@ -80,6 +80,17 @@ class DeviceService:
         await self.db.refresh(obj)
         return obj
 
+    async def unregister(self, device_id: str) -> Optional[ClientDeviceModel]:
+        obj = await self.get_by_device_id(device_id)
+        if not obj:
+            return None
+        obj.status = "unregistered"
+        obj.last_error = ""
+        obj.last_seen_at = _utcnow()
+        await self.db.commit()
+        await self.db.refresh(obj)
+        return obj
+
     async def delete_by_device_id(self, device_id: str) -> bool:
         obj = await self.get_by_device_id(device_id)
         if not obj:

@@ -393,12 +393,14 @@ def build_special_prompt(rules_text: str, user_hint: str = "") -> str:
 
 
 # ============================================================
-# 提示词 4：测试场景生成（牌局模版 + 后端发牌 + 机器人出牌）
+# 提示词 4：测试场景生成（验证片段 + 多角色出牌/压牌 + 机器人脚本）
 # ============================================================
 
 SCENARIO_JSON_SCHEMA = """{
   "scenario_title": "场景标题",
-  "scenario_summary": "一句话说明本场景验证什么",
+  "scenario_summary": "一句话说明本片段验证什么",
+  "scenario_mode": "snippet",
+  "roles_in_focus": ["landlord", "farmer_up", "farmer_down"],
   "linked_test_case": {
     "title": "关联测试用例标题",
     "expected": "期望结果"
@@ -418,12 +420,12 @@ SCENARIO_JSON_SCHEMA = """{
   "play_sequence": [
     {
       "step": 1,
-      "actor": "robot|opponent",
+      "actor": "landlord|farmer_up|farmer_down|robot|opponent",
       "action": "Btn_Throw|Btn_Pass|Btn_NoAfford|Btn_Tips 等 Btn_* 枚举",
       "cards": ["Card_R5", "Card_B5"],
       "card_type": "couple",
       "minor_size": 0,
-      "purpose": "本步验证点",
+      "purpose": "本步验证点（如：上家压牌 / 下家要不起）",
       "expected_result": "success|fail|pass"
     }
   ],
@@ -449,34 +451,38 @@ SCENARIO_JSON_SCHEMA = """{
 }"""
 
 SCENARIO_PROMPT = """# 角色
-你是棋牌自动化测试的**场景编排专家**，能把一条抽象测试用例变成「可落地的牌局模版」和「机器人可执行的出牌脚本」。
+你是棋牌自动化测试的**场景编排专家**，能把一条抽象测试用例变成「可落地的验证片段」和「机器人可执行的出牌脚本」。
 
 # 定位
-你是一个**测试场景生成器**。测试人员已勾选一条测试用例，你需要：
-1. 读懂用例要验证什么（主打出牌 / 跟牌对抗 / 特殊牌型）
-2. 结合游戏规则与全量牌型数据，设计**尽可能完整**的一局牌
-3. 所有牌面必须使用 **Card_* 枚举**，且 **cards 字段必须是 JSON 数组**（禁止逗号字符串）
-4. 机器人/UI 操作必须使用 **Btn_* 枚举**（如 Btn_Throw、Btn_Pass）
-5. 拆成**有序出牌步骤**，区分对手出牌与机器人出牌
-6. 分别输出给**后端发牌初始化**的数据和给**自动化机器人**的脚本
+你是一个**测试场景生成器**（片段模式，非完整牌局）。测试人员已勾选一条测试用例，你需要：
+1. 读懂用例要验证什么（主打出牌 / 跟牌压牌 / 要不起 / 特殊牌型）
+2. 设计**最小可验证片段**：只保留与本用例相关的几步出牌，**不要**编排从发牌到结束的完整牌局
+3. **优先覆盖多角色交互**：地主、上家农民、下家农民之间的出牌、压牌、Pass、要不起（Btn_NoAfford）
+4. 单牌类用例：尽量设计不同角色先手、不同点数压牌、无法压住等组合，而非只写机器人一手出牌
+5. 所有牌面必须使用 **Card_* 枚举**，且 **cards 字段必须是 JSON 数组**（禁止逗号字符串）
+6. 机器人/UI 操作必须使用 **Btn_* 枚举**（如 Btn_Throw、Btn_Pass、Btn_NoAfford）
+7. 分别输出给**后端发牌初始化**的数据和给**自动化机器人**的脚本
 
 {automation_enums}
 
-# 核心思路
+# 核心思路（片段化 + 多角色）
+- **手牌极简**：init_hands / table_state 只放本片段需要的牌，够用即可，不必凑满 17/20 张
 - 手牌、出牌、桌面牌：一律为 Card_* 字符串数组，如 ["Card_RA","Card_BA"]
 - 不出牌、过牌、要不起：cards 为 []，action/command 为 Btn_Pass 或 Btn_NoAfford
 - 出牌：action/command 为 Btn_Throw，cards 为本次打出的 Card_* 数组
+- play_sequence 的 actor 优先写清具体角色：landlord / farmer_up / farmer_down；机器人步骤用 robot
+- 跟牌对抗类：至少 2 个角色参与（如地主出单 → 上家压单 → 下家 Pass/要不起）
+- 主打出牌类：机器人（robot）主动 Btn_Throw，但对手手牌仍要合理配置以便后续可扩展压牌
 - 从全量牌型库中选与用例匹配的 card_type、minor_size，并与 cards 数组一致
-- 跟牌对抗类：先写对手出牌，再写机器人压牌或 Btn_Pass / Btn_NoAfford
-- 主打出牌类：机器人主动 Btn_Throw 出指定牌型
-- 每一步都要能对应测试用例的「预期输出」
+- 每一步 purpose 写清「验证谁对谁做了什么」
 
 # 功能
-1. **牌局规划**：三家手牌（数组）+ 当前回合 + 桌面上一手牌 last_play（数组）
-2. **出牌序列**：step 递增，actor 为 robot 或 opponent，action 为 Btn_*
-3. **backend_payload**：init_hands 内 landlord/farmer_up/farmer_down 均为 Card_* 数组
+1. **片段入口状态**：三家手牌（数组）+ last_play（数组）+ current_turn，对应该片段开始时的桌面
+2. **出牌序列**：step 递增，2～4 步为宜；actor 标明角色，action 为 Btn_*
+3. **backend_payload**：init_hands 内 landlord/farmer_up/farmer_down 均为 Card_* 数组（片段最小集）
 4. **robot_script**：仅机器人步骤，command 为 Btn_*，cards 为 Card_* 数组
-5. 牌型字段 card_type、minor_size 必须与规则一致
+5. roles_in_focus 列出本片段重点涉及的角色
+6. 牌型字段 card_type、minor_size 必须与规则一致
 
 # 游戏规则（客户输入）
 {rule_context}
@@ -497,48 +503,56 @@ SCENARIO_PROMPT = """# 角色
 - **只输出一个 JSON 对象**，结构严格如下，不要 Markdown 代码块，不要前后废话：
 {scenario_schema}
 
-- play_sequence 至少 2 步，robot_script 至少 1 条可执行指令
+- scenario_mode 固定为 "snippet"；不必追求完整牌局流程
+- play_sequence **2～4 步**，聚焦验证片段；跟牌类至少 2 个角色参与出牌/响应
+- robot_script 至少 1 条可执行指令
 - 所有 cards、init_hands、last_play 必须是 **Card_* 数组**，禁止 "3,4,5" 字符串
 - robot_script.command 与 play_sequence.action 必须使用 **Btn_* 枚举**
-- backend_payload.init_hands 与 table_state 三家手牌数组一致
+- backend_payload.init_hands 与 table_state 三家手牌数组一致（片段最小手牌）
 """
 
-SCENARIO_USER_TEMPLATE = """请为上述测试用例生成完整测试场景 JSON。
+SCENARIO_USER_TEMPLATE = """请为上述测试用例生成**验证片段**场景 JSON（非完整牌局）。
 
 要求：
 1. 仅输出 JSON，无 Markdown
-2. 覆盖用例描述中的验证点
-3. cards 全部为 Card_* 枚举数组；command/action 为 Btn_* 枚举
-4. 牌型 card_type/minor_size 与 cards 数组所出牌型一致
-5. robot_script 写清每一步 Btn_* 与 Card_* 数组
-6. backend_payload.init_hands 为 Card_* 数组"""
+2. 覆盖用例描述中的验证点，手牌只保留片段所需最少牌
+3. play_sequence 中 actor 尽量写 landlord / farmer_up / farmer_down / robot，体现多角色出牌或压牌
+4. cards 全部为 Card_* 枚举数组；command/action 为 Btn_* 枚举
+5. 牌型 card_type/minor_size 与 cards 数组所出牌型一致
+6. robot_script 写清机器人每一步 Btn_* 与 Card_* 数组
+7. backend_payload.init_hands 为 Card_* 数组"""
 
-# 多场景变体（并行生成，尽可能覆盖全面）
+# 多场景变体（并行生成，从不同角色/压牌角度覆盖同一用例）
 SCENARIO_VARIANTS = [
     {
-        "id": "standard",
-        "label": "标准场景",
-        "focus": "用例最典型、最符合预期的主路径，牌面与步骤清晰可读",
+        "id": "robot_active",
+        "label": "机器人主动",
+        "focus": "机器人先手主打出牌；对手手牌配置合理，便于后续压牌扩展。步骤 2～3 步。",
     },
     {
-        "id": "alternative",
-        "label": "备选场景",
-        "focus": "换一组不同但合法的牌面组合，验证同用例下的泛化与稳定性",
+        "id": "landlord_leads",
+        "label": "地主先手",
+        "focus": "地主先出（单牌/对子等），上家农民、下家农民依次跟压、Pass 或 Btn_NoAfford；必须写清三方 actor。",
     },
     {
-        "id": "opponent",
-        "label": "对手施压",
-        "focus": "强化对手出牌或跟牌对抗，突出能否压住、Pass 或炸弹反制",
+        "id": "farmer_up_leads",
+        "label": "上家先手",
+        "focus": "上家农民先出，地主与下家分别响应：压牌、Pass 或要不起；突出上家视角的压排逻辑。",
     },
     {
-        "id": "boundary",
-        "label": "边界场景",
-        "focus": "临界牌型、最小/最大合法组合、规则边界（如 four 非 bomb、顺子长度）",
+        "id": "farmer_down_leads",
+        "label": "下家先手",
+        "focus": "下家农民先出，地主与上家分别响应；与上家先手场景牌面不同，验证另一轮转顺序。",
     },
     {
-        "id": "compound",
-        "label": "复合场景",
-        "focus": "多轮出牌、局面变化多，play_sequence 至少 4 步，覆盖连续决策",
+        "id": "no_afford_chain",
+        "label": "要不起链",
+        "focus": "突出 Btn_NoAfford / Btn_Pass：多家无法压住或选择不出；单牌类优先用较大牌领出后两家要不起。",
+    },
+    {
+        "id": "edge_cards",
+        "label": "边界牌面",
+        "focus": "换用边界点数或特殊牌（最小点、A、2、王等）与用例牌型结合；多角色交互仍要保留 2 步以上。",
     },
 ]
 
@@ -551,11 +565,12 @@ def _scenario_variant_extra(variant_id: str) -> str:
 
 
 SCENARIO_VARIANT_USER_TEMPLATES = {
-    "standard": "请生成【标准场景】JSON，对应用例主路径。",
-    "alternative": "请生成【备选场景】JSON，牌面组合与标准场景明显不同但同样合法。",
-    "opponent": "请生成【对手施压】JSON，突出跟牌/对抗与能否压住。",
-    "boundary": "请生成【边界场景】JSON，突出临界与特殊规则。",
-    "compound": "请生成【复合场景】JSON，多轮出牌、步骤尽量完整。",
+    "robot_active": "请生成【机器人主动】验证片段 JSON，机器人先手出牌，无需完整牌局。",
+    "landlord_leads": "请生成【地主先手】验证片段 JSON，地主→上家→下家轮转，体现压牌或要不起。",
+    "farmer_up_leads": "请生成【上家先手】验证片段 JSON，上家出牌后地主与下家响应。",
+    "farmer_down_leads": "请生成【下家先手】验证片段 JSON，下家出牌后地主与上家响应，牌面与上家先手场景区分。",
+    "no_afford_chain": "请生成【要不起链】验证片段 JSON，突出 Btn_NoAfford / Pass 的多角色组合。",
+    "edge_cards": "请生成【边界牌面】验证片段 JSON，使用边界点数并保留多角色出牌逻辑。",
 }
 
 

@@ -182,7 +182,7 @@ export function streamGenerateScenario(
             } else if (evt.type === 'progress' && evt.completed != null && evt.total != null) {
               handlers.onProgress?.(evt.completed, evt.total)
             } else if (evt.type === 'scenario' && evt.content && evt.test_case_id) {
-              handlers.onScenario(evt.test_case_id, evt.variant || 'standard', evt.content)
+              handlers.onScenario(evt.test_case_id, evt.variant || 'robot_active', evt.content)
             } else if (evt.type === 'done') handlers.onDone()
             else if (evt.type === 'error') handlers.onError(evt.content || '')
           } catch { /* skip */ }

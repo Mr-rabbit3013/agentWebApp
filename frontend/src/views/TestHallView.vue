@@ -773,13 +773,14 @@ function stopCaseGenerate() {
   caseAbort.value = null
 }
 
-// ---- 测试场景生成（多用例 × 五变体全并行，完成后汇总展示）----
+// ---- 测试场景生成（多用例 × 六变体全并行，完成后汇总展示）----
 const SCENARIO_VARIANT_ORDER = [
-  { id: 'standard', label: '标准场景' },
-  { id: 'alternative', label: '备选场景' },
-  { id: 'opponent', label: '对手施压' },
-  { id: 'boundary', label: '边界场景' },
-  { id: 'compound', label: '复合场景' },
+  { id: 'robot_active', label: '机器人主动' },
+  { id: 'landlord_leads', label: '地主先手' },
+  { id: 'farmer_up_leads', label: '上家先手' },
+  { id: 'farmer_down_leads', label: '下家先手' },
+  { id: 'no_afford_chain', label: '要不起链' },
+  { id: 'edge_cards', label: '边界牌面' },
 ] as const
 
 const MAX_SCENARIO_CASES = 3
@@ -793,7 +794,7 @@ const scenarioAbort = ref<AbortController | null>(null)
 const selectedScenarioCaseId = ref('')
 const scenarioSelectedCaseIds = ref<string[]>([])
 const scenarioActiveCaseId = ref('')
-const scenarioActiveVariant = ref('standard')
+const scenarioActiveVariant = ref('robot_active')
 const scenarioResultTab = ref<'timeline' | 'json'>('timeline')
 const scenarioSelectedStepId = ref('')
 const scenarioSavingAll = ref(false)
@@ -996,7 +997,7 @@ function openScenarioDialog() {
   scenarioResultsReady.value = false
   scenarioOutputsByCase.value = {}
   scenarioHint.value = ''
-  scenarioActiveVariant.value = 'standard'
+  scenarioActiveVariant.value = 'robot_active'
   scenarioResultTab.value = 'timeline'
   scenarioSelectedStepId.value = ''
   scenarioProgress.value = { completed: 0, total: 0 }
@@ -1051,7 +1052,7 @@ function removeSelectedCasesFromChosen() {
 
 function selectScenarioActiveCase(caseId: string) {
   scenarioActiveCaseId.value = caseId
-  scenarioActiveVariant.value = 'standard'
+  scenarioActiveVariant.value = 'robot_active'
   scenarioSelectedStepId.value = ''
 }
 
@@ -1068,7 +1069,14 @@ function timelineStepLabel(step: ScenarioTimelineStep): string {
   if (step.source === 'robot_script') {
     return `机器人 · ${formatAutomationBtn(step.command)}`
   }
-  const who = step.actor === 'robot' ? '机器人' : step.actor === 'opponent' ? '对手' : step.actor || '出牌'
+  const actorLabels: Record<string, string> = {
+    robot: '机器人',
+    opponent: '对手',
+    landlord: '地主',
+    farmer_up: '上家',
+    farmer_down: '下家',
+  }
+  const who = actorLabels[step.actor] || step.actor || '出牌'
   return `${who} · ${formatAutomationBtn(step.action)}`
 }
 
@@ -1204,7 +1212,7 @@ function startGenerateScenario() {
   scenarioResultsReady.value = false
   scenarioOutputsByCase.value = {}
   scenarioSelectedStepId.value = ''
-  scenarioActiveVariant.value = 'standard'
+  scenarioActiveVariant.value = 'robot_active'
   scenarioActiveCaseId.value = scenarioSelectedCaseIds.value[0]
   scenarioProgress.value = { completed: 0, total: scenarioSelectedCaseIds.value.length * SCENARIO_VARIANT_ORDER.length }
   scenarioAbort.value = streamGenerateScenario(

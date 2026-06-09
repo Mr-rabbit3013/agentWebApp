@@ -266,7 +266,7 @@ class LLMService:
         for label, token in self.generate_test_scenarios_parallel(
             rules_text, test_case, card_type_examples, user_hint
         ):
-            if label == "standard":
+            if label == "robot_active":
                 yield ("scenario", token)
             elif label in ("done", "error"):
                 yield (label, token)
@@ -278,7 +278,7 @@ class LLMService:
         card_type_examples: str = "",
         user_hint: str = "",
     ) -> Generator[tuple[str, str], None, None]:
-        """五路并行生成多场景变体。label 为 variant_id / done / error"""
+        """多路并行生成场景验证片段变体。label 为 variant_id / done / error"""
         from app.core.prompts import SCENARIO_VARIANTS
 
         q: queue.Queue = queue.Queue()
