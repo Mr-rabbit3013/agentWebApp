@@ -90,8 +90,8 @@ SCENARIO_ROBOT_ROLE_SECTION = """
 - **禁止**使用 landlord / farmer_up / farmer_down / 地主 / 上家 / 下家 等座位称谓
 - `play_sequence[].actor`、`table_state.current_turn` 只能为 **"0" | "1" | "2"**
 - `backend_payload.init_hands` 与 `table_state.hands` 的 key 只能为 **"0" | "1" | "2"**
-- `test_robot_id`：本场景自动化**被测**机器人编号；`robot_script[].robot_id` 须与 `test_robot_id` 一致
-- `robot_script` 仅写被测机器人的可执行步骤；其余机器人动作用 `play_sequence` 描述
+- `protagonist_robot_id`：主角机器人编号；该编号执行**主角**初始化序列（protagonist_actions）及对战 `robot_script`，其余编号执行**陪打**初始化序列（supporting_actions）与 `play_sequence` 配角步骤
+- `robot_script[].robot_id` 须与 `protagonist_robot_id` 一致；`robot_script` 仅写主角可执行出牌步骤
 - 出牌轮转与 suppress_pattern 用编号表述，如 **0→1→2**、**1号领出→0号压牌→2号Pass**
 """
 

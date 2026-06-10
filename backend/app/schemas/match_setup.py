@@ -24,7 +24,10 @@ class MatchSetupConfig(BaseModel):
     """
 
     game_label: str = Field(default="", description="游戏名称，仅作上下文，如「斗地主」")
-    protagonist_robot_id: str = Field(default="0", description="主角（被测）机器人编号")
+    protagonist_robot_id: str = Field(
+        default="0",
+        description="主角机器人编号：执行 protagonist_actions；其余编号执行 supporting_actions",
+    )
     supporting_robot_ids: list[str] = Field(
         default_factory=lambda: ["1", "2"],
         description="配角机器人编号列表",

@@ -202,9 +202,21 @@ def validate_scenario_json(text: str) -> dict[str, Any]:
     if not isinstance(play_seq, list) or len(play_seq) < 3:
         issues.append("play_sequence 至少 3 步（多手牌对战）")
 
+    if "test_robot_id" in data:
+        issues.append('请使用 protagonist_robot_id 替代已废弃的 test_robot_id')
+
+    protagonist_id = str(data.get("protagonist_robot_id") or data.get("test_robot_id") or "")
+    if protagonist_id and protagonist_id not in ("0", "1", "2"):
+        issues.append('protagonist_robot_id 应为 "0" | "1" | "2"')
+
     robot_script = data.get("robot_script") or []
     if not isinstance(robot_script, list) or len(robot_script) < 1:
         issues.append("robot_script 至少 1 条")
+
+    for row in robot_script if isinstance(robot_script, list) else []:
+        if isinstance(row, dict) and protagonist_id and str(row.get("robot_id")) != protagonist_id:
+            issues.append("robot_script.robot_id 须与 protagonist_robot_id 一致")
+            break
 
     cards: list[str] = []
     btns: list[str] = []

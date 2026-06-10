@@ -472,7 +472,7 @@ SCENARIO_JSON_SCHEMA = """{
   "scenario_title": "场景标题（含边界标签名）",
   "scenario_summary": "一句话说明本对战片段验证什么",
   "scenario_mode": "battle_snippet",
-  "test_robot_id": "0",
+  "protagonist_robot_id": "0",
   "boundary_tag": {
     "tag_id": "与 planner 一致的 tag_id",
     "label": "边界标签中文名",
@@ -526,7 +526,7 @@ SCENARIO_JSON_SCHEMA = """{
       "cards": ["Card_R5", "Card_B5"],
       "card_type": "couple",
       "minor_size": 0,
-      "note": "被测机器人（test_robot_id）的自动化执行说明"
+      "note": "主角机器人（protagonist_robot_id）的自动化出牌说明"
     }
   ],
   "verify_points": ["验证要点1", "验证要点2"]
@@ -539,7 +539,7 @@ SCENARIO_BUILD_PROMPT = """# 角色
 Planner 已拆好边界维度；你只需为**当前这一条 boundary_tag** 构造：
 - 3 个机器人（编号 0/1/2）的**必要牌**发牌初始化（非完整手牌）
 - **多手牌对战** play_sequence（3～6 步，体现领出→压牌→响应）
-- 后端 init_hands 与被测机器人 robot_script
+- 后端 init_hands 与主角机器人 robot_script
 
 {automation_enums}
 
@@ -565,7 +565,7 @@ Planner 已拆好边界维度；你只需为**当前这一条 boundary_tag** 构
 3. `play_sequence[].actor` 只能为 **"0" | "1" | "2"**；跟牌链条与 suppress_pattern 一致（用编号表述）
 4. 所有牌面 **Card_* 数组**；操作 **Btn_* 枚举**
 5. **必要牌发牌**：init_hands / table_state.hands 仅含剧本必要牌；未参与编号可 `[]`；严禁凑满整副手牌
-6. 设置 `test_robot_id`；`robot_script` 仅写被测机器人步骤，每条含 `robot_id` 且与 `test_robot_id` 一致；`purpose` 写清验证点
+6. 设置 `protagonist_robot_id`（主角机器人编号）；`robot_script` 仅写主角步骤，每条 `robot_id` 与其一致；其余编号在 `play_sequence` 中描述配角动作；`purpose` 写清验证点
 
 # 游戏规则
 {rule_context}
@@ -607,10 +607,10 @@ SCENARIO_FALLBACK_TAGS_BY_CARD_TYPE: dict[str, list[dict]] = {
         {"tag_id": "single_beat_rocket", "label": "单牌-王炸压制", "category": "boundary", "focus": "单牌被王炸压住", "suppress_pattern": "单牌→火箭", "priority": 5},
         {"tag_id": "single_no_afford", "label": "单牌-要不起链", "category": "cannot_beat", "focus": "领出较大单后两家要不起", "suppress_pattern": "大单→NoAfford→NoAfford", "priority": 6},
         {"tag_id": "single_role_0_leads", "label": "单牌-0号先手轮转", "category": "role_rotation", "focus": "0号领出单牌后1/2号响应", "suppress_pattern": "0出单→1压/Pass", "priority": 7},
-        {"tag_id": "single_robot_active", "label": "单牌-被测机器人主动", "category": "robot_active", "focus": "被测编号机器人主动出单", "suppress_pattern": "test_robot Btn_Throw 单牌", "priority": 8},
+        {"tag_id": "single_robot_active", "label": "单牌-主角机器人主动", "category": "robot_active", "focus": "主角编号机器人主动出单", "suppress_pattern": "protagonist Btn_Throw 单牌", "priority": 8},
     ],
     "default": [
-        {"tag_id": "robot_active", "label": "被测机器人主动出牌", "category": "robot_active", "focus": "被测编号机器人先手打出目标牌型", "suppress_pattern": "test_robot 领出", "priority": 1},
+        {"tag_id": "robot_active", "label": "主角机器人主动出牌", "category": "robot_active", "focus": "主角编号机器人先手打出目标牌型", "suppress_pattern": "protagonist 领出", "priority": 1},
         {"tag_id": "role_0_leads", "label": "0号先手轮转", "category": "role_rotation", "focus": "0号领出后1/2号响应", "suppress_pattern": "0→1→2", "priority": 2},
         {"tag_id": "role_1_leads", "label": "1号先手轮转", "category": "role_rotation", "focus": "1号领出后0/2号响应", "suppress_pattern": "1→2→0", "priority": 3},
         {"tag_id": "role_2_leads", "label": "2号先手轮转", "category": "role_rotation", "focus": "2号领出后0/1号响应", "suppress_pattern": "2→0→1", "priority": 4},
@@ -921,7 +921,7 @@ def format_match_setup_config_section(config: dict) -> str:
     supporting_tpl = _format_setup_action_templates(config.get("supporting_templates") or [])
     return f"""游戏上下文：{game_label}
 前置目标：{objective}
-被测主角编号（test_robot_id）：{protagonist_id}
+主角机器人编号（protagonist_robot_id）：{protagonist_id}（该编号执行 protagonist_actions，其余执行 supporting_actions）
 配角编号：{supporting_str}
 备注：{notes}
 
