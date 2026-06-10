@@ -6,6 +6,7 @@ from app.business.make_deal_service import build_make_deal_payload_from_scenario
 from app.core.config import settings
 from app.core.database import get_db
 from app.models import TestCaseModel, TestScenarioModel
+from app.schemas.deck_config import AppDeckConfig, deck_config_from_app
 from app.schemas.makedeal import (
     MakeDealConfigOut,
     MakeDealPreviewRequest,
@@ -14,6 +15,7 @@ from app.schemas.makedeal import (
     MakeDealStartResponse,
 )
 from app.services.card_type_played_service import CardTypePlayedService
+from app.services.app_id_service import AppIdService
 
 router = APIRouter(prefix="/makedeal", tags=["makedeal"])
 
@@ -35,6 +37,13 @@ async def _load_scenario(db: AsyncSession, scenario_id: str) -> TestScenarioMode
     return scenario
 
 
+async def _load_app_deal_context(db: AsyncSession, scenario: TestScenarioModel) -> tuple[AppDeckConfig, int]:
+    app = await AppIdService(db).get_by_id(scenario.app_id)
+    if not app:
+        return AppDeckConfig(), 3
+    return deck_config_from_app(app), int(app.role_count or 3)
+
+
 @router.post("/preview", response_model=MakeDealPreviewResponse)
 async def preview_make_deal_payload(
     body: MakeDealPreviewRequest,
@@ -42,6 +51,7 @@ async def preview_make_deal_payload(
 ) -> MakeDealPreviewResponse:
     """根据场景必要牌 + 牌库未出组合，生成完整造牌 payload 预览。"""
     scenario = await _load_scenario(db, body.test_scenario_id)
+    deck_cfg, role_count = await _load_app_deal_context(db, scenario)
     sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
     backend = sj.get("backend_payload") or {}
     init_hands = backend.get("init_hands") or (sj.get("table_state") or {}).get("hands") or {}
@@ -57,6 +67,8 @@ async def preview_make_deal_payload(
             razz_value=settings.make_deal_razz_value,
             banker=settings.make_deal_banker,
             room_id=settings.make_deal_room_id,
+            deck_config=deck_cfg,
+            role_count=role_count,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -88,6 +100,7 @@ async def start_make_deal(
 ) -> MakeDealStartResponse:
     """从场景补满整副牌并调用外部造牌服务；成功后将所用牌库条目标记为已出。"""
     scenario = await _load_scenario(db, body.test_scenario_id)
+    deck_cfg, role_count = await _load_app_deal_context(db, scenario)
     sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
 
     played_svc = CardTypePlayedService(db)
@@ -101,6 +114,8 @@ async def start_make_deal(
             razz_value=body.razz_value if body.razz_value is not None else settings.make_deal_razz_value,
             banker=body.banker if body.banker is not None else settings.make_deal_banker,
             room_id=settings.make_deal_room_id,
+            deck_config=deck_cfg,
+            role_count=role_count,
         )
         remote = await post_make_deal_start(payload)
     except httpx.HTTPError as exc:

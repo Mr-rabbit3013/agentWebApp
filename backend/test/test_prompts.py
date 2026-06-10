@@ -519,9 +519,9 @@ class TestLLMScenarioGeneration(unittest.TestCase):
 
 
 def _run_cases_interactive(
-    case_ids: list[str] | None,
-    *,
-    show_full: bool = True,
+        case_ids: list[str] | None,
+        *,
+        show_full: bool = True,
 ) -> int:
     if not _HAS_API_KEY:
         print(_SKIP_REASON)

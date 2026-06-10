@@ -1,0 +1,70 @@
+"""牌库组合展开与场景补牌逻辑测试。"""
+
+from app.business.card_library_deal import (
+    build_full_deal_from_scenario,
+    expand_library_cards_to_deal_ids,
+)
+from app.core.automation_enums import card_enum_to_make_deal_id
+
+
+def test_expand_single_4_satisfied_by_existing_hand():
+    """init_hands 已有 4 时，牌库单张 4 不应再占一张。"""
+    r4 = card_enum_to_make_deal_id("Card_R4")
+    assert expand_library_cards_to_deal_ids("4", set(), existing_hand_ids=[r4]) == []
+
+
+def test_expand_single_4_skips_used():
+    """全局 used 中已有该 4，应从其他花色再取一张。"""
+    r4 = card_enum_to_make_deal_id("Card_R4")
+    ids = expand_library_cards_to_deal_ids("4", {r4}, existing_hand_ids=[])
+    assert len(ids) == 1
+    assert ids[0] != r4
+
+
+def test_expand_couple_4_with_one_in_hand():
+    r4 = card_enum_to_make_deal_id("Card_R4")
+    ids = expand_library_cards_to_deal_ids("4,4", set(), existing_hand_ids=[r4])
+    assert len(ids) == 1
+    assert r4 not in ids
+
+
+def test_build_deal_when_required_already_has_rank_for_library():
+    """三角色均含单牌必要牌且牌库为单张时，不应因重复要 4 而失败。"""
+    scenario = {
+        "backend_payload": {
+            "init_hands": {
+                "0": ["Card_R3"],
+                "1": ["Card_R5", "Card_RJ"],
+                "2": ["Card_R4"],
+            }
+        },
+        "play_sequence": [
+            {"actor": "0", "action": "Btn_Throw", "cards": ["Card_R3"], "card_type": "single"},
+            {"actor": "1", "action": "Btn_Throw", "cards": ["Card_R5"], "card_type": "single"},
+            {"actor": "2", "action": "Btn_Throw", "cards": ["Card_R4"], "card_type": "single"},
+        ],
+        "card_type_plan": {"type": "single", "minor_size": 0},
+    }
+    payload, meta = build_full_deal_from_scenario(scenario, app_id="test", played_item_ids=set())
+    assert "Chair0" in payload
+    assert len(payload["Chair0"].split("|")) == 17
+    assert len(payload["Bottom"].split("|")) == 3
+    assert len(set(payload["Total"].split("|"))) == 54
+
+
+def test_build_deal_skips_unexpandable_library_item():
+    """牌库首条无法展开时，应自动尝试下一条。"""
+    scenario = {
+        "backend_payload": {"init_hands": {"0": [], "1": [], "2": []}},
+        "play_sequence": [
+            {"actor": "0", "action": "Btn_Throw", "cards": ["Card_R3"], "card_type": "single"},
+        ],
+        "card_type_plan": {"type": "single", "minor_size": 0},
+    }
+    played = {("single", 0)}  # 跳过牌库 id=0 的「3」
+    payload, _meta = build_full_deal_from_scenario(
+        scenario,
+        app_id="test",
+        played_item_ids=played,
+    )
+    assert payload["Chair0"]

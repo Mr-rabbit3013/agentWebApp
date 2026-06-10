@@ -713,8 +713,14 @@ def build_scenario_planner_prompt(
     test_case: dict,
     card_type_examples: str = "",
     user_hint: str = "",
+    deck_config: dict | None = None,
+    role_count: int = 3,
 ) -> str:
     rule_context = rules_text.strip() if rules_text.strip() else "（暂无绑定规则，基于通用斗地主规则生成）"
+    from app.schemas.deck_config import normalize_deck_config
+
+    deck_cfg = normalize_deck_config((deck_config or {}).get("deck_config") if isinstance(deck_config, dict) and "deck_config" in (deck_config or {}) else deck_config)
+    rc = int((deck_config or {}).get("role_count") or role_count or 3)
     prompt = SCENARIO_PLANNER_PROMPT.format(
         rule_context=rule_context,
         card_types_summary=CARD_TYPES_SUMMARY,
@@ -725,6 +731,7 @@ def build_scenario_planner_prompt(
         test_case_tags=_test_case_tags_str(test_case) or "—",
         planner_schema=SCENARIO_PLANNER_JSON_SCHEMA,
     )
+    prompt += f"\n\n{deck_cfg.prompt_section(rc)}"
     if user_hint.strip():
         prompt += f"\n\n## 用户补充要求\n{user_hint.strip()}"
     return prompt
@@ -735,8 +742,12 @@ def build_scenario_planner_messages(
     test_case: dict,
     card_type_examples: str = "",
     user_hint: str = "",
+    deck_config: dict | None = None,
+    role_count: int = 3,
 ) -> tuple[str, str]:
-    return build_scenario_planner_prompt(rules_text, test_case, card_type_examples, user_hint), SCENARIO_PLANNER_USER_TEMPLATE
+    return build_scenario_planner_prompt(
+        rules_text, test_case, card_type_examples, user_hint, deck_config, role_count
+    ), SCENARIO_PLANNER_USER_TEMPLATE
 
 
 def build_scenario_build_prompt(
@@ -746,8 +757,14 @@ def build_scenario_build_prompt(
     card_type_examples: str = "",
     user_hint: str = "",
     match_setup_config: dict | None = None,
+    deck_config: dict | None = None,
+    role_count: int = 3,
 ) -> str:
+    from app.schemas.deck_config import normalize_deck_config
+
     rule_context = rules_text.strip() if rules_text.strip() else "（暂无绑定规则，基于通用斗地主规则生成）"
+    deck_cfg = normalize_deck_config((deck_config or {}).get("deck_config") if isinstance(deck_config, dict) and "deck_config" in (deck_config or {}) else deck_config)
+    rc = int((deck_config or {}).get("role_count") or role_count or 3)
     prompt = SCENARIO_BUILD_PROMPT.format(
         rule_context=rule_context,
         automation_enums=SCENARIO_AUTOMATION_ENUM_SECTION,
@@ -764,6 +781,7 @@ def build_scenario_build_prompt(
         boundary_tag_pattern=boundary_tag.get("suppress_pattern", ""),
         scenario_schema=SCENARIO_JSON_SCHEMA,
     )
+    prompt += f"\n\n{deck_cfg.prompt_section(rc)}"
     if match_setup_config:
         prompt += (
             "\n\n# 对局前置条件（已配置，出牌片段默认此前置已完成）\n"
@@ -781,9 +799,18 @@ def build_scenario_build_messages(
     card_type_examples: str = "",
     user_hint: str = "",
     match_setup_config: dict | None = None,
+    deck_config: dict | None = None,
+    role_count: int = 3,
 ) -> tuple[str, str]:
     system = build_scenario_build_prompt(
-        rules_text, test_case, boundary_tag, card_type_examples, user_hint, match_setup_config
+        rules_text,
+        test_case,
+        boundary_tag,
+        card_type_examples,
+        user_hint,
+        match_setup_config,
+        deck_config,
+        role_count,
     )
     user = SCENARIO_BUILD_USER_TEMPLATE.format(
         boundary_tag_label=boundary_tag.get("label", ""),

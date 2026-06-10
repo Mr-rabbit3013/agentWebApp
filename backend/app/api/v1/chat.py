@@ -364,6 +364,15 @@ async def generate_test_scenario(
         })
 
     llm_svc, _ = await _prepare_llm(db, payload.app_id)
+    app = await AppIdService(db).get_by_id(payload.app_id)
+    app_deck_context = None
+    if app:
+        from app.schemas.deck_config import deck_config_from_app
+
+        app_deck_context = {
+            "deck_config": deck_config_from_app(app).model_dump(),
+            "role_count": int(app.role_count or 3),
+        }
     rule_svc = GameRuleService(db)
     rules = await rule_svc.list_by_app(payload.app_id)
     rules_text_parts: list[str] = []
@@ -383,6 +392,7 @@ async def generate_test_scenario(
                     test_cases_payload,
                     payload.hint or "",
                     payload.match_setup_config,
+                    app_deck_context,
                 )
                 for label, token in gen:
                     loop.call_soon_threadsafe(q.put_nowait, (label, token))

@@ -318,16 +318,25 @@ class LLMService:
         sys_p, usr_p = build_match_setup_messages(rules_text, cfg, user_hint)
         return self._invoke_sync(sys_p, usr_p)
 
+    def _deck_prompt_kwargs(self, app_deck_context: dict | None) -> dict:
+        ctx = app_deck_context or {}
+        return {
+            "deck_config": ctx.get("deck_config") or ctx,
+            "role_count": int(ctx.get("role_count") or 3),
+        }
+
     def _plan_boundary_tags(
         self,
         rules_text: str,
         test_case: dict,
         card_type_examples: str = "",
         user_hint: str = "",
+        app_deck_context: dict | None = None,
     ) -> list[dict]:
         """阶段一（串联）：Planner 拆解边界标签列表。"""
+        dk = self._deck_prompt_kwargs(app_deck_context)
         sys_p, usr_p = build_scenario_planner_messages(
-            rules_text, test_case, card_type_examples, user_hint
+            rules_text, test_case, card_type_examples, user_hint, **dk
         )
         raw = self._invoke_sync(sys_p, usr_p)
         try:
@@ -346,9 +355,11 @@ class LLMService:
         card_type_examples: str = "",
         user_hint: str = "",
         match_setup_config: dict | None = None,
+        app_deck_context: dict | None = None,
     ) -> Generator[tuple[str, str], None, None]:
         """单用例：Planner 串联 + 首条边界场景流式（兼容旧接口）。"""
         setup_cfg = self._dump_match_setup_config(match_setup_config)
+        dk = self._deck_prompt_kwargs(app_deck_context)
         if setup_cfg:
             try:
                 setup_raw = self.generate_match_setup(rules_text, setup_cfg, user_hint)
@@ -356,7 +367,9 @@ class LLMService:
             except Exception as exc:
                 yield ("error", f"[match_setup] {exc}")
 
-        tags = self._plan_boundary_tags(rules_text, test_case, card_type_examples, user_hint)
+        tags = self._plan_boundary_tags(
+            rules_text, test_case, card_type_examples, user_hint, app_deck_context
+        )
         yield ("planner", json.dumps({"tags": tags}, ensure_ascii=False))
         if not tags:
             yield ("error", "Planner 未产出边界标签")
@@ -364,7 +377,7 @@ class LLMService:
             return
         first = tags[0]
         sys_p, usr_p = build_scenario_build_messages(
-            rules_text, test_case, first, card_type_examples, user_hint, setup_cfg
+            rules_text, test_case, first, card_type_examples, user_hint, setup_cfg, **dk
         )
         q: queue.Queue = queue.Queue()
         with ThreadPoolExecutor(max_workers=1) as executor:
@@ -390,9 +403,11 @@ class LLMService:
         card_type_examples: str = "",
         user_hint: str = "",
         match_setup_config: dict | None = None,
+        app_deck_context: dict | None = None,
     ) -> Generator[tuple[str, str], None, None]:
         """单用例：Planner 串联 + 各边界标签场景并发生成。label: tag_id / planner / done / error"""
         setup_cfg = self._dump_match_setup_config(match_setup_config)
+        dk = self._deck_prompt_kwargs(app_deck_context)
         if setup_cfg:
             try:
                 setup_raw = self.generate_match_setup(rules_text, setup_cfg, user_hint)
@@ -400,7 +415,9 @@ class LLMService:
             except Exception as exc:
                 yield ("error", f"[match_setup] {exc}")
 
-        tags = self._plan_boundary_tags(rules_text, test_case, card_type_examples, user_hint)
+        tags = self._plan_boundary_tags(
+            rules_text, test_case, card_type_examples, user_hint, app_deck_context
+        )
         yield ("planner", json.dumps({"tags": tags}, ensure_ascii=False))
         if not tags:
             yield ("error", "Planner 未产出边界标签")
@@ -412,7 +429,7 @@ class LLMService:
         for tag in tags:
             tag_id = str(tag.get("tag_id") or tag.get("label") or "tag")
             sys_p, usr_p = build_scenario_build_messages(
-                rules_text, test_case, tag, card_type_examples, user_hint, setup_cfg
+                rules_text, test_case, tag, card_type_examples, user_hint, setup_cfg, **dk
             )
             tasks.append((sys_p, usr_p, tag_id))
 
@@ -448,6 +465,7 @@ class LLMService:
         test_cases: list[dict],
         user_hint: str = "",
         match_setup_config: dict | None = None,
+        app_deck_context: dict | None = None,
     ) -> Generator[tuple[str, str], None, None]:
         """
         多测试用例场景生成：
@@ -456,6 +474,7 @@ class LLMService:
         label: planner:{case_id} | meta_total | {case_id}:{tag_id} | progress | done | error
         """
         setup_cfg = self._dump_match_setup_config(match_setup_config)
+        dk = self._deck_prompt_kwargs(app_deck_context)
         if setup_cfg:
             try:
                 setup_raw = self.generate_match_setup(rules_text, setup_cfg, user_hint)
@@ -477,7 +496,9 @@ class LLMService:
                 "tags": tc.get("tags") or [],
             }
             try:
-                tags = self._plan_boundary_tags(rules_text, tc_payload, examples, user_hint)
+                tags = self._plan_boundary_tags(
+                    rules_text, tc_payload, examples, user_hint, app_deck_context
+                )
             except Exception as exc:
                 tags = fallback_boundary_tags(tc_payload)
                 yield ("error", f"[planner:{cid}] {exc}")
@@ -490,7 +511,7 @@ class LLMService:
             for tag in tags:
                 tag_id = str(tag.get("tag_id") or tag.get("label") or "tag")
                 sys_p, usr_p = build_scenario_build_messages(
-                    rules_text, tc_payload, tag, examples, user_hint, setup_cfg
+                    rules_text, tc_payload, tag, examples, user_hint, setup_cfg, **dk
                 )
                 build_tasks.append((sys_p, usr_p, f"{cid}:{tag_id}"))
 

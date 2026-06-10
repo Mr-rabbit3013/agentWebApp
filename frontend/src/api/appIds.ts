@@ -20,12 +20,19 @@ export interface AppMatchSetup {
   generated_at?: string
 }
 
+export interface AppDeckConfig {
+  deck_count: 1 | 2
+  hand_size: number
+  bottom_size: number
+}
+
 export interface AppIdRule {
   id: string
   app_id: string
   name: string
   description?: string
   role_count: number
+  deck_config?: AppDeckConfig
   test_rules: string[]
   match_setup?: AppMatchSetup | null
   created_at: string

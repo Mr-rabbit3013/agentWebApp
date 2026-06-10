@@ -35,6 +35,12 @@ async def _ensure_schema_columns():
             pass
         try:
             await conn.execute(
+                text("ALTER TABLE app_ids ADD COLUMN deck_config JSON")
+            )
+        except Exception:
+            pass
+        try:
+            await conn.execute(
                 text("ALTER TABLE app_ids ADD COLUMN role_count INTEGER NOT NULL DEFAULT 3")
             )
         except Exception:

@@ -144,10 +144,21 @@ const form = reactive({
   name: '',
   description: '',
   role_count: 3,
+  deck_count: 1 as 1 | 2,
+  hand_size: 17,
+  bottom_size: 3,
   test_rules: [] as string[],
   generate_match_setup: true,
   match_setup: emptyMatchSetup(),
 })
+
+function deckConfigPayload() {
+  return {
+    deck_count: form.deck_count,
+    hand_size: form.hand_size,
+    bottom_size: form.bottom_size,
+  }
+}
 
 const formRules: FormRules = {
   app_id: [{ required: true, message: '请输入 AppID', trigger: 'blur' }],
@@ -172,6 +183,9 @@ function openCreate() {
   form.name = ''
   form.description = ''
   form.role_count = 3
+  form.deck_count = 1
+  form.hand_size = 17
+  form.bottom_size = 3
   form.test_rules = []
   form.generate_match_setup = true
   applyMatchSetupFromRow(null)
@@ -186,6 +200,9 @@ function openEdit(row: AppIdRule) {
   form.name = row.name
   form.description = row.description || ''
   form.role_count = row.role_count ?? 3
+  form.deck_count = row.deck_config?.deck_count ?? 1
+  form.hand_size = row.deck_config?.hand_size ?? 17
+  form.bottom_size = row.deck_config?.bottom_size ?? 3
   form.test_rules = row.test_rules || []
   form.generate_match_setup = false
   applyMatchSetupFromRow(row.match_setup)
@@ -231,6 +248,7 @@ async function handleSubmit() {
         name: form.name,
         description: form.description,
         role_count: form.role_count,
+        deck_config: deckConfigPayload(),
         test_rules: form.test_rules,
         match_setup: form.match_setup,
       })
@@ -241,6 +259,7 @@ async function handleSubmit() {
         name: form.name,
         description: form.description,
         role_count: form.role_count,
+        deck_config: deckConfigPayload(),
         test_rules: form.test_rules,
         generate_match_setup: autoGenerate,
         match_setup: hasMatchSetup.value ? form.match_setup : undefined,
@@ -445,6 +464,24 @@ onMounted(() => {
         <el-input-number v-model="form.role_count" :min="2" :max="9" :step="1" />
         <div class="select-hint">
           测试房间机器人数量；角色编号为 0 ~ {{ form.role_count - 1 }}（如斗地主填 3，双扣填 4）
+        </div>
+      </el-form-item>
+
+      <el-form-item label="发牌配置">
+        <div class="deck-config-row">
+          <span class="deck-config-label">牌副</span>
+          <el-radio-group v-model="form.deck_count">
+            <el-radio-button :value="1">一副 (54)</el-radio-button>
+            <el-radio-button :value="2">两副 (108)</el-radio-button>
+          </el-radio-group>
+          <span class="deck-config-label">每人</span>
+          <el-input-number v-model="form.hand_size" :min="1" :max="54" />
+          <span class="deck-config-label">张 · 底牌</span>
+          <el-input-number v-model="form.bottom_size" :min="0" :max="20" />
+          <span class="deck-config-label">张</span>
+        </div>
+        <div class="select-hint">
+          斗地主默认 1 副、3 人各 17 张 + 底牌 3 张；场景 init_hands 只写必要牌，Mock 组牌时自动补满
         </div>
       </el-form-item>
 
@@ -829,6 +866,18 @@ onMounted(() => {
   margin-top: 4px;
   font-size: 12px;
   color: #94a3b8;
+}
+
+.deck-config-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.deck-config-label {
+  font-size: 13px;
+  color: #64748b;
 }
 
 .match-setup-panel {

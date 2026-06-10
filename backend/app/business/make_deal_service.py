@@ -8,6 +8,7 @@ import httpx
 
 from app.business.card_library_deal import build_full_deal_from_scenario
 from app.core.config import settings
+from app.schemas.deck_config import AppDeckConfig, normalize_deck_config
 
 
 def build_make_deal_payload_from_scenario(
@@ -18,11 +19,13 @@ def build_make_deal_payload_from_scenario(
     razz_value: int | None = None,
     banker: int | None = None,
     room_id: int | None = None,
+    deck_config: dict[str, Any] | AppDeckConfig | None = None,
+    role_count: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """
     从场景 JSON 生成造牌 payload。
 
-    逻辑：保留 init_hands 必要牌 → 从牌库捞未出过的牌型 → 各角色补满 17 张 + 底牌 3 张。
+    逻辑：保留 init_hands 必要牌 → 从牌库捞未出过的牌型 → 各角色补满手牌 + 底牌。
     """
     payload, meta = build_full_deal_from_scenario(
         scenario_json,
@@ -31,6 +34,8 @@ def build_make_deal_payload_from_scenario(
         razz_value=razz_value if razz_value is not None else settings.make_deal_razz_value,
         banker=banker if banker is not None else settings.make_deal_banker,
         room_id=room_id if room_id is not None else settings.make_deal_room_id,
+        deck_config=normalize_deck_config(deck_config) if deck_config else None,
+        role_count=role_count,
     )
     return payload, meta
 

@@ -2,18 +2,66 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from app.core.automation_enums import (
+    MAKE_DEAL_DECK_SIZE,
     MAKE_DEAL_RANK_OFFSET,
     MAKE_DEAL_SUIT_BASE,
     card_enums_to_make_deal_ids,
 )
+from app.schemas.deck_config import AppDeckConfig, normalize_deck_config
 from app.services.card_type_service import card_type_service
 
-HAND_SIZE = 17
-BOTTOM_SIZE = 3
-FULL_DECK_IDS = list(range(54))
+# 斗地主默认（单副 3×17+3=54）
+DEFAULT_HAND_SIZE = 17
+DEFAULT_BOTTOM_SIZE = 3
+DEFAULT_ROLE_COUNT = 3
+
+SUIT_DISPLAY: dict[str, str] = {"D": "♦", "C": "♣", "H": "♥", "S": "♠"}
+
+
+@dataclass(frozen=True)
+class DealBuildParams:
+    deck_config: AppDeckConfig
+    role_count: int = DEFAULT_ROLE_COUNT
+
+    @property
+    def deck_count(self) -> int:
+        return self.deck_config.deck_count
+
+    @property
+    def hand_size(self) -> int:
+        return self.deck_config.hand_size
+
+    @property
+    def bottom_size(self) -> int:
+        return self.deck_config.bottom_size
+
+    @property
+    def total_cards(self) -> int:
+        return self.deck_config.total_cards
+
+    @property
+    def full_deck_ids(self) -> list[int]:
+        return list(range(self.total_cards))
+
+    @property
+    def role_keys(self) -> list[str]:
+        n = max(2, min(9, self.role_count))
+        return [str(i) for i in range(n)]
+
+
+def resolve_deal_params(
+    *,
+    deck_config: dict[str, Any] | AppDeckConfig | None = None,
+    role_count: int | None = None,
+) -> DealBuildParams:
+    cfg = normalize_deck_config(deck_config if isinstance(deck_config, (dict, AppDeckConfig)) else None)
+    rc = max(2, min(9, int(role_count or DEFAULT_ROLE_COUNT)))
+    cfg.validate_for_roles(rc)
+    return DealBuildParams(deck_config=cfg, role_count=rc)
 
 RANK_TOKEN_ALIASES: dict[str, str] = {
     "10": "X",
@@ -35,17 +83,80 @@ def _normalize_rank_token(token: str) -> str:
     raise ValueError(f"无法识别的牌面 token: {token!r}")
 
 
-def _rank_to_deck_ids(rank: str) -> list[int]:
-    if rank == "BL":
-        return [52]
-    if rank == "RB":
-        return [53]
-    offset = MAKE_DEAL_RANK_OFFSET[rank]
-    return [MAKE_DEAL_SUIT_BASE[suit] + offset for suit in ("D", "C", "H", "S")]
+def _rank_to_deck_ids(rank: str, deck_count: int = 1) -> list[int]:
+    ids: list[int] = []
+    for deck_idx in range(max(1, deck_count)):
+        offset_add = deck_idx * MAKE_DEAL_DECK_SIZE
+        if rank == "BL":
+            ids.append(52 + offset_add)
+            continue
+        if rank == "RB":
+            ids.append(53 + offset_add)
+            continue
+        rank_offset = MAKE_DEAL_RANK_OFFSET[rank]
+        for suit in ("D", "C", "H", "S"):
+            ids.append(MAKE_DEAL_SUIT_BASE[suit] + rank_offset + offset_add)
+    return ids
 
 
-def expand_library_cards_to_deal_ids(cards_str: str, used: set[int]) -> list[int]:
-    """将牌库 cards 字段（如 3,3 / 3,3,3_4 / L,B）展开为不重复的造牌 ID。"""
+def _deal_id_to_rank(card_id: int) -> str | None:
+    """造牌 ID → 点数字符（含 BL/RB）。"""
+    cid = card_id % MAKE_DEAL_DECK_SIZE if card_id >= MAKE_DEAL_DECK_SIZE else card_id
+    if cid == 52:
+        return "BL"
+    if cid == 53:
+        return "RB"
+    for rank, offset in MAKE_DEAL_RANK_OFFSET.items():
+        for base in MAKE_DEAL_SUIT_BASE.values():
+            if base + offset == cid:
+                return rank
+    return None
+
+
+def _count_ranks_in_deal_ids(ids: list[int]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for cid in ids:
+        rank = _deal_id_to_rank(cid)
+        if rank:
+            counts[rank] = counts.get(rank, 0) + 1
+    return counts
+
+
+def make_deal_id_to_label(card_id: int) -> str:
+    """造牌 ID → 可读牌面（含花色与副数）。"""
+    deck_no = card_id // MAKE_DEAL_DECK_SIZE + 1 if card_id >= MAKE_DEAL_DECK_SIZE else 1
+    cid = card_id % MAKE_DEAL_DECK_SIZE
+    if cid == 52:
+        base = "小王"
+    elif cid == 53:
+        base = "大王"
+    else:
+        rank_char = "?"
+        suit_char = "?"
+        for rank, offset in MAKE_DEAL_RANK_OFFSET.items():
+            for suit, base_id in MAKE_DEAL_SUIT_BASE.items():
+                if base_id + offset == cid:
+                    rank_char = rank if rank != "X" else "10"
+                    suit_char = SUIT_DISPLAY.get(suit, suit)
+                    break
+        base = f"{suit_char}{rank_char}"
+    if deck_no > 1:
+        return f"{base}[副{deck_no}]"
+    return base
+
+
+def expand_library_cards_to_deal_ids(
+    cards_str: str,
+    used: set[int],
+    *,
+    existing_hand_ids: list[int] | None = None,
+    deck_count: int = 1,
+) -> list[int]:
+    """
+    将牌库 cards 字段（如 3,3 / 3,3,3_4 / L,B）展开为不重复的造牌 ID。
+
+    existing_hand_ids：该角色 init_hands 等已有牌，可计入牌库组合需求（避免重复再要一张 4）。
+    """
     if not cards_str or not str(cards_str).strip():
         return []
 
@@ -55,21 +166,34 @@ def expand_library_cards_to_deal_ids(cards_str: str, used: set[int]) -> list[int
 
     result: list[int] = []
     rank_usage: dict[str, int] = {}
+    existing_counts = _count_ranks_in_deal_ids(existing_hand_ids or [])
+
+    def _rank_allocated_count(rank: str) -> int:
+        n = existing_counts.get(rank, 0)
+        for cid in result:
+            if _deal_id_to_rank(cid) == rank:
+                n += 1
+        return n
 
     for token in tokens:
         rank = _normalize_rank_token(token)
-        pool = _rank_to_deck_ids(rank)
         idx = rank_usage.get(rank, 0)
+        if _rank_allocated_count(rank) > idx:
+            rank_usage[rank] = idx + 1
+            continue
+
+        pool = _rank_to_deck_ids(rank, deck_count)
         if idx >= len(pool):
             raise ValueError(f"牌库组合 {cards_str!r} 在已用牌约束下无法展开（{rank} 已用尽）")
         chosen: int | None = None
+        occupied = used | set(result) | set(existing_hand_ids or [])
         for cid in pool[idx:]:
-            if cid not in used and cid not in result:
+            if cid not in occupied:
                 chosen = cid
                 break
         if chosen is None:
             for cid in pool:
-                if cid not in used and cid not in result:
+                if cid not in occupied:
                     chosen = cid
                     break
         if chosen is None:
@@ -101,9 +225,9 @@ def _infer_card_type_for_role(scenario_json: dict[str, Any], role: str) -> tuple
     return "single", 0
 
 
-def _fill_to_size(hand: list[int], size: int, used: set[int]) -> list[int]:
+def _fill_to_size(hand: list[int], size: int, used: set[int], full_deck_ids: list[int]) -> list[int]:
     out = list(dict.fromkeys(hand))
-    for cid in FULL_DECK_IDS:
+    for cid in full_deck_ids:
         if len(out) >= size:
             break
         if cid not in used and cid not in out:
@@ -113,24 +237,25 @@ def _fill_to_size(hand: list[int], size: int, used: set[int]) -> list[int]:
     return out[:size]
 
 
-def _rebuild_total(all_ids: list[int]) -> str:
-    if len(set(all_ids)) != 54:
-        raise ValueError(f"整副牌须为 54 张不重复，当前 {len(set(all_ids))} 张")
-    # 与 test_start 模板顺序对齐的默认 Total 顺序
-    template_total = (
-        "1|9|18|14|22|31|27|35|44|2|10|6|15|23|32|28|36|45|3|24|7|16|37|33|29|50|20|"
-        "4|25|8|17|38|21|30|51|34|5|40|48|11|39|26|12|19|41|49|42|47|46|0|43|13|52|53"
-    )
-    template_order = [int(x) for x in template_total.split("|")]
-    target = set(all_ids)
-    remaining = list(all_ids)
-    result: list[int] = []
-    for tid in template_order:
-        if tid in target and tid in remaining:
-            result.append(tid)
-            remaining.remove(tid)
-    result.extend(remaining)
-    return "|".join(str(i) for i in result)
+def _rebuild_total(all_ids: list[int], total_expected: int) -> str:
+    if len(set(all_ids)) != total_expected:
+        raise ValueError(f"整副牌须为 {total_expected} 张不重复，当前 {len(set(all_ids))} 张")
+    if total_expected == 54:
+        template_total = (
+            "1|9|18|14|22|31|27|35|44|2|10|6|15|23|32|28|36|45|3|24|7|16|37|33|29|50|20|"
+            "4|25|8|17|38|21|30|51|34|5|40|48|11|39|26|12|19|41|49|42|47|46|0|43|13|52|53"
+        )
+        template_order = [int(x) for x in template_total.split("|")]
+        target = set(all_ids)
+        remaining = list(all_ids)
+        result: list[int] = []
+        for tid in template_order:
+            if tid in target and tid in remaining:
+                result.append(tid)
+                remaining.remove(tid)
+        result.extend(remaining)
+        return "|".join(str(i) for i in result)
+    return "|".join(str(i) for i in sorted(set(all_ids)))
 
 
 def build_full_deal_from_scenario(
@@ -141,13 +266,16 @@ def build_full_deal_from_scenario(
     razz_value: int = 12,
     banker: int = 1,
     room_id: int = 10801,
+    deck_config: dict[str, Any] | AppDeckConfig | None = None,
+    role_count: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """
-    从场景必要牌 + 牌库未出过牌型，为各角色补满 17 张并生成造牌 payload。
+    从场景必要牌 + 牌库未出过牌型，为各角色补满手牌并生成造牌 payload。
 
     :param played_item_ids: 已出过的 (card_type, item_id) 集合
     :return: (payload, meta) meta 含各角色选用的牌库条目
     """
+    params = resolve_deal_params(deck_config=deck_config, role_count=role_count)
     backend = scenario_json.get("backend_payload") or {}
     init_hands = backend.get("init_hands") or (scenario_json.get("table_state") or {}).get("hands") or {}
     if not isinstance(init_hands, dict):
@@ -155,21 +283,40 @@ def build_full_deal_from_scenario(
 
     used_ids: set[int] = set()
     chair_pipes: dict[str, str] = {}
-    fill_meta: dict[str, Any] = {"roles": {}, "picked_items": []}
+    fill_meta: dict[str, Any] = {
+        "roles": {},
+        "picked_items": [],
+        "deck_config": params.deck_config.model_dump(),
+        "role_count": params.role_count,
+    }
 
-    for role in ("0", "1", "2"):
+    role_required: dict[str, tuple[list[str], list[int]]] = {}
+    for role in params.role_keys:
         required_enums = [str(c) for c in (init_hands.get(role) or init_hands.get(f"Chair{role}") or [])]
         required_ids = card_enums_to_make_deal_ids(required_enums) if required_enums else []
+        role_required[role] = (required_enums, required_ids)
+
+    for role in params.role_keys:
+        required_enums, required_ids = role_required[role]
         for cid in required_ids:
             if cid in used_ids:
                 raise ValueError(f"机器人 {role} 必要牌与其他角色重复: {cid}")
         used_ids.update(required_ids)
 
+    for role in params.role_keys:
+        required_enums, required_ids = role_required[role]
+
         card_type, minor_size = _infer_card_type_for_role(scenario_json, role)
-        library_item = _pick_unplayed_item(card_type, minor_size, played_item_ids)
-        combo_ids: list[int] = []
+        library_item, combo_ids = _pick_expandable_library_item(
+            card_type,
+            minor_size,
+            played_item_ids,
+            used_ids,
+            required_ids,
+            skip_ids={x["item_id"] for x in fill_meta["picked_items"] if x.get("item_id") is not None},
+            deck_count=params.deck_count,
+        )
         if library_item:
-            combo_ids = expand_library_cards_to_deal_ids(library_item.get("cards", ""), used_ids)
             for cid in combo_ids:
                 if cid in used_ids:
                     raise ValueError(f"牌库条目 id={library_item.get('id')} 与已分配牌冲突")
@@ -185,7 +332,7 @@ def build_full_deal_from_scenario(
             )
 
         hand_ids = list(dict.fromkeys(required_ids + [c for c in combo_ids if c not in required_ids]))
-        hand_ids = _fill_to_size(hand_ids, HAND_SIZE, used_ids)
+        hand_ids = _fill_to_size(hand_ids, params.hand_size, used_ids, params.full_deck_ids)
         used_ids.update(hand_ids)
         chair_pipes[f"Chair{role}"] = "|".join(str(i) for i in hand_ids)
 
@@ -201,12 +348,19 @@ def build_full_deal_from_scenario(
     bottom_ids: list[int] = []
     if isinstance(bottom_enums, list) and bottom_enums:
         bottom_ids = card_enums_to_make_deal_ids(bottom_enums)
-    else:
-        bottom_item = _pick_unplayed_item("single", 0, played_item_ids, skip_ids={
-            x["item_id"] for x in fill_meta["picked_items"] if x.get("item_id") is not None
-        })
+    elif params.bottom_size > 0:
+        bottom_item, bottom_combo = _pick_expandable_library_item(
+            "single",
+            0,
+            played_item_ids,
+            used_ids,
+            bottom_ids,
+            skip_ids={x["item_id"] for x in fill_meta["picked_items"] if x.get("item_id") is not None},
+            deck_count=params.deck_count,
+        )
         if bottom_item:
-            bottom_ids = expand_library_cards_to_deal_ids(bottom_item.get("cards", ""), used_ids)
+            bottom_ids = list(dict.fromkeys(bottom_ids + bottom_combo))
+            used_ids.update(bottom_combo)
             fill_meta["picked_items"].append(
                 {
                     "role": "bottom",
@@ -217,18 +371,19 @@ def build_full_deal_from_scenario(
                 }
             )
 
-    bottom_ids = _fill_to_size(bottom_ids, BOTTOM_SIZE, used_ids)
-    used_ids.update(bottom_ids)
+    if params.bottom_size > 0:
+        bottom_ids = _fill_to_size(bottom_ids, params.bottom_size, used_ids, params.full_deck_ids)
+        used_ids.update(bottom_ids)
 
     all_ids: list[int] = []
-    for role in ("0", "1", "2"):
+    for role in params.role_keys:
         all_ids.extend(int(x) for x in chair_pipes[f"Chair{role}"].split("|") if x)
     all_ids.extend(bottom_ids)
 
     payload: dict[str, Any] = {
         **chair_pipes,
         "Bottom": "|".join(str(i) for i in bottom_ids),
-        "Total": _rebuild_total(all_ids),
+        "Total": _rebuild_total(all_ids, params.total_cards),
         "RazzValue": backend.get("RazzValue", razz_value),
         "Banker": backend.get("Banker", banker),
         "roomId": room_id,
@@ -236,12 +391,17 @@ def build_full_deal_from_scenario(
     return payload, fill_meta
 
 
-def _pick_unplayed_item(
+def _pick_expandable_library_item(
     card_type: str,
     minor_size: int,
     played: set[tuple[str, int]],
+    used: set[int],
+    existing_hand_ids: list[int],
     skip_ids: set[int] | None = None,
-) -> dict[str, Any] | None:
+    *,
+    deck_count: int = 1,
+) -> tuple[dict[str, Any] | None, list[int]]:
+    """选取首个可展开且不与 used 冲突的未出牌库条目；冲突时尝试下一条。"""
     items = card_type_service.list_items_by_type(card_type, minor_size=minor_size)
     skip_ids = skip_ids or set()
     for item in items:
@@ -250,5 +410,14 @@ def _pick_unplayed_item(
             continue
         if iid in skip_ids:
             continue
-        return item
-    return None
+        try:
+            combo_ids = expand_library_cards_to_deal_ids(
+                item.get("cards", ""),
+                used,
+                existing_hand_ids=existing_hand_ids,
+                deck_count=deck_count,
+            )
+        except ValueError:
+            continue
+        return item, combo_ids
+    return None, []

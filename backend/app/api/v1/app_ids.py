@@ -8,6 +8,7 @@ from sqlalchemy.orm import selectinload
 from app.core.database import get_db
 from app.models import AppIdModel, GameRuleModel
 from app.schemas.app_ids import AppIdRule, AppIdRuleCreate, AppIdRuleUpdate, AppMatchSetup
+from app.schemas.deck_config import AppDeckConfig, normalize_deck_config
 from app.services.app_id_service import AppIdService
 from app.services.match_setup_service import MatchSetupService
 
@@ -24,6 +25,11 @@ def _match_setup_from_model(obj) -> Optional[AppMatchSetup]:
         return None
 
 
+def _deck_config_from_model(obj) -> AppDeckConfig:
+    raw = getattr(obj, "deck_config", None)
+    return normalize_deck_config(raw if isinstance(raw, dict) else None)
+
+
 def _to_schema(obj) -> AppIdRule:
     rules = [r.rule_name for r in (obj.game_rules or [])]
     return AppIdRule(
@@ -32,6 +38,7 @@ def _to_schema(obj) -> AppIdRule:
         name=obj.name,
         description=obj.description or "",
         role_count=getattr(obj, "role_count", None) or 3,
+        deck_config=_deck_config_from_model(obj),
         test_rules=rules,
         match_setup=_match_setup_from_model(obj),
         created_at=obj.created_at.strftime("%Y-%m-%d %H:%M") if obj.created_at else "",
@@ -39,7 +46,7 @@ def _to_schema(obj) -> AppIdRule:
 
 
 def _filter_db_fields(data: dict) -> dict:
-    allowed = {"app_id", "name", "description", "role_count", "match_setup"}
+    allowed = {"app_id", "name", "description", "role_count", "deck_config", "match_setup"}
     out: dict = {}
     for k, v in data.items():
         if k not in allowed:
@@ -49,6 +56,11 @@ def _filter_db_fields(data: dict) -> dict:
                 out[k] = v.model_dump()
             elif isinstance(v, dict):
                 out[k] = v
+        elif k == "deck_config" and v is not None:
+            if isinstance(v, AppDeckConfig):
+                out[k] = v.model_dump()
+            elif isinstance(v, dict):
+                out[k] = normalize_deck_config(v).model_dump()
         else:
             out[k] = v
     return out

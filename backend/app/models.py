@@ -26,6 +26,7 @@ class AppIdModel(Base):
     name = Column(String(128), nullable=False, comment="应用名称")
     description = Column(Text, default="", comment="描述")
     role_count = Column(Integer, nullable=False, default=3, comment="房间机器人角色数量（编号 0..N-1）")
+    deck_config = Column(JSON, nullable=True, default=None, comment="发牌配置：deck_count/hand_size/bottom_size")
     match_setup = Column(JSON, nullable=True, default=None, comment="进局初始化：主角/配角动作序列")
     created_at = Column(DateTime, default=_utcnow, comment="创建时间")
     updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow, comment="更新时间")
