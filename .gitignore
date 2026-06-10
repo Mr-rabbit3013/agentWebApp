@@ -4,3 +4,4 @@ dist/
 *.local
 /backend/test/output/
  /.idea/
+ .idea/
