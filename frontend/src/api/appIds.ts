@@ -1,5 +1,8 @@
 import http from './http'
 
+/** LLM 生成类接口耗时较长（双次调用），与后端 llm_request_timeout 对齐 */
+const LLM_HTTP_TIMEOUT_MS = 900_000
+
 export interface MatchSetupActionItem {
   step: number
   command: string
@@ -22,6 +25,7 @@ export interface AppIdRule {
   app_id: string
   name: string
   description?: string
+  role_count: number
   test_rules: string[]
   match_setup?: AppMatchSetup | null
   created_at: string
@@ -40,11 +44,11 @@ export function fetchAppIdRules() {
 }
 
 export function createAppIdRule(data: AppIdRuleCreatePayload) {
-  return http.post<AppIdRule>('/app-ids', data)
+  return http.post<AppIdRule>('/app-ids', data, { timeout: LLM_HTTP_TIMEOUT_MS })
 }
 
 export function updateAppIdRule(id: string, data: AppIdRuleUpdatePayload) {
-  return http.put<AppIdRule>(`/app-ids/${id}`, data)
+  return http.put<AppIdRule>(`/app-ids/${id}`, data, { timeout: LLM_HTTP_TIMEOUT_MS })
 }
 
 export function deleteAppIdRule(id: string) {
@@ -54,6 +58,7 @@ export function deleteAppIdRule(id: string) {
 export function regenerateAppMatchSetup(id: string, hint = '') {
   return http.post<AppIdRule>(`/app-ids/${id}/generate-match-setup`, null, {
     params: hint ? { hint } : undefined,
+    timeout: LLM_HTTP_TIMEOUT_MS,
   })
 }
 

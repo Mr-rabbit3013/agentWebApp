@@ -1,7 +1,13 @@
 """
 RPA / 自动化测试用 UI 按钮与牌面枚举（与客户端一致）。
 场景 JSON 中 cards 必须为 Card_* 字符串数组；机器人操作为 Btn_*。
+
+造牌服务（POST /api/makedeal/start）使用 0–107 内部牌号，见 CARD_MAKE_DEAL_* 与转化函数。
 """
+
+from __future__ import annotations
+
+from typing import Literal, Sequence
 
 # ---- 按钮类 ----
 BTN_ENUMS: dict[str, str] = {
@@ -54,6 +60,182 @@ CARD_ENUMS: dict[str, str] = {
     "Card_BL": "小王",
     "Card_RB": "大王",
 }
+
+# ---- 造牌服务内部牌号（两副牌 0–107）----
+# 与发牌配置表一致：♦0–12 ♣13–25 ♥26–38 ♠39–51 小王52 大王53；第二副 +54。
+# 场景 Card_* 约定：Card_R*=红(♥) 第一副，Card_B*=黑(♣) 第一副；第二副在 ID 上 +54。
+MAKE_DEAL_DECK_SIZE = 54
+MAKE_DEAL_TWO_DECK_MAX_ID = 107
+MAKE_DEAL_DECK2_OFFSET = 54
+
+# 四花色 × 点数 → 第一副牌起始 ID（♦2=0 … ♠A=51）
+MAKE_DEAL_SUIT_BASE: dict[str, int] = {
+    "D": 0,   # ♦ 方块
+    "C": 13,  # ♣ 梅花
+    "H": 26,  # ♥ 红桃
+    "S": 39,  # ♠ 黑桃
+}
+
+# Card_R / Card_B 前缀 → 花色（场景枚举与造牌 ID 的绑定）
+MAKE_DEAL_COLOR_SUIT: dict[str, str] = {
+    "R": "H",  # 红 → ♥
+    "B": "C",  # 黑 → ♣
+}
+
+# 点数字符 → 花色内偏移（2=0 … A=12）
+MAKE_DEAL_RANK_OFFSET: dict[str, int] = {
+    "2": 0,
+    "3": 1,
+    "4": 2,
+    "5": 3,
+    "6": 4,
+    "7": 5,
+    "8": 6,
+    "9": 7,
+    "X": 8,  # 10
+    "J": 9,
+    "Q": 10,
+    "K": 11,
+    "A": 12,
+}
+
+# 业务 index 行（2→1 … 大王→15）
+MAKE_DEAL_RANK_INDEX: dict[str, int] = {
+    "2": 1,
+    "3": 2,
+    "4": 3,
+    "5": 4,
+    "6": 5,
+    "7": 6,
+    "8": 7,
+    "9": 8,
+    "X": 9,
+    "J": 10,
+    "Q": 11,
+    "K": 12,
+    "A": 13,
+    "BL": 14,
+    "RB": 15,
+}
+
+# 特殊 index（级牌/癞子相关）
+MAKE_DEAL_SPECIAL_INDEX: dict[str, int] = {
+    "2": 20,
+    "BL": 21,
+    "RB": 22,
+}
+
+MAKE_DEAL_JOKER_IDS: dict[str, int] = {
+    "Card_BL": 52,
+    "Card_RB": 53,
+}
+
+
+def _parse_card_enum_rank(card_enum: str) -> tuple[str, str] | None:
+    """解析 Card_R5 / Card_BA → (color R|B, rank 2|3|…|A|X|J|Q|K)。"""
+    if not card_enum.startswith("Card_"):
+        return None
+    body = card_enum[5:]
+    if body in ("BL", "RB"):
+        return "", body
+    if len(body) < 2:
+        return None
+    color, rank = body[0], body[1:]
+    if color not in MAKE_DEAL_COLOR_SUIT or rank not in MAKE_DEAL_RANK_OFFSET:
+        return None
+    return color, rank
+
+
+def _make_deal_id_from_parts(color: str, rank: str, deck: int) -> int:
+    suit = MAKE_DEAL_COLOR_SUIT[color]
+    base = MAKE_DEAL_SUIT_BASE[suit] + MAKE_DEAL_RANK_OFFSET[rank]
+    if deck == 2:
+        base += MAKE_DEAL_DECK2_OFFSET
+    return base
+
+
+def build_card_make_deal_id_map(deck: Literal[1, 2] = 1) -> dict[str, int]:
+    """构建 Card_* → 造牌 ID 映射（deck=1 为 0–53，deck=2 为 54–107）。"""
+    mapping: dict[str, int] = {}
+    for card_enum in CARD_ENUMS:
+        mapping[card_enum] = card_enum_to_make_deal_id(card_enum, deck=deck)
+    return mapping
+
+
+# 第一副 / 第二副完整键值对（Card_* → 造牌 ID）
+CARD_MAKE_DEAL_ID_DECK1: dict[str, int] = {}
+CARD_MAKE_DEAL_ID_DECK2: dict[str, int] = {}
+
+
+def card_enum_to_make_deal_id(card_enum: str, deck: Literal[1, 2] = 1) -> int:
+    """
+    将场景 Card_* 枚举转为造牌接口内部牌号。
+
+    :param card_enum: 如 Card_R5、Card_BA、Card_BL
+    :param deck: 1=第一副(0–53)，2=第二副(54–107)
+    :raises ValueError: 未知牌枚举或 deck 非法
+    """
+    if deck not in (1, 2):
+        raise ValueError(f"deck 须为 1 或 2，当前: {deck}")
+
+    key = (card_enum or "").strip()
+    if key in MAKE_DEAL_JOKER_IDS:
+        card_id = MAKE_DEAL_JOKER_IDS[key]
+        return card_id + (MAKE_DEAL_DECK2_OFFSET if deck == 2 else 0)
+
+    parsed = _parse_card_enum_rank(key)
+    if not parsed:
+        raise ValueError(f"无法识别的 Card 枚举: {card_enum!r}")
+
+    color, rank = parsed
+    if not color:
+        raise ValueError(f"大小王请使用 Card_BL / Card_RB，当前: {card_enum!r}")
+
+    return _make_deal_id_from_parts(color, rank, deck)
+
+
+def card_enums_to_make_deal_pipe(
+    cards: Sequence[str],
+    deck: Literal[1, 2] = 1,
+) -> str:
+    """Card_* 列表 → 造牌接口 `|` 分隔字符串，如 \"29|16|42\"。"""
+    if not cards:
+        return ""
+    return "|".join(str(card_enum_to_make_deal_id(c, deck=deck)) for c in cards)
+
+
+def card_enums_to_make_deal_ids(
+    cards: Sequence[str],
+    deck: Literal[1, 2] = 1,
+) -> list[int]:
+    """Card_* 列表 → 造牌 ID 整数列表。"""
+    return [card_enum_to_make_deal_id(c, deck=deck) for c in cards]
+
+
+def init_hands_to_make_deal_chairs(
+    init_hands: dict[str, Sequence[str]],
+    deck: Literal[1, 2] = 1,
+) -> dict[str, str]:
+    """
+    将 backend_payload.init_hands（key 为 \"0\"|\"1\"|\"2\"）转为 Chair0/1/2 造牌字段。
+
+    返回 {\"Chair0\": \"1|14|27|...\", ...}
+    """
+    chair_keys = ("0", "1", "2")
+    out: dict[str, str] = {}
+    for idx, role in enumerate(chair_keys):
+        cards = init_hands.get(role) or init_hands.get(f"Chair{idx}") or []
+        out[f"Chair{idx}"] = card_enums_to_make_deal_pipe(cards, deck=deck)
+    return out
+
+
+def _init_make_deal_maps() -> None:
+    global CARD_MAKE_DEAL_ID_DECK1, CARD_MAKE_DEAL_ID_DECK2
+    CARD_MAKE_DEAL_ID_DECK1 = build_card_make_deal_id_map(deck=1)
+    CARD_MAKE_DEAL_ID_DECK2 = build_card_make_deal_id_map(deck=2)
+
+
+_init_make_deal_maps()
 
 # 旧版简写（3~B）到枚举的参考映射，供提示词说明
 LEGACY_RANK_HINT = """

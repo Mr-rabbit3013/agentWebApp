@@ -53,3 +53,23 @@ class ClientDeviceUnregisterResponse(BaseModel):
         False,
         description="解除注册前是否存在运行中的 robot 连接子进程（True 表示曾拉起过子进程）",
     )
+
+
+class SimulateDeviceRequest(BaseModel):
+    """模拟机器人加入（不建立 WebSocket 连接）"""
+
+    count: int = Field(1, ge=1, le=20, description="模拟加入数量")
+    name_prefix: str = Field("mock-robot", description="device_id 前缀")
+    app_id: str = Field("", description="可选：模拟后立即为指定 App 自动凑组")
+
+
+class SimulateDeviceResponse(BaseModel):
+    message: str
+    devices: list[ClientDeviceOut] = Field(default_factory=list)
+    assigned_count: int = 0
+
+
+class ClearSimulatedDevicesResponse(BaseModel):
+    message: str
+    removed_count: int = 0
+

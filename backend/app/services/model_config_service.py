@@ -10,7 +10,26 @@ class ModelConfigService:
     def __init__(self, db: AsyncSession):
         self.db = db
 
+    async def _list_active(self) -> list[ModelConfigModel]:
+        result = await self.db.execute(
+            select(ModelConfigModel).where(ModelConfigModel.is_active.is_(True))
+        )
+        return list(result.scalars().all())
+
+    async def ensure_single_default(self) -> None:
+        """仅有一条启用配置时，自动设为默认（无需用户手动勾选）。"""
+        active = await self._list_active()
+        if len(active) != 1:
+            return
+        only = active[0]
+        if only.is_default:
+            return
+        await self._clear_default_flag(exclude_id=only.id)
+        only.is_default = True
+        await self.db.commit()
+
     async def list_all(self, keyword: str = "") -> list[ModelConfigModel]:
+        await self.ensure_single_default()
         stmt = select(ModelConfigModel).order_by(
             ModelConfigModel.is_default.desc(),
             ModelConfigModel.created_at.desc(),
@@ -31,6 +50,7 @@ class ModelConfigService:
         return result.scalar_one_or_none()
 
     async def get_default(self) -> Optional[ModelConfigModel]:
+        await self.ensure_single_default()
         result = await self.db.execute(
             select(ModelConfigModel).where(
                 ModelConfigModel.is_default.is_(True),
@@ -51,6 +71,8 @@ class ModelConfigService:
         obj = ModelConfigModel(**data)
         self.db.add(obj)
         await self.db.commit()
+        await self.db.refresh(obj)
+        await self.ensure_single_default()
         await self.db.refresh(obj)
         return obj
 
@@ -73,4 +95,5 @@ class ModelConfigService:
             return False
         await self.db.delete(obj)
         await self.db.commit()
+        await self.ensure_single_default()
         return True

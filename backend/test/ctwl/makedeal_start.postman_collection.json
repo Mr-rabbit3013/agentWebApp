@@ -1,0 +1,202 @@
+{
+  "info": {
+    "_postman_id": "a1b2c3d4-makedeal-start-collection",
+    "name": "发牌配置 API - makedeal/start",
+    "description": "对应 `backend/test/ctwl/test_start.py` 的 5 组用例。\n\n**接口**：`POST {{make_deal_url}}`\n\n**导入后**：\n1. 选中 Collection → Variables，按环境修改 `make_deal_url`（默认 `http://192.168.102.53:5000/api/makedeal/start`）\n2. 或导入 `makedeal_start.postman_environment.json` 并切换 Environment\n3. 用 Collection Runner 可批量跑 5 条用例",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "make_deal_url",
+      "value": "http://192.168.102.53:5000/api/makedeal/start",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "1. 正常场景 - 发牌配置写入成功",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "const json = pm.response.json();",
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "pm.test('success 为 true', () => pm.expect(json.success).to.eql(true));",
+              "pm.test('message 正确', () => pm.expect(json.message).to.eql('发牌配置写入成功'));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"Chair0\": \"1|14|27|2|15|28|3|16|29|4|17|30|5|11|12|49|0\",\n  \"Chair1\": \"18|31|44|6|32|45|7|33|20|8|21|34|48|26|41|47|43\",\n  \"Chair2\": \"9|22|35|10|23|36|24|37|50|25|38|51|40|39|19|42|46\",\n  \"Bottom\": \"13|52|53\",\n  \"Total\": \"1|9|18|14|22|31|27|35|44|2|10|6|15|23|32|28|36|45|3|24|7|16|37|33|29|50|20|4|25|8|17|38|21|30|51|34|5|40|48|11|39|26|12|19|41|49|42|47|46|0|43|13|52|53\",\n  \"RazzValue\": 12,\n  \"Banker\": 1\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": "{{make_deal_url}}",
+        "description": "合规发牌 payload，与 test_start.py `get_valid_deal_payload()` 一致。"
+      },
+      "response": []
+    },
+    {
+      "name": "2. 异常 - 缺少 Chair0",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "const json = pm.response.json();",
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "pm.test('success 为 false', () => pm.expect(json.success).to.eql(false));",
+              "pm.test('提示缺少必填字段', () => pm.expect(String(json.message)).to.include('缺少必填字段'));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"Chair1\": \"18|31|44|6|32|45|7|33|20|8|21|34|48|26|41|47|43\",\n  \"Chair2\": \"9|22|35|10|23|36|24|37|50|25|38|51|40|39|19|42|46\",\n  \"Bottom\": \"13|52|53\",\n  \"Total\": \"1|9|18|14|22|31|27|35|44|2|10|6|15|23|32|28|36|45|3|24|7|16|37|33|29|50|20|4|25|8|17|38|21|30|51|34|5|40|48|11|39|26|12|19|41|49|42|47|46|0|43|13|52|53\",\n  \"RazzValue\": 12,\n  \"Banker\": 1\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": "{{make_deal_url}}"
+      },
+      "response": []
+    },
+    {
+      "name": "3. 异常 - 牌号越界 (54)",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "const json = pm.response.json();",
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "pm.test('success 为 false', () => pm.expect(json.success).to.eql(false));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"Chair0\": \"54|14|27|2|15|28|3|16|29|4|17|30|5|11|12|49|0\",\n  \"Chair1\": \"18|31|44|6|32|45|7|33|20|8|21|34|48|26|41|47|43\",\n  \"Chair2\": \"9|22|35|10|23|36|24|37|50|25|38|51|40|39|19|42|46\",\n  \"Bottom\": \"13|52|53\",\n  \"Total\": \"1|9|18|14|22|31|27|35|44|2|10|6|15|23|32|28|36|45|3|24|7|16|37|33|29|50|20|4|25|8|17|38|21|30|51|34|5|40|48|11|39|26|12|19|41|49|42|47|46|0|43|13|52|53\",\n  \"RazzValue\": 12,\n  \"Banker\": 1\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": "{{make_deal_url}}",
+        "description": "将 Chair0 首张牌 1 改为非法牌号 54。"
+      },
+      "response": []
+    },
+    {
+      "name": "4. 异常 - Chair0 内重复牌号",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "const json = pm.response.json();",
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "pm.test('success 为 false', () => pm.expect(json.success).to.eql(false));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"Chair0\": \"1|1|27|2|15|28|3|16|29|4|17|30|5|11|12|49|0\",\n  \"Chair1\": \"18|31|44|6|32|45|7|33|20|8|21|34|48|26|41|47|43\",\n  \"Chair2\": \"9|22|35|10|23|36|24|37|50|25|38|51|40|39|19|42|46\",\n  \"Bottom\": \"13|52|53\",\n  \"Total\": \"1|9|18|14|22|31|27|35|44|2|10|6|15|23|32|28|36|45|3|24|7|16|37|33|29|50|20|4|25|8|17|38|21|30|51|34|5|40|48|11|39|26|12|19|41|49|42|47|46|0|43|13|52|53\",\n  \"RazzValue\": 12,\n  \"Banker\": 1\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": "{{make_deal_url}}"
+      },
+      "response": []
+    },
+    {
+      "name": "5. 异常 - Total 与各家手牌不一致",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "const json = pm.response.json();",
+              "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+              "pm.test('success 为 false', () => pm.expect(json.success).to.eql(false));"
+            ],
+            "type": "text/javascript"
+          }
+        }
+      ],
+      "request": {
+        "method": "POST",
+        "header": [
+          {
+            "key": "Content-Type",
+            "value": "application/json"
+          }
+        ],
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"Chair0\": \"1|14|27|2|15|28|3|16|29|4|17|30|5|11|12|49|0\",\n  \"Chair1\": \"18|31|44|6|32|45|7|33|20|8|21|34|48|26|41|47|43\",\n  \"Chair2\": \"9|22|35|10|23|36|24|37|50|25|38|51|40|39|19|42|46\",\n  \"Bottom\": \"13|52|53\",\n  \"Total\": \"1|9|18|14|22|31|27|35|44|2|10|6|15|23|32|28|36|45|3|24|7|16|37|33|29|50|20|4|25|8|17|38|21|30|51|34|5|40|48|11|39|26|12|19|41|49|42|47|46|0|43|13|52\",\n  \"RazzValue\": 12,\n  \"Banker\": 1\n}",
+          "options": {
+            "raw": {
+              "language": "json"
+            }
+          }
+        },
+        "url": "{{make_deal_url}}",
+        "description": "Total 去掉最后一个牌号 53，与 Chair + Bottom 并集不一致。"
+      },
+      "response": []
+    }
+  ]
+}

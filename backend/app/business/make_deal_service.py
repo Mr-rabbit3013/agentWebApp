@@ -1,0 +1,51 @@
+"""造牌（makedeal）发牌配置构建与转发。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+
+from app.business.card_library_deal import build_full_deal_from_scenario
+from app.core.config import settings
+
+
+def build_make_deal_payload_from_scenario(
+    scenario_json: dict[str, Any],
+    *,
+    app_id: str,
+    played_item_ids: set[tuple[str, int]] | None = None,
+    razz_value: int | None = None,
+    banker: int | None = None,
+    room_id: int | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    从场景 JSON 生成造牌 payload。
+
+    逻辑：保留 init_hands 必要牌 → 从牌库捞未出过的牌型 → 各角色补满 17 张 + 底牌 3 张。
+    """
+    payload, meta = build_full_deal_from_scenario(
+        scenario_json,
+        app_id=app_id,
+        played_item_ids=played_item_ids or set(),
+        razz_value=razz_value if razz_value is not None else settings.make_deal_razz_value,
+        banker=banker if banker is not None else settings.make_deal_banker,
+        room_id=room_id if room_id is not None else settings.make_deal_room_id,
+    )
+    return payload, meta
+
+
+async def post_make_deal_start(payload: dict[str, Any]) -> dict[str, Any]:
+    """转发至外部造牌服务 POST /api/makedeal/start。"""
+    url = settings.make_deal_api_url
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            url,
+            headers={"Content-Type": "application/json"},
+            json=payload,
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not isinstance(data, dict):
+            raise ValueError(f"造牌服务响应不是 JSON 对象: {data!r}")
+        return data

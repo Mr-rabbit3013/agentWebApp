@@ -125,6 +125,17 @@ class CardTypeService:
         page_items = items[start:end]
         return [_normalize_item(x) for x in page_items], total
 
+    def list_items_by_type(
+        self,
+        card_type: str,
+        minor_size: int | None = None,
+    ) -> List[Dict[str, Any]]:
+        self._ensure_loaded()
+        items = list((self._cache or {}).get(card_type, []))
+        if minor_size is not None:
+            items = [x for x in items if int(x.get("minor_size", 0)) == minor_size]
+        return items
+
 
 def _normalize_item(obj: Dict[str, Any]) -> Dict[str, Any]:
     return {

@@ -426,19 +426,21 @@ SCENARIO_PLANNER_PROMPT = """# 角色
 测试房间固定 **3 个机器人**，编号 **0、1、2**。规划标签时 suppress_pattern / focus 须用编号表述（如 **0→1→2**、**1号领出→0号压牌**），**禁止**使用地主/上家/下家等座位称谓。
 
 # 拆解原则
-1. **一条用例 → 多条边界标签**，尽可能覆盖多种压牌/出牌维度，建议 **6～12 条** boundary_tags
-2. 标签必须**可执行**：每条标签都能单独落成「多手牌对战片段」
-3. 结合用例牌型（single/couple/bomb 等）推导边界，例如**单牌**应优先考虑：
-   - **逐级递增压制**：某号领出较小单牌 → 另一号用更大单牌压 → 第三方 Pass/要不起
+1. **一条用例 → 多条边界标签**，尽可能覆盖多种压牌/出牌维度，建议 **8～15 条** boundary_tags（宁多勿少）
+2. **维度多样性**：`category` 须覆盖 escalation / boundary / cannot_beat / role_rotation / robot_active 中**至少 4 类**；同类标签的 suppress_pattern 不得雷同
+3. 标签必须**可执行**：每条标签都能单独落成「**6 步以上**多手牌对战片段」，suppress_pattern 宜写**多轮**链条（如 0领出→1压→2Pass→0再领出→…）
+4. 结合用例牌型（single/couple/bomb 等）推导边界，例如**单牌**应优先考虑：
+   - **逐级递增压制**：某号领出较小单牌 → 另一号用更大单牌压 → 第三方 Pass/要不起 → 可再接一轮领出
    - **小王压制** / **大王压制** 单牌
    - **炸弹压制** 单牌
    - **王炸（火箭）压制** 单牌
    - **要不起链**（Btn_NoAfford）：多家无法压住
    - **角色轮转**：0号先手 / 1号先手 / 2号先手 / 指定编号机器人主动出牌
-4. 跟牌对抗类：强调「几号领出 → 几号压 → 几号 Pass」的链条（用 0/1/2 编号）
-5. 主打出牌类：除被测机器人主动外，也要规划其他编号机器人可压的边界
-6. 用户补充提示中的关注点必须体现在标签中
-7. `tag_id` 用英文 snake_case，全局唯一；`label` 用中文简短名；`category` 取枚举之一
+   - **混合响应**：Pass 与压牌交替、多轮领出切换编号
+5. 跟牌对抗类：强调「几号领出 → 几号压 → 几号 Pass/要不起 → 下轮领出」的**完整链条**（用 0/1/2 编号，至少 3 个编号参与）
+6. 主打出牌类：除被测机器人主动外，也要规划压牌、Pass、再领出等后续边界，避免仅「一手出牌」
+7. 用户补充提示中的关注点必须体现在标签中
+8. `tag_id` 用英文 snake_case，全局唯一；`label` 用中文简短名；`category` 取枚举之一
 
 # 游戏规则（客户输入）
 {rule_context}
@@ -458,12 +460,12 @@ SCENARIO_PLANNER_PROMPT = """# 角色
 # 输出要求
 - **只输出一个 JSON 对象**，结构严格如下，不要 Markdown，不要废话：
 {planner_schema}
-- boundary_tags 至少 6 条，每条 focus / suppress_pattern 写具体
+- boundary_tags 至少 8 条，每条 focus / suppress_pattern 写具体且互不相同
 - 不要输出 play_sequence、init_hands 等场景细节
 """
 
 SCENARIO_PLANNER_USER_TEMPLATE = """请为上述测试用例拆解边界标签列表 JSON。
-要求：boundary_tags≥6；单牌用例须含小王压/大王压/炸弹压/王炸压/逐级递增/要不起/0·1·2号轮转等维度（与用例相关的保留，不相关的可替换为同类边界）；suppress_pattern 用机器人编号 0/1/2 表述。
+要求：boundary_tags≥8；category 至少覆盖 4 类；单牌用例须含小王压/大王压/炸弹压/王炸压/逐级递增/要不起/0·1·2号轮转等维度（与用例相关的保留，不相关的可替换为同类边界）；每条 suppress_pattern 用机器人编号 0/1/2 表述且宜含多轮领出→压牌→响应链条；避免标签间模式重复。
 仅输出 JSON。"""
 
 
@@ -501,15 +503,26 @@ SCENARIO_JSON_SCHEMA = """{
   "play_sequence": [
     {
       "step": 1,
-      "actor": "0|1|2",
-      "action": "Btn_Throw|Btn_Pass|Btn_NoAfford|Btn_Tips 等 Btn_* 枚举",
-      "cards": ["Card_R5", "Card_B5"],
-      "card_type": "couple",
+      "actor": "0",
+      "action": "Btn_Throw",
+      "cards": ["Card_R3"],
+      "card_type": "single",
       "minor_size": 0,
-      "purpose": "本步验证点（如：1号压牌 / 2号要不起）",
-      "expected_result": "success|fail|pass"
+      "purpose": "0号领出（第1轮）",
+      "expected_result": "success"
+    },
+    {
+      "step": 2,
+      "actor": "1",
+      "action": "Btn_Throw",
+      "cards": ["Card_R5"],
+      "card_type": "single",
+      "minor_size": 0,
+      "purpose": "1号压牌",
+      "expected_result": "success"
     }
   ],
+  "_play_sequence_note": "play_sequence 须为 6～10 步数组，多轮领出→压牌→Pass/NoAfford；上例仅展示结构，实际输出须补全至至少 6 步",
   "backend_payload": {
     "init_hands": {
       "0": ["Card_R3"],
@@ -538,7 +551,7 @@ SCENARIO_BUILD_PROMPT = """# 角色
 # 任务
 Planner 已拆好边界维度；你只需为**当前这一条 boundary_tag** 构造：
 - 3 个机器人（编号 0/1/2）的**必要牌**发牌初始化（非完整手牌）
-- **多手牌对战** play_sequence（3～6 步，体现领出→压牌→响应）
+- **多手牌对战** play_sequence（**6～10 步**，多轮领出→压牌→Pass/要不起，避免 3～5 步的单一短链）
 - 后端 init_hands 与主角机器人 robot_script
 
 {automation_enums}
@@ -561,11 +574,13 @@ Planner 已拆好边界维度；你只需为**当前这一条 boundary_tag** 构
 
 # 构造要求
 1. **紧扣边界标签**：scenario_title 须含「{boundary_tag_label}」；boundary_tag 字段回填上述信息
-2. **多手牌对战**：play_sequence **3～6 步**；至少 2 个编号（0/1/2）参与出牌/压牌/Pass/要不起
-3. `play_sequence[].actor` 只能为 **"0" | "1" | "2"**；跟牌链条与 suppress_pattern 一致（用编号表述）
-4. 所有牌面 **Card_* 数组**；操作 **Btn_* 枚举**
-5. **必要牌发牌**：init_hands / table_state.hands 仅含剧本必要牌；未参与编号可 `[]`；严禁凑满整副手牌
-6. 设置 `protagonist_robot_id`（主角机器人编号）；`robot_script` 仅写主角步骤，每条 `robot_id` 与其一致；其余编号在 `play_sequence` 中描述配角动作；`purpose` 写清验证点
+2. **多手牌对战（重点）**：play_sequence **必须 6～10 步**（**禁止少于 6 步**）；**0、1、2 三个编号尽量均参与**出牌/压牌/Pass/要不起
+3. **避免过于单一**：须含**至少 2 轮**领出链条（如：0领出→1压→2Pass→0再领出→…）；不得仅「一手领出+一手压牌+Pass」3 步了事；混合 Throw / Pass / NoAfford
+4. `play_sequence[].actor` 只能为 **"0" | "1" | "2"**；跟牌链条与 suppress_pattern 一致（用编号表述）
+5. 所有牌面 **Card_* 数组**；操作 **Btn_* 枚举**
+6. **必要牌发牌**：init_hands / table_state.hands 仅含剧本必要牌；未参与编号可 `[]`；严禁凑满整副手牌
+7. 设置 `protagonist_robot_id`（主角机器人编号）；`robot_script` 仅写主角步骤，每条 `robot_id` 与其一致；其余编号在 `play_sequence` 中描述配角动作；`purpose` 写清验证点
+8. `verify_points` 至少 3 条，覆盖本场景各关键步骤
 
 # 游戏规则
 {rule_context}
@@ -586,6 +601,7 @@ Planner 已拆好边界维度；你只需为**当前这一条 boundary_tag** 构
 - **只输出一个 JSON 对象**，结构如下，无 Markdown：
 {scenario_schema}
 - scenario_mode 固定 "battle_snippet"
+- play_sequence **6～10 步**，少于 6 步视为不合格
 - robot_script 至少 1 条
 - init_hands / table_state.hands 三个编号均为**片段必要牌**数组，可含空数组，禁止凑满整副手牌
 """
@@ -593,9 +609,10 @@ Planner 已拆好边界维度；你只需为**当前这一条 boundary_tag** 构
 SCENARIO_BUILD_USER_TEMPLATE = """请为边界标签「{boundary_tag_label}」生成 1 条对战场景 JSON。
 suppress_pattern：{boundary_tag_pattern}
 要求：
-1. play_sequence 3～6 步，actor 一律用机器人编号 0/1/2
-2. init_hands 与 table_state.hands 只放各编号**必要牌**（片段发牌）；未参与编号可为 []
-3. 仅输出 JSON"""
+1. play_sequence **6～10 步**（禁止少于 6 步），含至少 2 轮领出→压牌→响应；0/1/2 尽量均参与
+2. actor 一律用机器人编号 0/1/2；混合 Throw/Pass/NoAfford，避免 3～5 步短链
+3. init_hands 与 table_state.hands 只放各编号**必要牌**（片段发牌）；未参与编号可为 []
+4. 仅输出 JSON"""
 
 # Planner 失败时的兜底标签（按用例牌型粗分）
 SCENARIO_FALLBACK_TAGS_BY_CARD_TYPE: dict[str, list[dict]] = {
@@ -608,6 +625,9 @@ SCENARIO_FALLBACK_TAGS_BY_CARD_TYPE: dict[str, list[dict]] = {
         {"tag_id": "single_no_afford", "label": "单牌-要不起链", "category": "cannot_beat", "focus": "领出较大单后两家要不起", "suppress_pattern": "大单→NoAfford→NoAfford", "priority": 6},
         {"tag_id": "single_role_0_leads", "label": "单牌-0号先手轮转", "category": "role_rotation", "focus": "0号领出单牌后1/2号响应", "suppress_pattern": "0出单→1压/Pass", "priority": 7},
         {"tag_id": "single_robot_active", "label": "单牌-主角机器人主动", "category": "robot_active", "focus": "主角编号机器人主动出单", "suppress_pattern": "protagonist Btn_Throw 单牌", "priority": 8},
+        {"tag_id": "single_role_1_leads", "label": "单牌-1号先手轮转", "category": "role_rotation", "focus": "1号领出单牌后0/2号多轮响应", "suppress_pattern": "1出单→0压→2Pass→1再领出", "priority": 9},
+        {"tag_id": "single_role_2_leads", "label": "单牌-2号先手轮转", "category": "role_rotation", "focus": "2号领出单牌后0/1号多轮响应", "suppress_pattern": "2出单→0Pass→1压→2再领出", "priority": 10},
+        {"tag_id": "single_pass_then_beat", "label": "单牌-Pass后压牌", "category": "escalation", "focus": "一家Pass后另一家压牌再轮转", "suppress_pattern": "0出单→1Pass→2压→0Pass", "priority": 11},
     ],
     "default": [
         {"tag_id": "robot_active", "label": "主角机器人主动出牌", "category": "robot_active", "focus": "主角编号机器人先手打出目标牌型", "suppress_pattern": "protagonist 领出", "priority": 1},
@@ -617,6 +637,9 @@ SCENARIO_FALLBACK_TAGS_BY_CARD_TYPE: dict[str, list[dict]] = {
         {"tag_id": "escalation_chain", "label": "逐级递增压制", "category": "escalation", "focus": "同类牌逐级压牌", "suppress_pattern": "小牌→更大牌→Pass", "priority": 5},
         {"tag_id": "bomb_counter", "label": "炸弹反制", "category": "boundary", "focus": "炸弹压住领出牌型", "suppress_pattern": "领出→炸弹", "priority": 6},
         {"tag_id": "no_afford_chain", "label": "要不起链", "category": "cannot_beat", "focus": "多家无法压住", "suppress_pattern": "大牌领出→NoAfford", "priority": 7},
+        {"tag_id": "multi_round_lead", "label": "多轮领出切换", "category": "role_rotation", "focus": "多轮领出在0/1/2间切换", "suppress_pattern": "0领出→…→1再领出→…→2再领出", "priority": 8},
+        {"tag_id": "pass_beat_alternate", "label": "Pass与压牌交替", "category": "escalation", "focus": "Pass与压牌交替的多步链条", "suppress_pattern": "领出→Pass→压牌→Pass→再领出", "priority": 9},
+        {"tag_id": "rocket_counter", "label": "王炸反制", "category": "boundary", "focus": "王炸压住领出牌型", "suppress_pattern": "领出→王炸", "priority": 10},
     ],
 }
 

@@ -20,6 +20,7 @@ from langchain_community.chat_models import ChatTongyi
 from langchain_community.embeddings import DashScopeEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage, BaseMessage
+from langchain_openai import ChatOpenAI
 
 from app.core.config import settings
 from app.schemas.match_setup import normalize_match_setup_config
@@ -47,6 +48,16 @@ _cache_lock = threading.Lock()
 
 RETRIEVAL_K = 4
 MAX_HISTORY = 20
+
+
+def normalize_openai_base_url(base_url: str) -> str:
+    """规范化 OpenAI 兼容 Base URL（修正 DashScope 常见误填）。"""
+    url = (base_url or settings.llm_base_url or "").strip().rstrip("/")
+    if not url:
+        return settings.llm_base_url.rstrip("/")
+    if "dashscope.aliyuncs.com" in url and url.endswith("/api/v1"):
+        return "https://dashscope.aliyuncs.com/compatible-mode/v1"
+    return url
 
 
 class LLMConfig:
@@ -78,12 +89,29 @@ class LLMService:
 
     def _create_llm(self, streaming: bool = False):
         if not self.config.is_valid:
-            raise ValueError("缺少 DASHSCOPE_API_KEY")
+            raise ValueError("缺少 API Key，请在「模型配置」中设置默认模型并填写 API Key")
+
+        base_url = normalize_openai_base_url(self.config.base_url)
+        timeout = self.config.request_timeout or settings.llm_request_timeout
+
+        # DashScope compatible-mode / 自定义 OpenAI 兼容网关
+        if base_url:
+            return ChatOpenAI(
+                api_key=self.config.api_key,
+                model=self.config.model,
+                base_url=base_url,
+                temperature=self.config.temperature,
+                max_tokens=self.config.max_tokens,
+                timeout=timeout,
+                streaming=streaming,
+            )
+
+        # 无 base_url 时回退 DashScope 原生 Tongyi SDK
         model_kwargs: dict = {}
         if self.config.max_tokens and self.config.max_tokens > 0:
             model_kwargs["max_tokens"] = self.config.max_tokens
-        if self.config.request_timeout and self.config.request_timeout > 0:
-            model_kwargs["request_timeout"] = self.config.request_timeout
+        if timeout > 0:
+            model_kwargs["request_timeout"] = timeout
         return ChatTongyi(
             dashscope_api_key=self.config.api_key,
             model_name=self.config.model,

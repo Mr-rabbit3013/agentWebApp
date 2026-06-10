@@ -48,6 +48,12 @@ class Settings(BaseSettings):
     rpa_ws_connect_timeout: float = 30.0
     device_reconnect_on_startup: bool = True
 
+    # 造牌服务（POST /api/makedeal/start）
+    make_deal_api_url: str = "http://192.168.102.53:5000/api/makedeal/start"
+    make_deal_room_id: int = 10801
+    make_deal_razz_value: int = 12
+    make_deal_banker: int = 1
+
     # 牌型数据目录（all_card_types.txt）
     card_types_data_dir: str = "data"
 

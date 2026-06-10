@@ -1,0 +1,231 @@
+from typing import List
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.business.test_group_orchestrator import TestGroupOrchestrator
+from app.core.database import get_db
+from app.models import ClientDeviceModel, TestCaseModel, TestGroupModel, TestScenarioModel
+from app.schemas.test_groups import (
+    AppScenarioLibraryItem,
+    BoundScenarioOut,
+    TestGroupAutoAssignRequest,
+    TestGroupAutoAssignResponse,
+    TestGroupBindScenarioRequest,
+    TestGroupMemberOut,
+    TestGroupOut,
+    TestGroupStartResponse,
+)
+from app.services.app_id_service import AppIdService
+from app.services.test_group_service import TestGroupService
+from app.services.test_scenario_service import TestScenarioService
+
+router = APIRouter(prefix="/test-groups", tags=["test-groups"])
+
+
+async def _device_name_map(db: AsyncSession, device_ids: list[str]) -> dict[str, str]:
+    if not device_ids:
+        return {}
+    from sqlalchemy import select
+
+    result = await db.execute(
+        select(ClientDeviceModel.device_id, ClientDeviceModel.device_name).where(
+            ClientDeviceModel.device_id.in_(device_ids)
+        )
+    )
+    return {row[0]: row[1] or row[0] for row in result.all()}
+
+
+async def _to_out(db: AsyncSession, group: TestGroupModel) -> TestGroupOut:
+    members = list(group.members or [])
+    device_ids = [m.device_id for m in members]
+    names = await _device_name_map(db, device_ids)
+
+    scenario_title = ""
+    case_title = ""
+    bound_out: list[BoundScenarioOut] = []
+    raw_bound = group.bound_scenarios if isinstance(group.bound_scenarios, list) else []
+    for item in raw_bound:
+        if not isinstance(item, dict):
+            continue
+        bound_out.append(
+            BoundScenarioOut(
+                test_scenario_id=item.get("test_scenario_id") or "",
+                test_case_id=item.get("test_case_id") or "",
+                title=item.get("title") or "",
+                test_case_title=item.get("test_case_title") or "",
+                summary=item.get("summary") or "",
+                status=item.get("status") or "",
+            )
+        )
+
+    if bound_out:
+        scenario_title = bound_out[0].title
+        case_title = bound_out[0].test_case_title
+    elif group.test_scenario_id:
+        scenario = await db.get(TestScenarioModel, group.test_scenario_id)
+        if scenario:
+            scenario_title = scenario.title or ""
+    if not case_title and group.test_case_id:
+        case = await db.get(TestCaseModel, group.test_case_id)
+        if case:
+            case_title = case.title or ""
+
+    return TestGroupOut(
+        id=group.id,
+        app_id=group.app_id,
+        name=group.name or "测试组",
+        status=group.status or "forming",
+        role_count=group.role_count or 3,
+        member_count=len(members),
+        test_case_id=group.test_case_id,
+        test_scenario_id=group.test_scenario_id,
+        test_scenario_title=scenario_title,
+        test_case_title=case_title,
+        bound_scenarios=bound_out,
+        ready_at=TestGroupService.fmt_dt(group.ready_at),
+        started_at=TestGroupService.fmt_dt(group.started_at),
+        created_at=TestGroupService.fmt_dt(group.created_at),
+        members=[
+            TestGroupMemberOut(
+                id=m.id,
+                device_id=m.device_id,
+                device_name=names.get(m.device_id, m.device_id),
+                role_id=m.role_id,
+                join_order=m.join_order or 0,
+                status=m.status or "assigned",
+                joined_at=TestGroupService.fmt_dt(m.joined_at),
+            )
+            for m in sorted(members, key=lambda x: x.role_id)
+        ],
+    )
+
+
+@router.get("", response_model=List[TestGroupOut])
+async def list_test_groups(
+    app_id: str = Query(..., description="应用内部 ID"),
+    include_completed: bool = Query(False),
+    db: AsyncSession = Depends(get_db),
+) -> List[TestGroupOut]:
+    app = await AppIdService(db).get_by_id(app_id)
+    if not app:
+        raise HTTPException(status_code=404, detail="应用不存在")
+    groups = await TestGroupService(db).list_by_app(app_id, include_completed=include_completed)
+    return [await _to_out(db, g) for g in groups]
+
+
+@router.get("/scenario-library", response_model=List[AppScenarioLibraryItem])
+async def list_app_scenario_library(
+    app_id: str = Query(..., description="应用内部 ID"),
+    db: AsyncSession = Depends(get_db),
+) -> List[AppScenarioLibraryItem]:
+    """列出当前 App 下全部已保存测试场景（供绑定选择器使用）。"""
+    app = await AppIdService(db).get_by_id(app_id)
+    if not app:
+        raise HTTPException(status_code=404, detail="应用不存在")
+
+    scenarios = await TestScenarioService(db).list_by_app(app_id)
+    case_ids = {s.test_case_id for s in scenarios}
+    case_titles: dict[str, str] = {}
+    for cid in case_ids:
+        case = await db.get(TestCaseModel, cid)
+        if case:
+            case_titles[cid] = case.title or ""
+
+    return [
+        AppScenarioLibraryItem(
+            id=s.id,
+            test_case_id=s.test_case_id,
+            test_case_title=case_titles.get(s.test_case_id, ""),
+            title=s.title or "测试场景",
+            summary=s.summary or "",
+            status=s.status or "ready",
+            created_at=TestGroupService.fmt_dt(s.created_at),
+        )
+        for s in scenarios
+    ]
+
+
+@router.get("/{group_id}", response_model=TestGroupOut)
+async def get_test_group(group_id: str, db: AsyncSession = Depends(get_db)) -> TestGroupOut:
+    group = await TestGroupService(db).get_by_id(group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    return await _to_out(db, group)
+
+
+@router.post("/auto-assign", response_model=TestGroupAutoAssignResponse)
+async def auto_assign_test_groups(
+    body: TestGroupAutoAssignRequest,
+    db: AsyncSession = Depends(get_db),
+) -> TestGroupAutoAssignResponse:
+    """按设备注册顺序自动凑组，为每台机器人分配 0..role_count-1 绑定编号。"""
+    app = await AppIdService(db).get_by_id(body.app_id)
+    if not app:
+        raise HTTPException(status_code=404, detail="应用不存在")
+
+    orch = TestGroupOrchestrator(db)
+    assigned_count, groups = await orch.auto_assign(body.app_id)
+    out_groups = [await _to_out(db, g) for g in groups]
+    msg = f"已分配 {assigned_count} 台机器人" if assigned_count else "暂无新机器人可分配"
+    return TestGroupAutoAssignResponse(assigned_count=assigned_count, groups=out_groups, message=msg)
+
+
+@router.post("/{group_id}/bind-scenario", response_model=TestGroupOut)
+async def bind_test_scenario(
+    group_id: str,
+    body: TestGroupBindScenarioRequest,
+    db: AsyncSession = Depends(get_db),
+) -> TestGroupOut:
+    group = await TestGroupService(db).get_by_id(group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    if group.status not in ("ready", "forming"):
+        raise HTTPException(status_code=400, detail="仅满桌或凑组中的测试组可绑定场景")
+
+    updated = await TestGroupService(db).bind_scenarios(
+        group_id,
+        [s.model_dump() for s in body.scenarios],
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="场景不存在或未选择任何场景")
+    updated = await TestGroupService(db).get_by_id(group_id)
+    return await _to_out(db, updated)
+
+
+@router.post("/{group_id}/start", response_model=TestGroupStartResponse)
+async def start_group_test(
+    group_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> TestGroupStartResponse:
+    group = await TestGroupService(db).get_by_id(group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    if group.status != "ready":
+        raise HTTPException(status_code=400, detail="测试组未满桌或未就绪")
+    if not group.test_scenario_id and not (group.bound_scenarios or []):
+        raise HTTPException(status_code=400, detail="请先绑定测试场景")
+
+    updated = await TestGroupService(db).start_test(group_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    updated = await TestGroupService(db).get_by_id(group_id)
+    return TestGroupStartResponse(
+        group=await _to_out(db, updated),
+        message="测试已开始，机器人绑定关系已确认",
+    )
+
+
+@router.post("/{group_id}/cancel", response_model=TestGroupOut)
+async def cancel_test_group(
+    group_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> TestGroupOut:
+    group = await TestGroupService(db).get_by_id(group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    updated = await TestGroupService(db).cancel_group(group_id)
+    if not updated:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    updated = await TestGroupService(db).get_by_id(group_id)
+    return await _to_out(db, updated)

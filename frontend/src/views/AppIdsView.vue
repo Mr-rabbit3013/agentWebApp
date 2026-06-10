@@ -143,6 +143,7 @@ const form = reactive({
   app_id: '',
   name: '',
   description: '',
+  role_count: 3,
   test_rules: [] as string[],
   generate_match_setup: true,
   match_setup: emptyMatchSetup(),
@@ -151,6 +152,7 @@ const form = reactive({
 const formRules: FormRules = {
   app_id: [{ required: true, message: '请输入 AppID', trigger: 'blur' }],
   name: [{ required: true, message: '请输入名称', trigger: 'blur' }],
+  role_count: [{ required: true, message: '请指定角色数量', trigger: 'change' }],
 }
 
 function applyMatchSetupFromRow(row?: AppMatchSetup | null) {
@@ -169,6 +171,7 @@ function openCreate() {
   form.app_id = ''
   form.name = ''
   form.description = ''
+  form.role_count = 3
   form.test_rules = []
   form.generate_match_setup = true
   applyMatchSetupFromRow(null)
@@ -182,6 +185,7 @@ function openEdit(row: AppIdRule) {
   form.app_id = row.app_id
   form.name = row.name
   form.description = row.description || ''
+  form.role_count = row.role_count ?? 3
   form.test_rules = row.test_rules || []
   form.generate_match_setup = false
   applyMatchSetupFromRow(row.match_setup)
@@ -226,6 +230,7 @@ async function handleSubmit() {
         app_id: form.app_id,
         name: form.name,
         description: form.description,
+        role_count: form.role_count,
         test_rules: form.test_rules,
         match_setup: form.match_setup,
       })
@@ -235,6 +240,7 @@ async function handleSubmit() {
         app_id: form.app_id,
         name: form.name,
         description: form.description,
+        role_count: form.role_count,
         test_rules: form.test_rules,
         generate_match_setup: autoGenerate,
         match_setup: hasMatchSetup.value ? form.match_setup : undefined,
@@ -311,6 +317,7 @@ onMounted(() => {
             <h3 class="app-name">{{ item.name }}</h3>
             <span class="app-id-tag">{{ item.app_id }}</span>
             <span class="rules-count-tag">{{ item.test_rules?.length || 0 }} 条规则</span>
+            <span class="rules-count-tag">{{ item.role_count ?? 3 }} 角色</span>
             <span
               v-if="item.match_setup?.protagonist_actions?.length"
               class="setup-tag"
@@ -347,7 +354,13 @@ onMounted(() => {
       <div class="drawer-meta">
         <span class="app-id-tag">{{ currentApp.app_id }}</span>
         <span class="rules-count-tag">{{ currentApp.test_rules?.length || 0 }} 条规则</span>
+        <span class="rules-count-tag">{{ currentApp.role_count ?? 3 }} 角色</span>
         <span class="drawer-time">{{ currentApp.created_at }}</span>
+      </div>
+
+      <div class="drawer-section">
+        <div class="section-label">角色数量</div>
+        <p class="drawer-desc">本应用测试房间固定 {{ currentApp.role_count ?? 3 }} 个机器人，编号为 0 ~ {{ (currentApp.role_count ?? 3) - 1 }}</p>
       </div>
 
       <div v-if="currentApp.description" class="drawer-section">
@@ -426,6 +439,13 @@ onMounted(() => {
 
       <el-form-item label="描述">
         <el-input v-model="form.description" type="textarea" :rows="2" placeholder="可选描述" />
+      </el-form-item>
+
+      <el-form-item label="角色数量" prop="role_count">
+        <el-input-number v-model="form.role_count" :min="2" :max="9" :step="1" />
+        <div class="select-hint">
+          测试房间机器人数量；角色编号为 0 ~ {{ form.role_count - 1 }}（如斗地主填 3，双扣填 4）
+        </div>
       </el-form-item>
 
       <el-form-item label="测试规则（从规则库选取）">

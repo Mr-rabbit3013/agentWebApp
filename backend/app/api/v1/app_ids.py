@@ -31,6 +31,7 @@ def _to_schema(obj) -> AppIdRule:
         app_id=obj.app_id,
         name=obj.name,
         description=obj.description or "",
+        role_count=getattr(obj, "role_count", None) or 3,
         test_rules=rules,
         match_setup=_match_setup_from_model(obj),
         created_at=obj.created_at.strftime("%Y-%m-%d %H:%M") if obj.created_at else "",
@@ -38,7 +39,7 @@ def _to_schema(obj) -> AppIdRule:
 
 
 def _filter_db_fields(data: dict) -> dict:
-    allowed = {"app_id", "name", "description", "match_setup"}
+    allowed = {"app_id", "name", "description", "role_count", "match_setup"}
     out: dict = {}
     for k, v in data.items():
         if k not in allowed:
@@ -114,6 +115,8 @@ async def _maybe_generate_match_setup(
     svc = MatchSetupService(db)
     try:
         setup = await svc.generate_for_app(rule_names, obj.name or obj.app_id, user_hint)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"进局初始化生成失败: {exc}") from exc
 

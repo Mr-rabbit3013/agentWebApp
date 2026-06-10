@@ -25,6 +25,7 @@ class AppIdModel(Base):
     app_id = Column(String(64), unique=True, nullable=False, index=True, comment="业务 AppID 标识")
     name = Column(String(128), nullable=False, comment="应用名称")
     description = Column(Text, default="", comment="描述")
+    role_count = Column(Integer, nullable=False, default=3, comment="房间机器人角色数量（编号 0..N-1）")
     match_setup = Column(JSON, nullable=True, default=None, comment="进局初始化：主角/配角动作序列")
     created_at = Column(DateTime, default=_utcnow, comment="创建时间")
     updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow, comment="更新时间")
@@ -183,3 +184,60 @@ class ClientDeviceModel(Base):
     extra = Column(JSON, default=dict, comment="扩展信息")
     registered_at = Column(DateTime, default=_utcnow)
     last_seen_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+# ========== 测试组（机器人自动凑桌） ==========
+class TestGroupModel(Base):
+    __tablename__ = "test_groups"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    app_id = Column(String(32), ForeignKey("app_ids.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(128), nullable=False, default="测试组", comment="测试组名称")
+    status = Column(
+        String(16),
+        default="forming",
+        comment="forming=凑组中 ready=已满桌待绑定 running=测试中 completed=已完成 cancelled=已取消",
+    )
+    role_count = Column(Integer, nullable=False, default=3, comment="所需机器人数量（0..N-1）")
+    test_case_id = Column(String(32), ForeignKey("test_cases.id", ondelete="SET NULL"), nullable=True)
+    test_scenario_id = Column(String(32), ForeignKey("test_scenarios.id", ondelete="SET NULL"), nullable=True)
+    bound_scenarios = Column(JSON, default=list, comment="绑定的测试场景列表 [{test_scenario_id,test_case_id,title,...}]")
+    ready_at = Column(DateTime, nullable=True, comment="满桌时间")
+    started_at = Column(DateTime, nullable=True, comment="开始测试时间")
+    completed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+    app = relationship("AppIdModel", backref="test_groups")
+    members = relationship(
+        "TestGroupMemberModel",
+        back_populates="group",
+        cascade="all, delete-orphan",
+        order_by="TestGroupMemberModel.role_id",
+    )
+
+
+class TestGroupMemberModel(Base):
+    __tablename__ = "test_group_members"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    group_id = Column(String(32), ForeignKey("test_groups.id", ondelete="CASCADE"), nullable=False, index=True)
+    device_id = Column(String(128), nullable=False, index=True, comment="client_devices.device_id")
+    role_id = Column(Integer, nullable=False, comment="绑定编号 0..role_count-1")
+    join_order = Column(Integer, nullable=False, default=0, comment="入队顺序（全局注册先后）")
+    status = Column(String(16), default="assigned", comment="assigned/connected/disconnected")
+    joined_at = Column(DateTime, default=_utcnow)
+
+    group = relationship("TestGroupModel", back_populates="members")
+
+
+# ========== 牌库组合已出记录（Mock 发牌去重） ==========
+class CardTypePlayedModel(Base):
+    __tablename__ = "card_type_played"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    app_id = Column(String(32), ForeignKey("app_ids.id", ondelete="CASCADE"), nullable=False, index=True)
+    card_type = Column(String(32), nullable=False, index=True)
+    item_id = Column(Integer, nullable=False, comment="all_card_types.txt 中的 id")
+    scenario_id = Column(String(32), nullable=True, comment="触发发牌的场景 ID")
+    created_at = Column(DateTime, default=_utcnow)

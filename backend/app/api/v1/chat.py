@@ -33,7 +33,8 @@ from app.services.document_service import DocumentService
 from app.services.game_rule_service import GameRuleService
 from app.services.test_case_service import TestCaseService
 from app.services.card_type_service import card_type_service
-from app.services.llm_service import LLMConfig, LLMService
+from app.services.llm_config_factory import llm_config_from_model
+from app.services.llm_service import LLMService
 from app.services.model_config_service import ModelConfigService
 
 router = APIRouter(prefix="/chat", tags=["chat"])
@@ -57,15 +58,7 @@ async def _prepare_llm(db: AsyncSession, app_id: str) -> tuple[LLMService, ChatS
     doc_svc = DocumentService(db)
 
     default_config = await model_svc.get_default()
-    llm_config = LLMConfig()
-    if default_config and default_config.api_key:
-        llm_config = LLMConfig(
-            api_key=default_config.api_key,
-            model=default_config.model,
-            base_url=default_config.base_url,
-            temperature=default_config.temperature or 0.5,
-            max_tokens=default_config.max_tokens or 128000,
-        )
+    llm_config = llm_config_from_model(default_config)
 
     docs = await doc_svc.list_by_app(app_id)
     document_texts: list[str] = []

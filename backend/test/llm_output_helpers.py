@@ -151,8 +151,8 @@ def validate_scenario_planner_json(text: str) -> dict[str, Any]:
     tags = data.get("boundary_tags") or []
     if not isinstance(tags, list):
         issues.append("boundary_tags 不是数组")
-    elif len(tags) < 6:
-        issues.append(f"boundary_tags 仅 {len(tags)} 条，建议至少 6 条")
+    elif len(tags) < 8:
+        issues.append(f"boundary_tags 仅 {len(tags)} 条，建议至少 8 条")
 
     for i, t in enumerate(tags if isinstance(tags, list) else []):
         if not isinstance(t, dict):
@@ -199,8 +199,8 @@ def validate_scenario_json(text: str) -> dict[str, Any]:
             issues.append(f"缺少字段: {key}")
 
     play_seq = data.get("play_sequence") or []
-    if not isinstance(play_seq, list) or len(play_seq) < 3:
-        issues.append("play_sequence 至少 3 步（多手牌对战）")
+    if not isinstance(play_seq, list) or len(play_seq) < 6:
+        issues.append("play_sequence 至少 6 步（多轮多手牌对战）")
 
     if "test_robot_id" in data:
         issues.append('请使用 protagonist_robot_id 替代已废弃的 test_robot_id')

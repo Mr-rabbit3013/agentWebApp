@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Upload, Document, Refresh, Promotion, Close,
@@ -34,6 +34,23 @@ import {
   type CardTypeItem,
 } from '@/api/cardTypes'
 import { formatAutomationBtn, formatAutomationCards } from '@/constants/automationEnums'
+import {
+  autoAssignTestGroups,
+  bindTestGroupScenarios,
+  cancelTestGroup,
+  fetchAppScenarioLibrary,
+  startTestGroup,
+  type AppScenarioLibraryItem,
+  type TestGroup,
+} from '@/api/testGroups'
+import { clearSimulatedRobots, simulateRobots } from '@/api/devices'
+import {
+  fetchMakeDealConfig,
+  previewMakeDeal,
+  startMakeDeal,
+  type MakeDealConfig,
+  type MakeDealPreviewResult,
+} from '@/api/makedeal'
 
 const apps = ref<AppIdRule[]>([])
 const selectedAppId = ref('')
@@ -384,7 +401,11 @@ async function loadApps() {
     apps.value = data
     if (data.length > 0 && !selectedAppId.value) selectedAppId.value = data[0].id
     selectedApp.value = apps.value.find((a) => a.id === selectedAppId.value) || null
-    if (selectedApp.value) { await loadAppResources(); await loadChatSession() }
+    if (selectedApp.value) {
+      await loadAppResources()
+      await loadChatSession()
+      startTestGroupPolling()
+    }
   } catch { ElMessage.warning('加载应用列表失败') }
 }
 
@@ -393,20 +414,27 @@ onMounted(() => {
   loadCardTypeSummary()
 })
 
+onUnmounted(() => {
+  stopTestGroupPolling()
+})
+
 watch(selectedAppId, async (id) => {
   refreshCardTypePlayedCounts()
+  stopTestGroupPolling()
+  shownReadyGroupIds.value = new Set()
   if (!id) return
   try { const { data } = await fetchAppIdRules(); apps.value = data } catch {}
   selectedApp.value = apps.value.find((a) => a.id === id) || null
   await loadAppResources()
   await loadChatSession()
+  startTestGroupPolling()
 })
 
 type StreamPhase = 'idle' | 'thinking' | 'answer' | 'done'
 
 interface ChatMessage {
   id: string
-  role: 'user' | 'assistant'
+  role: 'user' | 'assistant' | 'system'
   content: string
   time: string
   phase?: StreamPhase
@@ -416,6 +444,9 @@ interface ChatMessage {
   fileName?: string
   fileContent?: string
   fileCollapsed?: boolean
+  /** 测试组满桌卡片 */
+  cardType?: 'test_group_ready'
+  testGroup?: TestGroup
 }
 
 const messages = ref<ChatMessage[]>([])
@@ -1418,10 +1449,415 @@ const computedSpecialHeaders = computed(() => computedSpecialData.value.headers)
 const computedSpecialRows = computed(() => computedSpecialData.value.rows)
 
 const caseActiveTab = ref('active')
+
+// ---- 测试组自动凑桌 ----
+const testGroups = ref<TestGroup[]>([])
+const testGroupsLoading = ref(false)
+const testGroupPollTimer = ref<ReturnType<typeof setInterval> | null>(null)
+const shownReadyGroupIds = ref<Set<string>>(new Set())
+const testGroupActionLoading = ref<string | null>(null)
+const simulateRobotLoading = ref(false)
+const simulatedRobotCount = ref(0)
+
+function groupNeedsScenarioBind(g: TestGroup) {
+  return g.status === 'ready' && !(g.bound_scenarios?.length || g.test_scenario_id)
+}
+
+const readyTestGroups = computed(() => testGroups.value.filter(groupNeedsScenarioBind))
+
+const formingTestGroups = computed(() =>
+  testGroups.value.filter((g) => g.status === 'forming'),
+)
+
+// ---- 场景库选择器（绑定测试组） ----
+const scenarioPickerVisible = ref(false)
+const scenarioPickerGroup = ref<TestGroup | null>(null)
+const scenarioLibrary = ref<AppScenarioLibraryItem[]>([])
+const scenarioLibraryLoading = ref(false)
+const scenarioKeyword = ref('')
+const scenarioFilterCaseId = ref('')
+const scenarioFilterStatus = ref('')
+const scenarioSelectMode = ref<'single' | 'multiple'>('multiple')
+const scenarioSelectedIds = ref<string[]>([])
+
+const scenarioSingleId = computed({
+  get: () => scenarioSelectedIds.value[0] || '',
+  set: (v: string) => {
+    scenarioSelectedIds.value = v ? [v] : []
+  },
+})
+
+watch(scenarioSelectMode, (mode) => {
+  if (mode === 'single' && scenarioSelectedIds.value.length > 1) {
+    scenarioSelectedIds.value = [scenarioSelectedIds.value[0]]
+  }
+})
+
+const scenarioCaseFilterOptions = computed(() => {
+  const map = new Map<string, string>()
+  for (const item of scenarioLibrary.value) {
+    if (!map.has(item.test_case_id)) {
+      map.set(item.test_case_id, item.test_case_title || item.test_case_id)
+    }
+  }
+  return Array.from(map.entries()).map(([id, title]) => ({ id, title }))
+})
+
+const scenarioStatusFilterOptions = computed(() => {
+  const set = new Set(scenarioLibrary.value.map((s) => s.status || 'ready'))
+  return Array.from(set)
+})
+
+const filteredScenarioLibrary = computed(() => {
+  const kw = scenarioKeyword.value.trim().toLowerCase()
+  return scenarioLibrary.value.filter((item) => {
+    if (scenarioFilterCaseId.value && item.test_case_id !== scenarioFilterCaseId.value) return false
+    if (scenarioFilterStatus.value && item.status !== scenarioFilterStatus.value) return false
+    if (!kw) return true
+    const hay = `${item.test_case_title} ${item.title} ${item.summary}`.toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+const isAllFilteredSelected = computed(() => {
+  const ids = filteredScenarioLibrary.value.map((s) => s.id)
+  return ids.length > 0 && ids.every((id) => scenarioSelectedIds.value.includes(id))
+})
+
+const isFilteredIndeterminate = computed(() => {
+  const ids = filteredScenarioLibrary.value.map((s) => s.id)
+  const hit = ids.filter((id) => scenarioSelectedIds.value.includes(id)).length
+  return hit > 0 && hit < ids.length
+})
+
+function toggleSelectAllFiltered(val: boolean) {
+  const ids = filteredScenarioLibrary.value.map((s) => s.id)
+  if (scenarioSelectMode.value === 'single') return
+  if (val) {
+    const merged = new Set([...scenarioSelectedIds.value, ...ids])
+    scenarioSelectedIds.value = Array.from(merged)
+  } else {
+    scenarioSelectedIds.value = scenarioSelectedIds.value.filter((id) => !ids.includes(id))
+  }
+}
+
+function toggleScenarioSelect(id: string, checked: boolean) {
+  if (scenarioSelectMode.value === 'single') {
+    scenarioSelectedIds.value = checked ? [id] : []
+    return
+  }
+  if (checked) {
+    if (!scenarioSelectedIds.value.includes(id)) {
+      scenarioSelectedIds.value = [...scenarioSelectedIds.value, id]
+    }
+  } else {
+    scenarioSelectedIds.value = scenarioSelectedIds.value.filter((x) => x !== id)
+  }
+}
+
+function onScenarioRowClick(id: string) {
+  if (scenarioSelectMode.value === 'single') {
+    toggleScenarioSelect(id, true)
+  } else {
+    toggleScenarioSelect(id, !scenarioSelectedIds.value.includes(id))
+  }
+}
+
+async function loadScenarioLibrary() {
+  if (!selectedAppId.value) return
+  scenarioLibraryLoading.value = true
+  try {
+    const { data } = await fetchAppScenarioLibrary(selectedAppId.value)
+    scenarioLibrary.value = Array.isArray(data) ? data : []
+  } catch {
+    scenarioLibrary.value = []
+    ElMessage.warning('加载场景库失败')
+  } finally {
+    scenarioLibraryLoading.value = false
+  }
+}
+
+async function openScenarioPicker(group: TestGroup) {
+  scenarioPickerGroup.value = group
+  scenarioKeyword.value = ''
+  scenarioFilterCaseId.value = ''
+  scenarioFilterStatus.value = ''
+  scenarioSelectMode.value = 'multiple'
+  scenarioSelectedIds.value = (group.bound_scenarios || []).map((s) => s.test_scenario_id)
+  scenarioPickerVisible.value = true
+  await loadScenarioLibrary()
+}
+
+async function confirmScenarioPickerBind() {
+  const group = scenarioPickerGroup.value
+  if (!group) return
+  if (!scenarioSelectedIds.value.length) {
+    ElMessage.warning('请至少选择一个测试场景')
+    return
+  }
+  const payload = scenarioSelectedIds.value.map((id) => {
+    const item = scenarioLibrary.value.find((s) => s.id === id)
+    return { test_scenario_id: id, test_case_id: item?.test_case_id || '' }
+  })
+  testGroupActionLoading.value = group.id
+  try {
+    const { data: updated } = await bindTestGroupScenarios(group.id, payload)
+    ElMessage.success(`已绑定 ${payload.length} 个测试场景`)
+    scenarioPickerVisible.value = false
+    await refreshTestGroups(true)
+    // 同步更新聊天卡片中的 testGroup 快照
+    for (const msg of messages.value) {
+      if (msg.cardType === 'test_group_ready' && msg.testGroup?.id === group.id) {
+        msg.testGroup = updated
+      }
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '绑定失败')
+  } finally {
+    testGroupActionLoading.value = null
+  }
+}
+
+async function handleStartGroupTest(group: TestGroup) {
+  if (!(group.bound_scenarios?.length || group.test_scenario_id)) {
+    ElMessage.warning('请先绑定测试场景')
+    return
+  }
+  testGroupActionLoading.value = group.id
+  try {
+    const { data } = await startTestGroup(group.id)
+    ElMessage.success(data.message || '测试已开始')
+    await refreshTestGroups(true)
+    const titles = (group.bound_scenarios || []).map((s) => s.title).filter(Boolean).join('、')
+    messages.value.push({
+      id: nextMsgId(),
+      role: 'assistant',
+      content: `测试组「${group.name}」已开始测试。\n\n绑定场景：${titles || group.test_scenario_title || '—'}\n\n机器人绑定：\n${group.members.map((m) => `- 机器人 ${m.role_id} ← ${m.device_name || m.device_id}`).join('\n')}`,
+      time: _now(),
+      phase: 'done',
+    })
+    scrollToBottom()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '启动失败')
+  } finally {
+    testGroupActionLoading.value = null
+  }
+}
+
+function boundScenarioLabel(group: TestGroup) {
+  const list = group.bound_scenarios || []
+  if (!list.length) return group.test_scenario_title || ''
+  if (list.length === 1) return list[0].title || list[0].test_scenario_id
+  return `${list.length} 个场景`
+}
+
+function pushTestGroupReadyCard(group: TestGroup) {
+  if (shownReadyGroupIds.value.has(group.id)) return
+  shownReadyGroupIds.value.add(group.id)
+  messages.value.push({
+    id: nextMsgId(),
+    role: 'system',
+    content: '',
+    time: _now(),
+    phase: 'done',
+    cardType: 'test_group_ready',
+    testGroup: group,
+  })
+  scrollToBottom()
+}
+
+async function refreshTestGroups(silent = false) {
+  if (!selectedAppId.value) {
+    testGroups.value = []
+    return
+  }
+  if (!silent) testGroupsLoading.value = true
+  try {
+    const { data } = await autoAssignTestGroups(selectedAppId.value)
+    testGroups.value = data.groups || []
+    for (const g of testGroups.value) {
+      if (groupNeedsScenarioBind(g)) {
+        pushTestGroupReadyCard(g)
+      }
+    }
+  } catch {
+    if (!silent) ElMessage.warning('加载测试组失败')
+  } finally {
+    testGroupsLoading.value = false
+  }
+}
+
+function startTestGroupPolling() {
+  stopTestGroupPolling()
+  if (!selectedAppId.value) return
+  refreshTestGroups(true)
+  testGroupPollTimer.value = setInterval(() => refreshTestGroups(true), 4000)
+}
+
+function stopTestGroupPolling() {
+  if (testGroupPollTimer.value) {
+    clearInterval(testGroupPollTimer.value)
+    testGroupPollTimer.value = null
+  }
+}
+
+async function handleCancelTestGroup(group: TestGroup) {
+  try {
+    await ElMessageBox.confirm(`确定取消测试组「${group.name}」？`, '取消凑组', { type: 'warning' })
+    await cancelTestGroup(group.id)
+    shownReadyGroupIds.value.delete(group.id)
+    await refreshTestGroups(true)
+    ElMessage.success('已取消测试组')
+  } catch {
+    /* cancelled */
+  }
+}
+
+function testGroupStatusLabel(status: string) {
+  const map: Record<string, string> = {
+    forming: '凑组中',
+    ready: '已满桌',
+    running: '测试中',
+    completed: '已完成',
+    cancelled: '已取消',
+  }
+  return map[status] || status
+}
+
+async function handleSimulateRobots(count = 1) {
+  if (!selectedAppId.value) {
+    ElMessage.warning('请先选择测试应用')
+    return
+  }
+  simulateRobotLoading.value = true
+  try {
+    const { data } = await simulateRobots({
+      count,
+      app_id: selectedAppId.value,
+    })
+    simulatedRobotCount.value += data.devices?.length ?? count
+    ElMessage.success(data.message || `已模拟加入 ${count} 台机器人`)
+    await refreshTestGroups(true)
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '模拟加入失败')
+  } finally {
+    simulateRobotLoading.value = false
+  }
+}
+
+async function handleSimulateFillTable() {
+  const n = selectedApp.value?.role_count ?? 3
+  await handleSimulateRobots(n)
+}
+
+async function handleClearSimulatedRobots() {
+  try {
+    await ElMessageBox.confirm('确定清除全部模拟机器人？活跃测试组中的模拟成员也会移除。', '清除模拟', {
+      type: 'warning',
+    })
+    simulateRobotLoading.value = true
+    const { data } = await clearSimulatedRobots()
+    simulatedRobotCount.value = 0
+    shownReadyGroupIds.value = new Set()
+    ElMessage.success(data.message || '已清除模拟机器人')
+    await refreshTestGroups(true)
+  } catch {
+    /* cancelled */
+  } finally {
+    simulateRobotLoading.value = false
+  }
+}
+
+// ---- Mock 隐藏菜单 ----
+const mockMenuVisible = ref(false)
+
+function toggleMockMenu() {
+  mockMenuVisible.value = !mockMenuVisible.value
+}
+
+function closeMockMenu() {
+  mockMenuVisible.value = false
+}
+
+// ---- Mock 模拟发牌 ----
+const mockDealVisible = ref(false)
+const mockDealLoading = ref(false)
+const mockDealScenarioId = ref('')
+const mockDealPreview = ref<MakeDealPreviewResult | null>(null)
+const mockDealConfig = ref<MakeDealConfig | null>(null)
+
+async function openMockDealDialog() {
+  closeMockMenu()
+  if (!selectedAppId.value) {
+    ElMessage.warning('请先选择测试应用')
+    return
+  }
+  mockDealScenarioId.value = ''
+  mockDealPreview.value = null
+  mockDealVisible.value = true
+  await loadScenarioLibrary()
+  try {
+    const { data } = await fetchMakeDealConfig()
+    mockDealConfig.value = data
+  } catch {
+    mockDealConfig.value = null
+  }
+}
+
+async function handleMockDealPreview() {
+  if (!mockDealScenarioId.value) {
+    ElMessage.warning('请选择测试场景')
+    return
+  }
+  mockDealLoading.value = true
+  try {
+    const { data } = await previewMakeDeal(mockDealScenarioId.value)
+    mockDealPreview.value = data
+    ElMessage.success('牌组已生成，请确认后发送')
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '生成牌组失败')
+  } finally {
+    mockDealLoading.value = false
+  }
+}
+
+async function handleMockDealSubmit() {
+  if (!mockDealScenarioId.value) {
+    ElMessage.warning('请选择测试场景')
+    return
+  }
+  mockDealLoading.value = true
+  try {
+    const { data } = await startMakeDeal(mockDealScenarioId.value)
+    mockDealPreview.value = {
+      payload: data.payload,
+      scenario_title: mockDealScenarioLabel(mockDealScenarioId.value),
+      test_case_title: '',
+      init_hands_summary: mockDealPreview.value?.init_hands_summary || {},
+      fill_meta: data.fill_meta,
+    }
+    if (data.success) {
+      ElMessage.success(data.message || '发牌配置写入成功')
+      mockDealVisible.value = false
+    } else {
+      ElMessage.error(data.message || '发牌失败')
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '发牌请求失败')
+  } finally {
+    mockDealLoading.value = false
+  }
+}
+
+function mockDealScenarioLabel(id: string) {
+  const item = scenarioLibrary.value.find((s) => s.id === id)
+  if (!item) return id
+  return `${item.test_case_title} · ${item.title}`
+}
 </script>
 
 <template>
-  <div class="test-hall">
+  <div class="test-hall" @click="closeMockMenu">
     <!-- 主聊天区 -->
     <div class="chat-main">
       <header class="chat-topbar">
@@ -1432,6 +1868,32 @@ const caseActiveTab = ref('active')
               <h1 class="topbar-title">测试聊天室</h1>
               <p v-if="selectedApp" class="topbar-sub">{{ selectedApp.app_id }}</p>
               <p v-else class="topbar-sub">请先选择测试应用</p>
+            </div>
+          </div>
+          <div class="topbar-mock-wrap" @click.stop>
+            <button
+              type="button"
+              class="mock-entry-btn"
+              :class="{ active: mockMenuVisible }"
+              title="Mock 调试菜单"
+              @click="toggleMockMenu"
+            >
+              Mock
+            </button>
+            <div v-if="mockMenuVisible" class="mock-menu">
+              <div class="mock-menu-title">Mock 调试</div>
+              <button type="button" class="mock-menu-item" :disabled="!selectedAppId || simulateRobotLoading" @click="handleSimulateRobots(1); closeMockMenu()">
+                测试组 · 模拟 +1 机器人
+              </button>
+              <button type="button" class="mock-menu-item" :disabled="!selectedAppId || simulateRobotLoading" @click="handleSimulateFillTable(); closeMockMenu()">
+                测试组 · 凑满一桌
+              </button>
+              <button type="button" class="mock-menu-item mock-menu-item--danger" :disabled="simulateRobotLoading" @click="handleClearSimulatedRobots(); closeMockMenu()">
+                测试组 · 清除模拟机器人
+              </button>
+              <button type="button" class="mock-menu-item mock-menu-item--primary" @click="openMockDealDialog">
+                模拟场景发牌
+              </button>
             </div>
           </div>
         </div>
@@ -1480,8 +1942,55 @@ const caseActiveTab = ref('active')
       <div ref="chatContainer" class="chat-scroll">
         <div class="chat-inner">
           <div v-for="msg in messages" :key="msg.id" :class="['msg-row', msg.role]">
+            <!-- 测试组满桌卡片 -->
+            <template v-if="msg.cardType === 'test_group_ready' && msg.testGroup">
+              <div class="ai-avatar test-group-avatar">
+                <el-icon><Collection /></el-icon>
+              </div>
+              <div class="msg-col">
+                <div class="test-group-card">
+                  <div class="test-group-card-head">
+                    <span class="test-group-card-badge">自动凑组</span>
+                    <strong>{{ msg.testGroup.name }}</strong>
+                    <span class="test-group-card-status">已满 {{ msg.testGroup.role_count }} 台机器人</span>
+                  </div>
+                  <p class="test-group-card-desc">
+                    机器人已按注册顺序分配绑定编号，请从当前 App 场景库中选择要测试的场景。
+                  </p>
+                  <ul class="test-group-bind-list">
+                    <li v-for="m in msg.testGroup.members" :key="m.id">
+                      <span class="bind-role">机器人 {{ m.role_id }}</span>
+                      <span class="bind-device">{{ m.device_name || m.device_id }}</span>
+                    </li>
+                  </ul>
+                  <div v-if="msg.testGroup.bound_scenarios?.length" class="test-group-bound-preview">
+                    已绑定：{{ boundScenarioLabel(msg.testGroup) }}
+                  </div>
+                  <div class="test-group-card-actions">
+                    <el-button
+                      type="primary"
+                      plain
+                      @click="openScenarioPicker(msg.testGroup)"
+                    >
+                      选择测试场景
+                    </el-button>
+                    <el-button
+                      type="primary"
+                      :loading="testGroupActionLoading === msg.testGroup.id"
+                      :disabled="!(msg.testGroup.bound_scenarios?.length || msg.testGroup.test_scenario_id)"
+                      @click="handleStartGroupTest(msg.testGroup)"
+                    >
+                      开始测试
+                    </el-button>
+                    <el-button @click="handleCancelTestGroup(msg.testGroup)">取消</el-button>
+                  </div>
+                </div>
+                <time class="msg-time">{{ msg.time }}</time>
+              </div>
+            </template>
+
             <!-- AI -->
-            <template v-if="msg.role === 'assistant'">
+            <template v-else-if="msg.role === 'assistant'">
               <div class="ai-avatar">
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor">
                   <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 14H9V8h2v8zm4 0h-2V8h2v8z"/>
@@ -1527,7 +2036,7 @@ const caseActiveTab = ref('active')
             </template>
 
             <!-- User -->
-            <template v-else>
+            <template v-else-if="msg.role === 'user'">
               <div class="msg-col user-col">
                 <div v-if="msg.hasFile && msg.fileName" class="file-chip" @click="msg.fileCollapsed = !msg.fileCollapsed">
                   <el-icon><Document /></el-icon>
@@ -1600,6 +2109,52 @@ const caseActiveTab = ref('active')
 
     <!-- 右侧资源面板 -->
     <aside class="resource-panel">
+      <!-- 测试组状态 -->
+      <section class="resource-card resource-card--test-groups">
+        <header class="resource-head">
+          <el-icon><Promotion /></el-icon>
+          <span>测试组</span>
+          <button
+            type="button"
+            class="resource-action-btn"
+            title="刷新并自动凑组"
+            :disabled="!selectedAppId || testGroupsLoading"
+            @click="refreshTestGroups()"
+          >
+            <el-icon><Refresh /></el-icon>
+          </button>
+        </header>
+        <div v-loading="testGroupsLoading" class="resource-body">
+          <p v-if="selectedApp && selectedApp.role_count" class="test-group-hint">
+            需要 {{ selectedApp.role_count }} 台机器人 · 按注册顺序分配 0~{{ selectedApp.role_count - 1 }}
+          </p>
+          <template v-if="testGroups.length">
+            <div v-for="grp in testGroups" :key="grp.id" class="test-group-row">
+              <div class="test-group-row-head">
+                <strong>{{ grp.name }}</strong>
+                <span :class="['test-group-status', grp.status]">{{ testGroupStatusLabel(grp.status) }}</span>
+              </div>
+              <div class="test-group-row-meta">
+                {{ grp.member_count }}/{{ grp.role_count }} 台
+                <span v-if="grp.bound_scenarios?.length">
+                  · 已绑 {{ grp.bound_scenarios.length }} 场景
+                </span>
+                <span v-else-if="grp.test_scenario_title"> · {{ grp.test_scenario_title }}</span>
+              </div>
+              <ul v-if="grp.members.length" class="test-group-mini-members">
+                <li v-for="m in grp.members" :key="m.id">
+                  <code>{{ m.role_id }}</code> {{ m.device_name || m.device_id }}
+                </li>
+              </ul>
+            </div>
+          </template>
+          <p v-else-if="!testGroupsLoading && selectedAppId" class="resource-empty">
+            等待机器人注册上线，将自动凑组
+          </p>
+          <p v-else-if="!selectedAppId" class="resource-empty">请先选择测试应用</p>
+        </div>
+      </section>
+
       <!-- 测试规则 + 参考文档（Tab 切换） -->
       <section class="resource-card resource-card--rules-docs">
         <header class="resource-head">
@@ -2667,6 +3222,185 @@ const caseActiveTab = ref('active')
         </div>
       </template>
     </el-dialog>
+
+    <!-- 测试组：场景库选择器 -->
+    <el-dialog
+      v-model="scenarioPickerVisible"
+      :title="scenarioPickerGroup ? `选择测试场景 · ${scenarioPickerGroup.name}` : '选择测试场景'"
+      width="860px"
+      :close-on-click-modal="false"
+      destroy-on-close
+      class="scenario-picker-dialog"
+    >
+      <div v-loading="scenarioLibraryLoading" class="scenario-picker-body">
+        <div class="scenario-picker-toolbar">
+          <el-input
+            v-model="scenarioKeyword"
+            placeholder="关键词搜索（用例名 / 场景名 / 摘要）"
+            clearable
+            class="scenario-picker-search"
+          />
+          <el-select
+            v-model="scenarioFilterCaseId"
+            placeholder="按用例筛选"
+            clearable
+            filterable
+            class="scenario-picker-filter"
+          >
+            <el-option
+              v-for="opt in scenarioCaseFilterOptions"
+              :key="opt.id"
+              :label="opt.title"
+              :value="opt.id"
+            />
+          </el-select>
+          <el-select
+            v-model="scenarioFilterStatus"
+            placeholder="按状态筛选"
+            clearable
+            class="scenario-picker-filter scenario-picker-filter--status"
+          >
+            <el-option
+              v-for="st in scenarioStatusFilterOptions"
+              :key="st"
+              :label="st"
+              :value="st"
+            />
+          </el-select>
+          <el-radio-group v-model="scenarioSelectMode" size="small" class="scenario-picker-mode">
+            <el-radio-button value="single">单选</el-radio-button>
+            <el-radio-button value="multiple">复选</el-radio-button>
+          </el-radio-group>
+        </div>
+
+        <div class="scenario-picker-list-head">
+          <el-checkbox
+            v-if="scenarioSelectMode === 'multiple'"
+            :model-value="isAllFilteredSelected"
+            :indeterminate="isFilteredIndeterminate"
+            @update:model-value="toggleSelectAllFiltered"
+          >
+            全选当前筛选结果（{{ filteredScenarioLibrary.length }}）
+          </el-checkbox>
+          <span v-else class="scenario-picker-hint">单选模式：每次仅可选一个场景</span>
+          <span class="scenario-picker-selected-count">已选 {{ scenarioSelectedIds.length }} 个</span>
+        </div>
+
+        <div v-if="filteredScenarioLibrary.length" class="scenario-picker-list">
+          <label
+            v-for="item in filteredScenarioLibrary"
+            :key="item.id"
+            class="scenario-picker-row"
+            :class="{ selected: scenarioSelectedIds.includes(item.id) }"
+            @click="onScenarioRowClick(item.id)"
+          >
+            <el-checkbox
+              v-if="scenarioSelectMode === 'multiple'"
+              :model-value="scenarioSelectedIds.includes(item.id)"
+              @update:model-value="(v: boolean) => toggleScenarioSelect(item.id, v)"
+              @click.stop
+            />
+            <el-radio
+              v-else
+              v-model="scenarioSingleId"
+              :value="item.id"
+              @click.stop
+            />
+            <div class="scenario-picker-row-main">
+              <div class="scenario-picker-row-title">
+                <span class="scenario-picker-case">{{ item.test_case_title || '用例' }}</span>
+                <span class="scenario-picker-name">{{ item.title || '测试场景' }}</span>
+                <span class="scenario-picker-status">{{ item.status }}</span>
+              </div>
+              <p v-if="item.summary" class="scenario-picker-summary">{{ item.summary }}</p>
+              <span v-if="item.created_at" class="scenario-picker-time">{{ item.created_at }}</span>
+            </div>
+          </label>
+        </div>
+        <p v-else-if="!scenarioLibraryLoading" class="scenario-picker-empty">
+          {{ scenarioLibrary.length ? '无匹配场景，请调整筛选条件' : '当前 App 暂无已保存场景，请先用「场景生成」创建' }}
+        </p>
+      </div>
+      <template #footer>
+        <el-button @click="scenarioPickerVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="testGroupActionLoading === scenarioPickerGroup?.id"
+          :disabled="!scenarioSelectedIds.length"
+          @click="confirmScenarioPickerBind"
+        >
+          确认绑定（{{ scenarioSelectedIds.length }}）
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- Mock：模拟场景发牌 -->
+    <el-dialog
+      v-model="mockDealVisible"
+      title="Mock · 模拟场景发牌"
+      width="720px"
+      :close-on-click-modal="false"
+      destroy-on-close
+      class="mock-deal-dialog"
+    >
+      <div v-loading="mockDealLoading" class="mock-deal-body">
+        <p v-if="mockDealConfig" class="mock-deal-config-hint">
+          roomId={{ mockDealConfig.room_id }} · RazzValue={{ mockDealConfig.razz_value }} · Banker={{ mockDealConfig.banker }}
+        </p>
+        <p class="mock-deal-desc">
+          保留场景必要牌 → 从牌库选取未出过的牌型 → 各角色补满 17 张 → 生成完整发牌参数
+        </p>
+        <div class="mock-deal-field">
+          <label>选择场景</label>
+          <el-select
+            v-model="mockDealScenarioId"
+            placeholder="从当前 App 场景库选择"
+            filterable
+            class="mock-deal-select"
+            @change="mockDealPreview = null"
+          >
+            <el-option
+              v-for="item in scenarioLibrary"
+              :key="item.id"
+              :label="`${item.test_case_title} · ${item.title}`"
+              :value="item.id"
+            />
+          </el-select>
+        </div>
+        <div v-if="mockDealPreview" class="mock-deal-preview">
+          <div class="mock-deal-preview-head">
+            <strong>{{ mockDealPreview.scenario_title }}</strong>
+            <span v-if="mockDealPreview.test_case_title">{{ mockDealPreview.test_case_title }}</span>
+          </div>
+          <div v-if="Object.keys(mockDealPreview.init_hands_summary || {}).length" class="mock-deal-init-hands">
+            <div v-for="(cards, role) in mockDealPreview.init_hands_summary" :key="role" class="mock-deal-hand-row">
+              <code>机器人 {{ role }}</code>
+              <span>{{ cards.join(', ') || '（空）' }}</span>
+            </div>
+          </div>
+          <div v-if="mockDealPreview.fill_meta?.picked_items?.length" class="mock-deal-fill-meta">
+            <div class="mock-deal-fill-title">牌库补牌</div>
+            <div
+              v-for="(pick, idx) in mockDealPreview.fill_meta.picked_items"
+              :key="idx"
+              class="mock-deal-fill-row"
+            >
+              <code>{{ pick.role === 'bottom' ? '底牌' : `机器人 ${pick.role}` }}</code>
+              <span>{{ pick.card_type }} #{{ pick.item_id }} · {{ pick.cards }}</span>
+            </div>
+          </div>
+          <pre class="mock-deal-json">{{ JSON.stringify(mockDealPreview.payload, null, 2) }}</pre>
+        </div>
+        <p v-else-if="mockDealScenarioId" class="mock-deal-empty-hint">点击「生成牌组」预览发牌参数</p>
+      </div>
+      <template #footer>
+        <el-button @click="mockDealVisible = false">取消</el-button>
+        <el-button :disabled="!mockDealScenarioId" @click="handleMockDealPreview">生成牌组</el-button>
+        <el-button type="primary" :disabled="!mockDealScenarioId" :loading="mockDealLoading" @click="handleMockDealSubmit">
+          确认发牌
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -2706,6 +3440,50 @@ const caseActiveTab = ref('active')
   gap: 12px;
   min-width: 0;
   flex: 1;
+}
+
+.topbar-mock-wrap {
+  position: relative;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.mock-entry-btn {
+  border: 1px dashed #cbd5e1;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  padding: 4px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s, background 0.15s;
+}
+
+.mock-entry-btn:hover,
+.mock-entry-btn.active {
+  color: #6366f1;
+  border-color: #a5b4fc;
+  background: #eef2ff;
+}
+
+.topbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mock-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 100;
+  min-width: 220px;
+  background: #1e293b;
+  border-radius: 12px;
+  padding: 8px 0;
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.35);
 }
 
 .topbar-assistants {
@@ -2797,6 +3575,157 @@ const caseActiveTab = ref('active')
   gap: 10px;
 }
 
+.mock-menu-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #64748b;
+  padding: 4px 14px 8px;
+}
+
+.mock-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: #e2e8f0;
+  font-size: 13px;
+  padding: 10px 14px;
+  cursor: pointer;
+}
+
+.mock-menu-item:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.mock-menu-item:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mock-menu-item--primary {
+  color: #6ee7b7;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  margin-top: 4px;
+  padding-top: 12px;
+}
+
+.mock-menu-item--danger {
+  color: #fca5a5;
+}
+
+.mock-deal-body {
+  min-height: 200px;
+}
+
+.mock-deal-config-hint {
+  font-size: 12px;
+  color: #64748b;
+  margin: 0 0 8px;
+  font-family: ui-monospace, monospace;
+}
+
+.mock-deal-desc {
+  font-size: 12px;
+  color: #475569;
+  margin: 0 0 12px;
+  line-height: 1.5;
+}
+
+.mock-deal-fill-meta {
+  padding: 8px 12px;
+  background: #ecfdf5;
+  border-bottom: 1px solid #e2e8f0;
+  font-size: 12px;
+}
+
+.mock-deal-fill-title {
+  font-weight: 600;
+  color: #047857;
+  margin-bottom: 6px;
+}
+
+.mock-deal-fill-row {
+  display: flex;
+  gap: 8px;
+  padding: 2px 0;
+}
+
+.mock-deal-fill-row code {
+  min-width: 72px;
+  color: #047857;
+}
+
+.mock-deal-field {
+  margin-bottom: 16px;
+}
+
+.mock-deal-field label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+  margin-bottom: 6px;
+}
+
+.mock-deal-select {
+  width: 100%;
+}
+
+.mock-deal-preview {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.mock-deal-preview-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 12px;
+  background: #f8fafc;
+  font-size: 13px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.mock-deal-init-hands {
+  padding: 8px 12px;
+  background: #fffbeb;
+  border-bottom: 1px solid #e2e8f0;
+  font-size: 12px;
+}
+
+.mock-deal-hand-row {
+  display: flex;
+  gap: 8px;
+  padding: 3px 0;
+}
+
+.mock-deal-hand-row code {
+  min-width: 72px;
+  color: #b45309;
+}
+
+.mock-deal-json {
+  margin: 0;
+  padding: 12px;
+  font-size: 11px;
+  line-height: 1.45;
+  max-height: 280px;
+  overflow: auto;
+  background: #0f172a;
+  color: #e2e8f0;
+}
+
+.mock-deal-empty-hint {
+  font-size: 12px;
+  color: #94a3b8;
+  text-align: center;
+  padding: 24px;
+}
+
 .app-select {
   display: none;
 }
@@ -2885,6 +3814,235 @@ const caseActiveTab = ref('active')
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.test-group-avatar {
+  background: linear-gradient(135deg, #059669, #34d399);
+  box-shadow: 0 2px 8px rgba(5, 150, 105, 0.25);
+}
+
+.test-group-card {
+  border: 1px solid #bbf7d0;
+  border-radius: 16px;
+  background: linear-gradient(180deg, #f0fdf4 0%, #ecfdf5 100%);
+  padding: 16px 18px;
+  box-shadow: 0 4px 16px rgba(16, 185, 129, 0.08);
+}
+
+.test-group-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.test-group-card-badge {
+  font-size: 11px;
+  font-weight: 600;
+  color: #047857;
+  background: #d1fae5;
+  padding: 2px 8px;
+  border-radius: 999px;
+}
+
+.test-group-card-status {
+  font-size: 12px;
+  color: #059669;
+}
+
+.test-group-card-desc {
+  margin: 0 0 12px;
+  font-size: 13px;
+  color: #374151;
+  line-height: 1.5;
+}
+
+.test-group-bind-list {
+  margin: 0 0 14px;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.test-group-bind-list li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.7);
+  border-radius: 8px;
+}
+
+.bind-role {
+  font-weight: 600;
+  color: #047857;
+  min-width: 72px;
+}
+
+.bind-device {
+  color: #1f2937;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+}
+
+.test-group-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.test-group-scenario-select {
+  min-width: 220px;
+  flex: 1;
+}
+
+.test-group-bound-preview {
+  font-size: 12px;
+  color: #047857;
+  margin-bottom: 10px;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.8);
+  border-radius: 8px;
+}
+
+/* 场景库选择器弹框 */
+.scenario-picker-body {
+  min-height: 320px;
+}
+
+.scenario-picker-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.scenario-picker-search {
+  flex: 1;
+  min-width: 200px;
+}
+
+.scenario-picker-filter {
+  width: 160px;
+}
+
+.scenario-picker-filter--status {
+  width: 120px;
+}
+
+.scenario-picker-mode {
+  flex-shrink: 0;
+}
+
+.scenario-picker-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+  padding: 0 4px;
+  font-size: 12px;
+}
+
+.scenario-picker-hint {
+  color: #64748b;
+}
+
+.scenario-picker-selected-count {
+  margin-left: auto;
+  font-weight: 600;
+  color: #4f46e5;
+}
+
+.scenario-picker-list {
+  max-height: 420px;
+  overflow-y: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+}
+
+.scenario-picker-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid #f1f5f9;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.scenario-picker-row:last-child {
+  border-bottom: none;
+}
+
+.scenario-picker-row:hover,
+.scenario-picker-row.selected {
+  background: #f8fafc;
+}
+
+.scenario-picker-row.selected {
+  background: #eef2ff;
+}
+
+.scenario-picker-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.scenario-picker-row-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.scenario-picker-case {
+  font-size: 11px;
+  color: #6366f1;
+  background: #eef2ff;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.scenario-picker-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #1e293b;
+}
+
+.scenario-picker-status {
+  font-size: 10px;
+  color: #64748b;
+  text-transform: uppercase;
+}
+
+.scenario-picker-summary {
+  margin: 0 0 4px;
+  font-size: 12px;
+  color: #64748b;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.scenario-picker-time {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.scenario-picker-empty {
+  text-align: center;
+  color: #94a3b8;
+  padding: 48px 16px;
+  font-size: 13px;
 }
 
 /* 深度思考块 */
@@ -3274,6 +4432,105 @@ const caseActiveTab = ref('active')
   border: 1px solid #e2e8f0;
   overflow: hidden;
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+}
+
+.resource-card--test-groups {
+  max-height: 320px;
+  display: flex;
+  flex-direction: column;
+}
+
+.simulate-robot-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  background: #fffbeb;
+  border: 1px dashed #fcd34d;
+  border-radius: 10px;
+}
+
+.simulate-robot-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #b45309;
+  margin-right: 2px;
+}
+
+.test-group-hint {
+  margin: 0 0 10px;
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.4;
+}
+
+.test-group-row {
+  padding: 10px 0;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.test-group-row:last-child {
+  border-bottom: none;
+}
+
+.test-group-row-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.test-group-status {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+}
+
+.test-group-status.forming {
+  color: #b45309;
+  background: #fef3c7;
+}
+
+.test-group-status.ready {
+  color: #047857;
+  background: #d1fae5;
+}
+
+.test-group-status.running {
+  color: #1d4ed8;
+  background: #dbeafe;
+}
+
+.test-group-row-meta {
+  font-size: 11px;
+  color: #64748b;
+  margin-top: 4px;
+}
+
+.test-group-mini-members {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 11px;
+  color: #475569;
+}
+
+.test-group-mini-members li {
+  padding: 2px 0;
+}
+
+.test-group-mini-members code {
+  display: inline-block;
+  min-width: 18px;
+  text-align: center;
+  background: #f1f5f9;
+  border-radius: 4px;
+  margin-right: 4px;
+  font-size: 10px;
 }
 
 .resource-head {

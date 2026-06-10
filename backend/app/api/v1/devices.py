@@ -1,15 +1,19 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.business.test_group_orchestrator import TestGroupOrchestrator
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal, get_db
 from app.models import ClientDeviceModel
 from app.schemas.devices import (
+    ClearSimulatedDevicesResponse,
     ClientDeviceOut,
     ClientDeviceRegister,
     ClientDeviceRegisterResponse,
     ClientDeviceUnregister,
     ClientDeviceUnregisterResponse,
+    SimulateDeviceRequest,
+    SimulateDeviceResponse,
 )
 from app.services.device_service import DeviceService
 from app.services.device_ws_manager import device_ws_manager
@@ -92,6 +96,9 @@ async def register_client(
     conn = device_ws_manager.get_runtime_status(obj.device_id)
     ws_ok = ok and conn in ("connecting", "connected")
 
+    # 设备上线后由前端轮询触发 auto-assign（按当前选中 App）
+    # 不在此处为所有 App 批量分配，避免跨 App 争抢同一批设备
+
     return ClientDeviceRegisterResponse(
         message="设备注册成功，已启动独立子进程建立 robot WebSocket 长连接",
         device=_to_out(obj),
@@ -138,6 +145,7 @@ async def unregister_client(
 
     had_subprocess = device_ws_manager.get_subprocess_pid(device_id) is not None
     await device_ws_manager.disconnect(device_id)
+    await TestGroupOrchestrator(db).on_device_offline(device_id)
     obj = await svc.unregister(device_id)
     if not obj:
         raise HTTPException(status_code=404, detail="设备不存在")
@@ -157,6 +165,49 @@ async def list_devices(db: AsyncSession = Depends(get_db)) -> list[ClientDeviceO
     return [_to_out(x) for x in items]
 
 
+@router.post("/simulate", response_model=SimulateDeviceResponse)
+async def simulate_devices(
+    body: SimulateDeviceRequest,
+    db: AsyncSession = Depends(get_db),
+) -> SimulateDeviceResponse:
+    """
+    模拟机器人加入（开发/联调用）。
+
+    在 client_devices 写入 connected 状态记录，不启动 WebSocket 子进程；
+    可选传入 app_id 后立即触发该 App 的自动凑组。
+    """
+    svc = DeviceService(db)
+    created = await svc.simulate_register(count=body.count, name_prefix=body.name_prefix)
+    devices_out = [_to_out(obj) for obj in created]
+
+    assigned_count = 0
+    if (body.app_id or "").strip():
+        orch = TestGroupOrchestrator(db)
+        assigned_count, _ = await orch.auto_assign(body.app_id.strip())
+
+    return SimulateDeviceResponse(
+        message=f"已模拟加入 {len(created)} 台机器人",
+        devices=devices_out,
+        assigned_count=assigned_count,
+    )
+
+
+@router.post("/simulate/clear", response_model=ClearSimulatedDevicesResponse)
+async def clear_simulated_devices(
+    db: AsyncSession = Depends(get_db),
+) -> ClearSimulatedDevicesResponse:
+    """清除全部模拟机器人，并从活跃测试组中移除。"""
+    svc = DeviceService(db)
+    orch = TestGroupOrchestrator(db)
+    removed_ids = await svc.clear_simulated()
+    for device_id in removed_ids:
+        await orch.on_device_offline(device_id)
+    return ClearSimulatedDevicesResponse(
+        message=f"已清除 {len(removed_ids)} 台模拟机器人",
+        removed_count=len(removed_ids),
+    )
+
+
 @router.get("/{device_id}", response_model=ClientDeviceOut)
 async def get_device(device_id: str, db: AsyncSession = Depends(get_db)) -> ClientDeviceOut:
     svc = DeviceService(db)
@@ -173,6 +224,7 @@ async def disconnect_device(device_id: str, db: AsyncSession = Depends(get_db)) 
     if not obj:
         raise HTTPException(status_code=404, detail="设备不存在")
     await device_ws_manager.disconnect(device_id)
+    await TestGroupOrchestrator(db).on_device_offline(device_id)
     await svc.update_status(device_id, "offline", "")
     return {"message": "已断开连接", "device_id": device_id}
 
@@ -184,5 +236,6 @@ async def delete_device(device_id: str, db: AsyncSession = Depends(get_db)) -> d
     if not obj:
         raise HTTPException(status_code=404, detail="设备不存在")
     await device_ws_manager.disconnect(device_id)
+    await TestGroupOrchestrator(db).on_device_offline(device_id)
     await svc.delete_by_device_id(device_id)
     return {"message": "设备已注销", "device_id": device_id}

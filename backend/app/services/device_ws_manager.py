@@ -25,6 +25,52 @@ logger = logging.getLogger(__name__)
 # device_ws_manager.py 位于 app/services/，向上两级为 backend 根目录
 _BACKEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 WORKER_SCRIPT = os.path.join(_BACKEND_ROOT, "app", "workers", "device_ws_worker.py")
+_IS_WINDOWS = sys.platform == "win32"
+
+
+def _terminate_process_tree(proc: subprocess.Popen) -> None:
+    """终止 worker 子进程（Windows 无 os.killpg，使用 taskkill /T）。"""
+    if proc.poll() is not None:
+        return
+    if _IS_WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            return
+        except Exception:
+            proc.terminate()
+            return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except Exception:
+        proc.terminate()
+
+
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    if _IS_WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            return
+        except Exception:
+            proc.kill()
+            return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except Exception:
+        proc.kill()
 
 
 def _is_engine_core_importable() -> bool:
@@ -157,17 +203,21 @@ class DeviceWsManager:
         if settings.rpa_logger_switch:
             cmd.append("--logger-switch")
 
-        return subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=None,  # 继承父进程 stderr，engine_core 日志直接输出到控制台
-            stdin=subprocess.DEVNULL,
-            cwd=_BACKEND_ROOT,
-            env=os.environ.copy(),
-            start_new_session=True,
-            text=True,
-            bufsize=1,
-        )
+        popen_kwargs: dict = {
+            "stdout": subprocess.PIPE,
+            "stderr": None,
+            "stdin": subprocess.DEVNULL,
+            "cwd": _BACKEND_ROOT,
+            "env": os.environ.copy(),
+            "text": True,
+            "bufsize": 1,
+        }
+        if _IS_WINDOWS:
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        return subprocess.Popen(cmd, **popen_kwargs)
 
     async def _monitor_subprocess(
         self,
@@ -237,12 +287,7 @@ class DeviceWsManager:
             return
         if proc.poll() is not None:
             return
-        try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        except Exception:
-            proc.terminate()
+        _terminate_process_tree(proc)
 
         loop = asyncio.get_running_loop()
 
@@ -250,10 +295,7 @@ class DeviceWsManager:
             try:
                 proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                except Exception:
-                    proc.kill()
+                _kill_process_tree(proc)
                 proc.wait(timeout=3)
 
         await loop.run_in_executor(None, _wait)

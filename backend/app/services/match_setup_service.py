@@ -16,7 +16,8 @@ from app.schemas.match_setup import (
     parse_match_setup_config_infer_output,
     parse_match_setup_llm_output,
 )
-from app.services.llm_service import LLMConfig, LLMService
+from app.services.llm_config_factory import llm_config_from_model
+from app.services.llm_service import LLMService
 from app.services.model_config_service import ModelConfigService
 
 
@@ -27,16 +28,7 @@ def _utcnow_str() -> str:
 async def build_llm_service(db: AsyncSession) -> LLMService:
     model_svc = ModelConfigService(db)
     default_config = await model_svc.get_default()
-    llm_config = LLMConfig()
-    if default_config and default_config.api_key:
-        llm_config = LLMConfig(
-            api_key=default_config.api_key,
-            model=default_config.model,
-            base_url=default_config.base_url,
-            temperature=default_config.temperature or 0.5,
-            max_tokens=default_config.max_tokens or 128000,
-        )
-    return LLMService(config=llm_config)
+    return LLMService(config=llm_config_from_model(default_config))
 
 
 async def build_rules_text_by_names(db: AsyncSession, rule_names: list[str]) -> str:
@@ -98,6 +90,8 @@ class MatchSetupService:
     ) -> AppMatchSetup:
         rules_text = await build_rules_text_by_names(self.db, rule_names)
         llm = await build_llm_service(self.db)
+        if not llm.config.is_valid:
+            raise ValueError("未配置默认模型 API Key，请先在「模型配置」中设置")
 
         def _sync_generate() -> AppMatchSetup:
             infer_sys, infer_usr = build_match_setup_infer_messages(rules_text, app_name)

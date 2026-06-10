@@ -13,6 +13,8 @@ from app.api.v1 import (
     devices,
     card_types,
     test_cases,
+    test_groups,
+    makedeal,
 )
 
 api_router = APIRouter(prefix="/api/v1")
@@ -29,3 +31,5 @@ api_router.include_router(model_configs.router, tags=["model-configs"])
 api_router.include_router(devices.router, tags=["devices"])
 api_router.include_router(card_types.router, tags=["card-types"])
 api_router.include_router(test_cases.router, tags=["test-cases"])
+api_router.include_router(test_groups.router, tags=["test-groups"])
+api_router.include_router(makedeal.router, tags=["makedeal"])

@@ -4,10 +4,12 @@ ensure_libs_installed()
 
 from contextlib import asynccontextmanager
 
+import os
 import uvicorn
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from app.api.router import api_router
 from app.core.config import settings
@@ -15,6 +17,8 @@ from app.core.database import AsyncSessionLocal, engine
 from app.models import Base
 from app.services.device_service import DeviceService
 from app.services.device_ws_manager import device_ws_manager
+
+_STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
 
 async def _ensure_schema_columns():
@@ -26,6 +30,18 @@ async def _ensure_schema_columns():
         try:
             await conn.execute(
                 text("ALTER TABLE app_ids ADD COLUMN match_setup JSON")
+            )
+        except Exception:
+            pass
+        try:
+            await conn.execute(
+                text("ALTER TABLE app_ids ADD COLUMN role_count INTEGER NOT NULL DEFAULT 3")
+            )
+        except Exception:
+            pass
+        try:
+            await conn.execute(
+                text("ALTER TABLE test_groups ADD COLUMN bound_scenarios JSON")
             )
         except Exception:
             pass
@@ -81,9 +97,60 @@ app.add_middleware(
 app.include_router(api_router)
 
 
-@app.get("/")
-async def root() -> dict:
-    return {"message": "AgentWebApp API", "docs": "/docs", "db_driver": settings.db_driver}
+_ROOT_HTML = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <title>AgentWebApp API</title>
+  <style>
+    body {{ font-family: system-ui, sans-serif; max-width: 640px; margin: 48px auto; padding: 0 16px; color: #303133; }}
+    h1 {{ font-size: 1.5rem; }}
+    a {{ color: #409eff; }}
+    .hint {{ color: #909399; font-size: 0.9rem; margin-top: 24px; }}
+    code {{ background: #f5f7fa; padding: 2px 6px; border-radius: 4px; }}
+  </style>
+</head>
+<body>
+  <h1>AgentWebApp 后端 API</h1>
+  <p>当前地址是<strong> API 服务</strong>（端口 8000），不是前端页面。</p>
+  <ul>
+    <li><a href="http://127.0.0.1:5173">打开前端界面 → http://127.0.0.1:5173</a></li>
+    <li><a href="/docs">Swagger API 文档 → /docs</a></li>
+    <li><a href="/api/v1/health">健康检查 → /api/v1/health</a></li>
+  </ul>
+  <p class="hint">Windows 请运行项目根目录 <code>start.bat</code>，浏览器访问 <code>http://127.0.0.1:5173</code>。</p>
+</body>
+</html>"""
+
+
+@app.get("/", include_in_schema=False)
+async def root(request: Request):
+    accept = request.headers.get("accept", "")
+    if "text/html" in accept:
+        return HTMLResponse(_ROOT_HTML)
+    return JSONResponse(
+        {
+            "message": "AgentWebApp API",
+            "docs": "/docs",
+            "frontend": "http://127.0.0.1:5173",
+            "health": "/api/v1/health",
+            "db_driver": settings.db_driver,
+        }
+    )
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def favicon_ico():
+    path = os.path.join(_STATIC_DIR, "favicon.svg")
+    return FileResponse(path, media_type="image/svg+xml")
+
+
+@app.get("/favicon.svg", include_in_schema=False)
+async def favicon_svg():
+    path = os.path.join(_STATIC_DIR, "favicon.svg")
+    return FileResponse(path, media_type="image/svg+xml")
 
 
 # ---- 启动入口 ----

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from sqlalchemy import select
@@ -98,3 +98,61 @@ class DeviceService:
         await self.db.delete(obj)
         await self.db.commit()
         return True
+
+    async def list_simulated(self) -> list[ClientDeviceModel]:
+        result = await self.db.execute(
+            select(ClientDeviceModel).order_by(ClientDeviceModel.registered_at.asc())
+        )
+        return [d for d in result.scalars().all() if (d.extra or {}).get("simulated")]
+
+    async def simulate_register(
+        self,
+        count: int = 1,
+        name_prefix: str = "mock-robot",
+    ) -> list[ClientDeviceModel]:
+        """写入模拟机器人记录（status=connected，不启动 WS 子进程）。"""
+        prefix = (name_prefix or "mock-robot").strip() or "mock-robot"
+        existing = await self.list_simulated()
+        base_seq = len(existing)
+        now = _utcnow()
+        created: list[ClientDeviceModel] = []
+
+        for i in range(count):
+            seq = base_seq + i + 1
+            device_id = f"{prefix}-{seq:03d}"
+            # 避免与真实设备冲突
+            if await self.get_by_device_id(device_id):
+                device_id = f"{prefix}-{int(now.timestamp())}-{seq:03d}"
+
+            registered_at = now + timedelta(milliseconds=i * 10)
+            obj = ClientDeviceModel(
+                device_id=device_id,
+                device_name=f"模拟机器人 #{seq}",
+                ip="127.0.0.1",
+                port=9000 + seq,
+                ws_url=f"ws://127.0.0.1:{9000 + seq}/mock",
+                target_id="SIMULATED",
+                status="connected",
+                last_error="",
+                extra={"simulated": True, "sim_seq": seq},
+                registered_at=registered_at,
+                last_seen_at=registered_at,
+            )
+            self.db.add(obj)
+            created.append(obj)
+
+        await self.db.commit()
+        for obj in created:
+            await self.db.refresh(obj)
+        return created
+
+    async def clear_simulated(self) -> list[str]:
+        """删除全部模拟设备，返回被删 device_id 列表。"""
+        simulated = await self.list_simulated()
+        removed_ids = [d.device_id for d in simulated]
+        for obj in simulated:
+            await self.db.delete(obj)
+        if simulated:
+            await self.db.commit()
+        return removed_ids
+
