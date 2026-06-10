@@ -212,6 +212,22 @@ def card_enums_to_make_deal_ids(
     return [card_enum_to_make_deal_id(c, deck=deck) for c in cards]
 
 
+def make_deal_id_to_card_enum(card_id: int) -> str:
+    """造牌 ID → 场景 Card_* 枚举（♦/♠ 映射为 R/B 以便脚本表达）。"""
+    deck_offset = MAKE_DEAL_DECK2_OFFSET if card_id >= MAKE_DEAL_DECK_SIZE else 0
+    cid = card_id - deck_offset if card_id >= MAKE_DEAL_DECK_SIZE else card_id
+    if cid == 52:
+        return "Card_BL"
+    if cid == 53:
+        return "Card_RB"
+    suit_color = {"H": "R", "C": "B", "D": "R", "S": "B"}
+    for rank, offset in MAKE_DEAL_RANK_OFFSET.items():
+        for suit, base in MAKE_DEAL_SUIT_BASE.items():
+            if base + offset == cid:
+                return f"Card_{suit_color[suit]}{rank}"
+    raise ValueError(f"无法将造牌 ID 转为 Card 枚举: {card_id}")
+
+
 def init_hands_to_make_deal_chairs(
     init_hands: dict[str, Sequence[str]],
     deck: Literal[1, 2] = 1,

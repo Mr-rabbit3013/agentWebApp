@@ -1,0 +1,895 @@
+"""场景 play_sequence + 牌权角色按牌库牌型策略打完手牌 → 完整 Mock 剧本。"""
+
+
+
+from __future__ import annotations
+
+
+
+import copy
+
+from typing import Any
+
+
+
+from app.business.card_library_deal import (
+
+    combo_enums_for_library_item,
+
+    infer_card_type_for_role,
+
+    pick_library_item_for_script,
+
+)
+
+from app.core.automation_enums import make_deal_id_to_card_enum
+
+
+
+RANK_ORDER = ["3", "4", "5", "6", "7", "8", "9", "X", "J", "Q", "K", "A", "2", "BL", "RB"]
+
+
+
+
+
+def resolve_lead_actor_after_play_sequence(
+
+    play_sequence: list[dict[str, Any]],
+
+    *,
+
+    role_count: int = 3,
+
+) -> str:
+
+    """
+
+    场景步骤结束后持牌权（下一轮领出）的机器人编号。
+
+
+
+    规则：取最后一步成功出牌（Btn_Throw 且 cards 非空）的 actor；
+
+    若其后仅有 Pass/NoAfford，则该 actor 保留牌权。
+
+    """
+
+    if not play_sequence:
+
+        return "0"
+
+
+
+    last_throw_actor: str | None = None
+
+    for step in play_sequence:
+
+        if not isinstance(step, dict):
+
+            continue
+
+        action = str(step.get("action") or "")
+
+        cards = step.get("cards") or []
+
+        if action == "Btn_Throw" and isinstance(cards, list) and cards:
+
+            last_throw_actor = str(step.get("actor", ""))
+
+
+
+    if last_throw_actor is not None and last_throw_actor.isdigit():
+
+        return last_throw_actor
+
+
+
+    last_actor = str(play_sequence[-1].get("actor", "0"))
+
+    return last_actor if last_actor.isdigit() else "0"
+
+
+
+
+
+def _roles_in_pass_order(lead_actor: str, role_count: int) -> list[str]:
+
+    """领出者之后按轮转顺序的其他角色（不含领出者）。"""
+
+    lead = int(lead_actor)
+
+    return [str((lead + i) % role_count) for i in range(1, role_count)]
+
+
+
+
+
+def _find_picked_item_for_role(fill_meta: dict[str, Any], role: str) -> dict[str, Any] | None:
+
+    for item in fill_meta.get("picked_items") or []:
+
+        if not isinstance(item, dict):
+
+            continue
+
+        if str(item.get("role")) == str(role) and str(item.get("role")) != "bottom":
+
+            return item
+
+    return None
+
+
+
+
+
+def _resolve_combo_enums(picked_item: dict[str, Any]) -> list[str]:
+
+    combo_enums = list(picked_item.get("combo_enums") or [])
+
+    if combo_enums:
+
+        return combo_enums
+
+    combo_ids = picked_item.get("combo_deal_ids") or []
+
+    cards_str = str(picked_item.get("cards") or "")
+
+    if combo_ids or cards_str:
+
+        return combo_enums_for_library_item(list(combo_ids), cards_str)
+
+    return []
+
+
+
+
+
+def _resolve_lead_library_item(
+
+    fill_meta: dict[str, Any],
+
+    lead_actor: str,
+
+    scenario_json: dict[str, Any],
+
+) -> tuple[dict[str, Any] | None, str]:
+
+    """
+
+    解析牌权角色的牌库续出条目。
+
+
+
+    优先用组牌阶段的 picked_items；若无（常见于该 App 牌库条目均已标记已出），
+
+    则从牌型库直接选取，保证剧本预览仍可生成续出步骤。
+
+    """
+
+    picked = _find_picked_item_for_role(fill_meta, lead_actor)
+
+    if picked and _resolve_combo_enums(picked):
+
+        return picked, "fill_meta"
+
+
+
+    card_type, minor_size = infer_card_type_for_role(scenario_json, lead_actor)
+
+    skip_ids = {
+
+        int(x["item_id"])
+
+        for x in fill_meta.get("picked_items") or []
+
+        if x.get("item_id") is not None and str(x.get("role")) != str(lead_actor)
+
+    }
+
+    fallback = pick_library_item_for_script(
+
+        card_type,
+
+        minor_size,
+
+        skip_item_ids=skip_ids,
+
+    )
+
+    if fallback:
+
+        merged = {
+
+            **fallback,
+
+            "role": str(lead_actor),
+
+            "source": "library_catalog",
+
+        }
+
+        if picked:
+
+            merged["item_id"] = picked.get("item_id") or fallback.get("item_id")
+
+            merged["cards"] = picked.get("cards") or fallback.get("cards")
+
+        return merged, "library_catalog"
+
+
+
+    if picked:
+
+        return picked, "fill_meta_empty_combo"
+
+
+
+    roles_meta = fill_meta.get("roles") or {}
+
+    role_info = roles_meta.get(str(lead_actor)) or {}
+
+    ct = str(role_info.get("card_type") or card_type)
+
+    ms = int(role_info.get("minor_size") if role_info.get("minor_size") is not None else minor_size)
+
+    fallback2 = pick_library_item_for_script(ct, ms, skip_item_ids=skip_ids)
+
+    if fallback2:
+
+        return {**fallback2, "role": str(lead_actor), "source": "library_catalog"}, "library_catalog"
+
+
+
+    return None, "no_library_item"
+
+
+
+
+
+def _hand_enums_from_payload(payload: dict[str, Any], role: str) -> list[str]:
+
+    pipe = str(payload.get(f"Chair{role}") or "")
+
+    return [
+
+        make_deal_id_to_card_enum(int(x))
+
+        for x in pipe.split("|")
+
+        if str(x).strip().isdigit()
+
+    ]
+
+
+
+
+
+def _cards_played_by_actor(steps: list[dict[str, Any]], actor: str) -> list[str]:
+
+    played: list[str] = []
+
+    for step in steps:
+
+        if str(step.get("actor")) != str(actor):
+
+            continue
+
+        if str(step.get("action")) != "Btn_Throw":
+
+            continue
+
+        for card in step.get("cards") or []:
+
+            if card:
+
+                played.append(str(card))
+
+    return played
+
+
+
+
+
+def _remove_cards(hand: list[str], cards: list[str]) -> list[str]:
+
+    remaining = list(hand)
+
+    for card in cards:
+
+        if card in remaining:
+
+            remaining.remove(card)
+
+    return remaining
+
+
+
+
+
+def _card_rank(card_enum: str) -> str:
+
+    if card_enum == "Card_BL":
+
+        return "BL"
+
+    if card_enum == "Card_RB":
+
+        return "RB"
+
+    if card_enum.startswith("Card_R"):
+
+        return card_enum[6:]
+
+    if card_enum.startswith("Card_B"):
+
+        return card_enum[6:]
+
+    return card_enum
+
+
+
+
+
+def _rank_sort_key(rank: str) -> int:
+
+    try:
+
+        return RANK_ORDER.index(rank)
+
+    except ValueError:
+
+        return len(RANK_ORDER)
+
+
+
+
+
+def _sort_cards(cards: list[str]) -> list[str]:
+
+    return sorted(cards, key=lambda c: (_rank_sort_key(_card_rank(c)), c))
+
+
+
+
+
+def _group_by_rank(cards: list[str]) -> dict[str, list[str]]:
+
+    groups: dict[str, list[str]] = {}
+
+    for card in _sort_cards(cards):
+
+        rank = _card_rank(card)
+
+        groups.setdefault(rank, []).append(card)
+
+    return groups
+
+
+
+
+
+def _pick_next_throw_by_card_type(
+
+    hand: list[str],
+
+    card_type: str,
+
+    minor_size: int,
+
+) -> tuple[list[str], str, int] | None:
+
+    """按牌库牌型策略从剩余手牌中选取下一手出牌。"""
+
+    if not hand:
+
+        return None
+
+
+
+    sorted_hand = _sort_cards(hand)
+
+    groups = _group_by_rank(sorted_hand)
+
+
+
+    if card_type == "rocket":
+
+        jokers = [c for c in sorted_hand if c in ("Card_BL", "Card_RB")]
+
+        if len(jokers) >= 2:
+
+            return jokers[:2], "rocket", 0
+
+        return [sorted_hand[0]], "single", 0
+
+
+
+    if card_type == "couple":
+
+        for rank in sorted(groups, key=_rank_sort_key):
+
+            if len(groups[rank]) >= 2:
+
+                return groups[rank][:2], "couple", 0
+
+        return [sorted_hand[0]], "single", 0
+
+
+
+    if card_type == "triple":
+
+        for rank in sorted(groups, key=_rank_sort_key):
+
+            if len(groups[rank]) >= 3:
+
+                return groups[rank][:3], "triple", minor_size
+
+        return [sorted_hand[0]], "single", 0
+
+
+
+    if card_type == "bomb":
+
+        for rank in sorted(groups, key=_rank_sort_key):
+
+            if len(groups[rank]) >= 4:
+
+                return groups[rank][:4], "bomb", 0
+
+        return [sorted_hand[0]], "single", 0
+
+
+
+    if card_type == "single_series":
+
+        numeric_ranks = [r for r in groups if r not in ("2", "BL", "RB")]
+
+        numeric_ranks.sort(key=_rank_sort_key)
+
+        best_run: list[str] = []
+
+        run: list[str] = []
+
+        prev_idx: int | None = None
+
+        for rank in numeric_ranks:
+
+            idx = _rank_sort_key(rank)
+
+            if prev_idx is not None and idx == prev_idx + 1:
+
+                run.append(groups[rank][0])
+
+            else:
+
+                run = [groups[rank][0]]
+
+            prev_idx = idx
+
+            if len(run) >= 5 and len(run) > len(best_run):
+
+                best_run = list(run)
+
+        if best_run:
+
+            return best_run, "single_series", 0
+
+        return [sorted_hand[0]], "single", 0
+
+
+
+    if card_type == "couple_series":
+
+        pair_ranks = [r for r, cs in groups.items() if len(cs) >= 2 and r not in ("2", "BL", "RB")]
+
+        pair_ranks.sort(key=_rank_sort_key)
+
+        best_run: list[str] = []
+
+        run: list[str] = []
+
+        prev_idx: int | None = None
+
+        for rank in pair_ranks:
+
+            idx = _rank_sort_key(rank)
+
+            if prev_idx is not None and idx == prev_idx + 1:
+
+                run.extend(groups[rank][:2])
+
+            else:
+
+                run = groups[rank][:2]
+
+            prev_idx = idx
+
+            if len(run) >= 6 and len(run) > len(best_run):
+
+                best_run = list(run)
+
+        if best_run:
+
+            return best_run, "couple_series", 0
+
+        return _pick_next_throw_by_card_type(sorted_hand, "couple", 0)  # type: ignore[misc]
+
+
+
+    # single / four / triple_series / 未知：默认单张逐出
+
+    return [sorted_hand[0]], "single", 0
+
+
+
+
+
+def _plan_lead_actor_plays(
+
+    remaining_hand: list[str],
+
+    *,
+
+    card_type: str,
+
+    minor_size: int,
+
+    library_combo: list[str],
+
+) -> list[tuple[list[str], str, int]]:
+
+    """
+
+    规划牌权角色从当前手牌打完的所有出牌（不含 Pass）。
+
+
+
+    首出优先打牌库组合；之后按牌库条目的 card_type 策略逐轮领出直至手牌为空。
+
+    """
+
+    hand = list(remaining_hand)
+
+    plays: list[tuple[list[str], str, int]] = []
+
+
+
+    lib_in_hand = [c for c in library_combo if c in hand]
+
+    if lib_in_hand:
+
+        plays.append((lib_in_hand, card_type, minor_size))
+
+        hand = _remove_cards(hand, lib_in_hand)
+
+
+
+    while hand:
+
+        nxt = _pick_next_throw_by_card_type(hand, card_type, minor_size)
+
+        if not nxt:
+
+            break
+
+        cards, ct, ms = nxt
+
+        plays.append((cards, ct, ms))
+
+        hand = _remove_cards(hand, cards)
+
+
+
+    return plays
+
+
+
+
+
+def build_library_followup_steps(
+
+    *,
+
+    lead_actor: str,
+
+    picked_item: dict[str, Any],
+
+    start_step: int,
+
+    role_count: int = 3,
+
+    payload: dict[str, Any] | None = None,
+
+    scenario_steps: list[dict[str, Any]] | None = None,
+
+) -> list[dict[str, Any]]:
+
+    """
+
+    牌权角色按牌库牌型策略持续领出，其余角色 Pass，直到该角色手牌打完。
+
+
+
+    手牌来源：组牌 payload 中该角色 Chair* 分配 − 场景 steps 中已打出的牌。
+
+    """
+
+    card_type = str(picked_item.get("card_type") or "single")
+
+    minor_size = int(picked_item.get("minor_size") or 0)
+
+    cards_label = str(picked_item.get("cards") or "")
+
+    library_combo = _resolve_combo_enums(picked_item)
+
+
+
+    remaining: list[str] = []
+
+    if payload:
+
+        full_hand = _hand_enums_from_payload(payload, lead_actor)
+
+        played = _cards_played_by_actor(scenario_steps or [], lead_actor)
+
+        remaining = _remove_cards(full_hand, played)
+
+
+
+    if not remaining and library_combo:
+
+        remaining = list(library_combo)
+
+
+
+    if not remaining:
+
+        return []
+
+
+
+    planned = _plan_lead_actor_plays(
+
+        remaining,
+
+        card_type=card_type,
+
+        minor_size=minor_size,
+
+        library_combo=library_combo,
+
+    )
+
+    if not planned:
+
+        return []
+
+
+
+    steps: list[dict[str, Any]] = []
+
+    step_no = start_step
+
+    round_idx = 0
+
+    for throw_cards, throw_type, throw_minor in planned:
+
+        round_idx += 1
+
+        purpose_suffix = f"第{round_idx}轮" if round_idx > 1 else "牌库续出"
+
+        steps.append(
+
+            {
+
+                "step": step_no,
+
+                "actor": str(lead_actor),
+
+                "action": "Btn_Throw",
+
+                "cards": list(throw_cards),
+
+                "card_type": throw_type,
+
+                "minor_size": throw_minor,
+
+                "purpose": f"{lead_actor}号{purpose_suffix}（{cards_label or throw_type}）",
+
+                "expected_result": "success",
+
+                "source": "library_followup",
+
+            }
+
+        )
+
+        step_no += 1
+
+        for role in _roles_in_pass_order(str(lead_actor), role_count):
+
+            steps.append(
+
+                {
+
+                    "step": step_no,
+
+                    "actor": role,
+
+                    "action": "Btn_Pass",
+
+                    "cards": [],
+
+                    "card_type": None,
+
+                    "minor_size": None,
+
+                    "purpose": f"{role}号不出（{lead_actor}号续出第{round_idx}轮）",
+
+                    "expected_result": "success",
+
+                    "source": "library_followup",
+
+                }
+
+            )
+
+            step_no += 1
+
+    return steps
+
+
+
+
+
+def build_full_play_script(
+
+    scenario_json: dict[str, Any],
+
+    fill_meta: dict[str, Any],
+
+    payload: dict[str, Any] | None = None,
+
+    *,
+
+    role_count: int = 3,
+
+) -> dict[str, Any]:
+
+    """
+
+    合并场景原始 play_sequence 与牌权角色打完手牌的续出步骤。
+
+
+
+    :return: {
+
+        scenario_steps, extension_steps, full_play_sequence,
+
+        lead_actor, lead_library_item, ...
+
+    }
+
+    """
+
+    base_seq = copy.deepcopy(scenario_json.get("play_sequence") or [])
+
+    if not isinstance(base_seq, list):
+
+        base_seq = []
+
+
+
+    normalized_base: list[dict[str, Any]] = []
+
+    for i, step in enumerate(base_seq):
+
+        if not isinstance(step, dict):
+
+            continue
+
+        row = copy.deepcopy(step)
+
+        row.setdefault("step", i + 1)
+
+        row.setdefault("source", "scenario")
+
+        normalized_base.append(row)
+
+
+
+    lead_actor = resolve_lead_actor_after_play_sequence(normalized_base, role_count=role_count)
+
+    picked, pick_source = _resolve_lead_library_item(fill_meta, lead_actor, scenario_json)
+
+    start_step = (max(int(s.get("step") or 0) for s in normalized_base) + 1) if normalized_base else 1
+
+
+
+    extension: list[dict[str, Any]] = []
+
+    extension_note = ""
+
+    drain_rounds = 0
+
+    if picked:
+
+        extension = build_library_followup_steps(
+
+            lead_actor=lead_actor,
+
+            picked_item=picked,
+
+            start_step=start_step,
+
+            role_count=role_count,
+
+            payload=payload,
+
+            scenario_steps=normalized_base,
+
+        )
+
+        drain_rounds = sum(
+
+            1 for s in extension if s.get("action") == "Btn_Throw" and str(s.get("actor")) == str(lead_actor)
+
+        )
+
+        if not extension:
+
+            extension_note = "牌库条目无法解析或组牌后该角色无剩余手牌"
+
+        elif pick_source == "library_catalog":
+
+            extension_note = (
+
+                f"组牌阶段未选中牌库条目（可能已全部标记为已出），已从牌型库兜底；"
+
+                f"牌权角色 {lead_actor} 续出 {drain_rounds} 轮直至手牌打完"
+
+            )
+
+        else:
+
+            extension_note = f"牌权角色 {lead_actor} 按牌库牌型 {picked.get('card_type')} 续出 {drain_rounds} 轮直至手牌打完"
+
+    else:
+
+        extension_note = (
+
+            f"牌权角色 {lead_actor} 在牌型库中无可用组合"
+
+            f"（card_type={infer_card_type_for_role(scenario_json, lead_actor)[0]}）"
+
+        )
+
+
+
+    full_seq = normalized_base + extension
+
+    return {
+
+        "scenario_title": scenario_json.get("scenario_title", ""),
+
+        "lead_actor": lead_actor,
+
+        "lead_library_item": picked,
+
+        "lead_library_source": pick_source,
+
+        "extension_note": extension_note,
+
+        "drain_rounds": drain_rounds,
+
+        "scenario_steps": normalized_base,
+
+        "extension_steps": extension,
+
+        "full_play_sequence": full_seq,
+
+        "role_count": role_count,
+
+    }
+
+

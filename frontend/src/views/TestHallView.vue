@@ -47,8 +47,10 @@ import { clearSimulatedRobots, simulateRobots } from '@/api/devices'
 import {
   fetchMakeDealConfig,
   previewMakeDeal,
+  previewPlayScript,
   startMakeDeal,
   type MakeDealConfig,
+  type MakeDealPlayScriptResult,
   type MakeDealPreviewResult,
 } from '@/api/makedeal'
 
@@ -1854,6 +1856,74 @@ function mockDealScenarioLabel(id: string) {
   if (!item) return id
   return `${item.test_case_title} · ${item.title}`
 }
+
+// ---- Mock 完整场景剧本 ----
+const mockScriptVisible = ref(false)
+const mockScriptLoading = ref(false)
+const mockScriptScenarioId = ref('')
+const mockScriptResult = ref<MakeDealPlayScriptResult | null>(null)
+
+async function openMockScriptDialog() {
+  closeMockMenu()
+  if (!selectedAppId.value) {
+    ElMessage.warning('请先选择测试应用')
+    return
+  }
+  mockScriptScenarioId.value = ''
+  mockScriptResult.value = null
+  mockScriptVisible.value = true
+  await loadScenarioLibrary()
+}
+
+async function handleMockScriptPreview() {
+  if (!mockScriptScenarioId.value) {
+    ElMessage.warning('请选择测试场景')
+    return
+  }
+  mockScriptLoading.value = true
+  try {
+    const { data } = await previewPlayScript(mockScriptScenarioId.value)
+    mockScriptResult.value = data
+    ElMessage.success(`剧本已生成（${data.full_play_sequence.length} 步）`)
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '生成剧本失败')
+  } finally {
+    mockScriptLoading.value = false
+  }
+}
+
+function buildMockScriptCopyPayload(result: MakeDealPlayScriptResult) {
+  return {
+    scenario_title: result.scenario_title,
+    test_case_title: result.test_case_title,
+    lead_actor: result.lead_actor,
+    role_count: result.role_count,
+    lead_library_source: result.lead_library_source ?? '',
+    extension_note: result.extension_note ?? '',
+    drain_rounds: result.drain_rounds ?? 0,
+    scenario_steps: result.scenario_steps,
+    extension_steps: result.extension_steps,
+    full_play_sequence: result.full_play_sequence,
+    lead_library_item: result.lead_library_item ?? null,
+  }
+}
+
+async function copyMockScriptJson() {
+  const result = mockScriptResult.value
+  if (!result?.full_play_sequence?.length) return
+  const text = JSON.stringify(buildMockScriptCopyPayload(result), null, 2)
+  try {
+    await navigator.clipboard.writeText(text)
+    const rounds = result.drain_rounds ?? 0
+    ElMessage.success(
+      rounds > 0
+        ? `已复制完整剧本（场景 ${result.scenario_steps.length} 步 + 续出 ${rounds} 轮）`
+        : `已复制剧本（仅场景 ${result.scenario_steps.length} 步，无牌库续出）`,
+    )
+  } catch {
+    ElMessage.error('复制失败')
+  }
+}
 </script>
 
 <template>
@@ -1893,6 +1963,9 @@ function mockDealScenarioLabel(id: string) {
               </button>
               <button type="button" class="mock-menu-item mock-menu-item--primary" @click="openMockDealDialog">
                 模拟场景发牌
+              </button>
+              <button type="button" class="mock-menu-item mock-menu-item--primary" @click="openMockScriptDialog">
+                完整场景剧本
               </button>
             </div>
           </div>
@@ -3401,6 +3474,98 @@ function mockDealScenarioLabel(id: string) {
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- Mock：完整场景剧本（play_sequence + 牌库续出） -->
+    <el-dialog
+      v-model="mockScriptVisible"
+      title="Mock · 完整场景剧本"
+      width="820px"
+      :close-on-click-modal="false"
+      destroy-on-close
+      class="mock-script-dialog"
+    >
+      <div v-loading="mockScriptLoading" class="mock-deal-body">
+        <p class="mock-deal-desc">
+          合并场景原始 play_sequence 与牌权续出：场景结束后牌权落在最后出牌角色，该角色打出牌库组合，其余角色 Pass。
+        </p>
+        <div class="mock-deal-field">
+          <label>选择场景</label>
+          <el-select
+            v-model="mockScriptScenarioId"
+            placeholder="从当前 App 场景库选择"
+            filterable
+            class="mock-deal-select"
+            @change="mockScriptResult = null"
+          >
+            <el-option
+              v-for="item in scenarioLibrary"
+              :key="item.id"
+              :label="`${item.test_case_title} · ${item.title}`"
+              :value="item.id"
+            />
+          </el-select>
+        </div>
+        <div v-if="mockScriptResult" class="mock-deal-preview">
+          <div class="mock-deal-preview-head">
+            <strong>{{ mockScriptResult.scenario_title }}</strong>
+            <span v-if="mockScriptResult.test_case_title">{{ mockScriptResult.test_case_title }}</span>
+          </div>
+          <p class="mock-script-meta">
+            牌权角色：<code>{{ mockScriptResult.lead_actor }}</code>
+            · 场景步数 {{ mockScriptResult.scenario_steps.length }}
+            · 续出 {{ mockScriptResult.drain_rounds ?? 0 }} 轮（{{ mockScriptResult.extension_steps.length }} 步）
+            · 合计 {{ mockScriptResult.full_play_sequence.length }} 步
+          </p>
+          <p v-if="mockScriptResult.extension_note" class="mock-script-meta mock-script-note">
+            {{ mockScriptResult.extension_note }}
+          </p>
+          <p v-if="mockScriptResult.lead_library_item" class="mock-script-meta">
+            牌库续出：{{ mockScriptResult.lead_library_item.card_type }}
+            #{{ mockScriptResult.lead_library_item.item_id }}
+            · {{ mockScriptResult.lead_library_item.cards }}
+            → {{ (mockScriptResult.lead_library_item.combo_enums || []).join(', ') }}
+          </p>
+          <el-alert
+            v-if="mockScriptResult.extension_steps.length === 0"
+            type="warning"
+            :closable="false"
+            show-icon
+            title="未生成牌库续出步骤"
+            :description="mockScriptResult.extension_note || '牌权角色在组牌阶段未匹配到牌库条目，或 combo 解析失败。若该 App 曾大量发牌，牌库条目可能已全部标记为已出。'"
+            class="mock-script-alert"
+          />
+          <el-alert
+            v-else-if="mockScriptResult.lead_library_source === 'library_catalog'"
+            type="info"
+            :closable="false"
+            show-icon
+            title="牌库续出来自兜底选取"
+            :description="mockScriptResult.extension_note || '组牌阶段未选中条目，已从牌型库直接选取用于剧本预览。'"
+            class="mock-script-alert"
+          />
+          <div v-if="mockScriptResult.scenario_steps.length" class="mock-script-block">
+            <div class="mock-deal-fill-title">scenario_steps（场景原始步骤，{{ mockScriptResult.scenario_steps.length }} 步）</div>
+            <pre class="mock-deal-json mock-script-json">{{ JSON.stringify(mockScriptResult.scenario_steps, null, 2) }}</pre>
+          </div>
+          <div v-if="mockScriptResult.extension_steps.length" class="mock-script-block">
+            <div class="mock-deal-fill-title">extension_steps（牌库续出，{{ mockScriptResult.extension_steps.length }} 步）</div>
+            <pre class="mock-deal-json mock-script-json">{{ JSON.stringify(mockScriptResult.extension_steps, null, 2) }}</pre>
+          </div>
+          <div class="mock-script-block">
+            <div class="mock-deal-fill-title">full_play_sequence（合并后完整序列，{{ mockScriptResult.full_play_sequence.length }} 步）</div>
+            <pre class="mock-deal-json mock-script-json">{{ JSON.stringify(mockScriptResult.full_play_sequence, null, 2) }}</pre>
+          </div>
+        </div>
+        <p v-else-if="mockScriptScenarioId" class="mock-deal-empty-hint">点击「生成剧本」预览完整 play_sequence</p>
+      </div>
+      <template #footer>
+        <el-button @click="mockScriptVisible = false">关闭</el-button>
+        <el-button :disabled="!mockScriptScenarioId" @click="handleMockScriptPreview">生成剧本</el-button>
+        <el-button type="primary" :disabled="!mockScriptResult?.full_play_sequence?.length" @click="copyMockScriptJson">
+          复制完整剧本
+        </el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -3713,10 +3878,25 @@ function mockDealScenarioLabel(id: string) {
   padding: 12px;
   font-size: 11px;
   line-height: 1.45;
-  max-height: 280px;
+  max-height: 360px;
   overflow: auto;
   background: #0f172a;
   color: #e2e8f0;
+}
+
+.mock-script-meta {
+  font-size: 13px;
+  color: #475569;
+  margin: 8px 0;
+}
+
+.mock-script-meta code {
+  color: #047857;
+  font-weight: 600;
+}
+
+.mock-script-json {
+  max-height: 480px;
 }
 
 .mock-deal-empty-hint {

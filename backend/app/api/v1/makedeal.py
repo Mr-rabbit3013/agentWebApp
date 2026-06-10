@@ -2,13 +2,18 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.business.make_deal_service import build_make_deal_payload_from_scenario, post_make_deal_start
+from app.business.make_deal_service import (
+    build_make_deal_payload_from_scenario,
+    build_play_script_preview_from_scenario,
+    post_make_deal_start,
+)
 from app.core.config import settings
 from app.core.database import get_db
 from app.models import TestCaseModel, TestScenarioModel
 from app.schemas.deck_config import AppDeckConfig, deck_config_from_app
 from app.schemas.makedeal import (
     MakeDealConfigOut,
+    MakeDealPlayScriptResponse,
     MakeDealPreviewRequest,
     MakeDealPreviewResponse,
     MakeDealStartRequest,
@@ -90,6 +95,65 @@ async def preview_make_deal_payload(
         test_case_title=case_title,
         init_hands_summary=init_summary,
         fill_meta=fill_meta,
+    )
+
+
+@router.post("/play-script-preview", response_model=MakeDealPlayScriptResponse)
+async def preview_play_script(
+    body: MakeDealPreviewRequest,
+    db: AsyncSession = Depends(get_db),
+) -> MakeDealPlayScriptResponse:
+    """场景 play_sequence + 牌权续出（牌库组合）→ 完整 Mock 剧本 JSON。"""
+    scenario = await _load_scenario(db, body.test_scenario_id)
+    deck_cfg, role_count = await _load_app_deal_context(db, scenario)
+    sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
+
+    played_svc = CardTypePlayedService(db)
+    played = await played_svc.get_played_set(scenario.app_id)
+
+    try:
+        result = build_play_script_preview_from_scenario(
+            sj,
+            app_id=scenario.app_id,
+            played_item_ids=played,
+            razz_value=settings.make_deal_razz_value,
+            banker=settings.make_deal_banker,
+            room_id=settings.make_deal_room_id,
+            deck_config=deck_cfg,
+            role_count=role_count,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    case_title = ""
+    if scenario.test_case_id:
+        case = await db.get(TestCaseModel, scenario.test_case_id)
+        if case:
+            case_title = case.title or ""
+
+    backend = sj.get("backend_payload") or {}
+    init_hands = backend.get("init_hands") or (sj.get("table_state") or {}).get("hands") or {}
+    init_summary = {
+        str(k): [str(c) for c in (v or [])]
+        for k, v in (init_hands.items() if isinstance(init_hands, dict) else [])
+    }
+
+    script = result["play_script"]
+    return MakeDealPlayScriptResponse(
+        scenario_title=scenario.title or "",
+        test_case_title=case_title,
+        lead_actor=str(script.get("lead_actor") or ""),
+        role_count=int(script.get("role_count") or role_count),
+        scenario_steps=script.get("scenario_steps") or [],
+        extension_steps=script.get("extension_steps") or [],
+        full_play_sequence=script.get("full_play_sequence") or [],
+        lead_library_item=script.get("lead_library_item"),
+        lead_library_source=str(script.get("lead_library_source") or ""),
+        extension_note=str(script.get("extension_note") or ""),
+        drain_rounds=int(script.get("drain_rounds") or 0),
+        payload=result["payload"],
+        fill_meta=result["fill_meta"],
+        init_hands_summary=init_summary,
     )
 
 

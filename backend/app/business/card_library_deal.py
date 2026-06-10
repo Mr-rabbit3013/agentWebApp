@@ -10,6 +10,7 @@ from app.core.automation_enums import (
     MAKE_DEAL_RANK_OFFSET,
     MAKE_DEAL_SUIT_BASE,
     card_enums_to_make_deal_ids,
+    make_deal_id_to_card_enum,
 )
 from app.schemas.deck_config import AppDeckConfig, normalize_deck_config
 from app.services.card_type_service import card_type_service
@@ -145,6 +146,40 @@ def make_deal_id_to_label(card_id: int) -> str:
     return base
 
 
+def library_cards_str_to_card_enums(cards_str: str) -> list[str]:
+    """牌库 cards 字段 → Card_* 枚举列表（用于剧本续出，与发牌 ID 分配解耦）。"""
+    if not cards_str or not str(cards_str).strip():
+        return []
+
+    tokens: list[str] = []
+    for segment in str(cards_str).split("_"):
+        tokens.extend(t.strip() for t in segment.split(",") if t.strip())
+
+    rank_usage: dict[str, int] = {}
+    color_cycle = ("R", "B")
+    result: list[str] = []
+    for token in tokens:
+        rank = _normalize_rank_token(token)
+        if rank == "BL":
+            result.append("Card_BL")
+            continue
+        if rank == "RB":
+            result.append("Card_RB")
+            continue
+        idx = rank_usage.get(rank, 0)
+        color = color_cycle[idx % len(color_cycle)]
+        rank_usage[rank] = idx + 1
+        result.append(f"Card_{color}{rank}")
+    return result
+
+
+def combo_enums_for_library_item(combo_deal_ids: list[int], cards_str: str) -> list[str]:
+    """优先用实际分配的造牌 ID，否则从牌库 cards 字符串推导 Card_*。"""
+    if combo_deal_ids:
+        return [make_deal_id_to_card_enum(int(i)) for i in combo_deal_ids]
+    return library_cards_str_to_card_enums(cards_str)
+
+
 def expand_library_cards_to_deal_ids(
     cards_str: str,
     used: set[int],
@@ -202,6 +237,47 @@ def expand_library_cards_to_deal_ids(
         rank_usage[rank] = idx + 1
 
     return result
+
+
+def infer_card_type_for_role(scenario_json: dict[str, Any], role: str) -> tuple[str, int]:
+    """从 play_sequence / robot_script / card_type_plan 推断角色主牌型。"""
+    return _infer_card_type_for_role(scenario_json, role)
+
+
+def pick_library_item_for_script(
+    card_type: str,
+    minor_size: int,
+    *,
+    skip_item_ids: set[int] | None = None,
+) -> dict[str, Any] | None:
+    """
+    剧本续出专用：不受「已出牌库条目」限制，从牌型库选一条可解析的组合。
+
+    组牌阶段若条目均已标记为已出，fill_meta 中可能没有牌权角色的 picked_item；
+    预览完整剧本时仍需要展示续出步骤。
+    """
+    skip_item_ids = skip_item_ids or set()
+    for item in card_type_service.list_items_by_type(card_type, minor_size=minor_size):
+        iid = int(item.get("id", -1))
+        if iid in skip_item_ids:
+            continue
+        cards_str = str(item.get("cards") or "")
+        if not cards_str.strip():
+            continue
+        try:
+            combo_enums = combo_enums_for_library_item([], cards_str)
+        except ValueError:
+            continue
+        if combo_enums:
+            return {
+                "item_id": iid,
+                "cards": cards_str,
+                "card_type": card_type,
+                "minor_size": minor_size,
+                "combo_deal_ids": [],
+                "combo_enums": combo_enums,
+            }
+    return None
 
 
 def _infer_card_type_for_role(scenario_json: dict[str, Any], role: str) -> tuple[str, int]:
@@ -328,6 +404,8 @@ def build_full_deal_from_scenario(
                     "minor_size": minor_size,
                     "item_id": library_item.get("id"),
                     "cards": library_item.get("cards"),
+                    "combo_deal_ids": combo_ids,
+                    "combo_enums": combo_enums_for_library_item(combo_ids, str(library_item.get("cards") or "")),
                 }
             )
 
@@ -368,6 +446,10 @@ def build_full_deal_from_scenario(
                     "minor_size": 0,
                     "item_id": bottom_item.get("id"),
                     "cards": bottom_item.get("cards"),
+                    "combo_deal_ids": bottom_combo,
+                    "combo_enums": combo_enums_for_library_item(
+                        bottom_combo, str(bottom_item.get("cards") or "")
+                    ),
                 }
             )
 

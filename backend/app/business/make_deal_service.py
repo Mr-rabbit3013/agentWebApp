@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from app.business.card_library_deal import build_full_deal_from_scenario
+from app.business.scenario_play_script import build_full_play_script
 from app.core.config import settings
 from app.schemas.deck_config import AppDeckConfig, normalize_deck_config
 
@@ -38,6 +39,33 @@ def build_make_deal_payload_from_scenario(
         role_count=role_count,
     )
     return payload, meta
+
+
+def build_play_script_preview_from_scenario(
+    scenario_json: dict[str, Any],
+    *,
+    app_id: str,
+    played_item_ids: set[tuple[str, int]] | None = None,
+    razz_value: int | None = None,
+    banker: int | None = None,
+    room_id: int | None = None,
+    deck_config: dict[str, Any] | AppDeckConfig | None = None,
+    role_count: int | None = None,
+) -> dict[str, Any]:
+    """组牌 + 完整 play_sequence（含牌库续出）。"""
+    payload, fill_meta = build_full_deal_from_scenario(
+        scenario_json,
+        app_id=app_id,
+        played_item_ids=played_item_ids or set(),
+        razz_value=razz_value if razz_value is not None else settings.make_deal_razz_value,
+        banker=banker if banker is not None else settings.make_deal_banker,
+        room_id=room_id if room_id is not None else settings.make_deal_room_id,
+        deck_config=normalize_deck_config(deck_config) if deck_config else None,
+        role_count=role_count,
+    )
+    rc = int(role_count or fill_meta.get("role_count") or 3)
+    play_script = build_full_play_script(scenario_json, fill_meta, payload, role_count=rc)
+    return {"payload": payload, "fill_meta": fill_meta, "play_script": play_script}
 
 
 async def post_make_deal_start(payload: dict[str, Any]) -> dict[str, Any]:

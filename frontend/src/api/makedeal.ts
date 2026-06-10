@@ -29,7 +29,40 @@ export interface MakeDealFillMeta {
     minor_size: number
     item_id: number
     cards: string
+    combo_deal_ids?: number[]
+    combo_enums?: string[]
   }>
+}
+
+export type MakeDealPickedItem = NonNullable<MakeDealFillMeta['picked_items']>[number]
+
+export interface PlayScriptStep {
+  step: number
+  actor: string
+  action: string
+  cards: string[]
+  card_type?: string | null
+  minor_size?: number | null
+  purpose?: string
+  expected_result?: string
+  source?: string
+}
+
+export interface MakeDealPlayScriptResult {
+  scenario_title: string
+  test_case_title: string
+  lead_actor: string
+  role_count: number
+  scenario_steps: PlayScriptStep[]
+  extension_steps: PlayScriptStep[]
+  full_play_sequence: PlayScriptStep[]
+  lead_library_item?: MakeDealPickedItem | null
+  lead_library_source?: string
+  extension_note?: string
+  drain_rounds?: number
+  payload: Record<string, unknown>
+  fill_meta?: MakeDealFillMeta
+  init_hands_summary: Record<string, string[]>
 }
 
 export interface MakeDealStartResult {
@@ -46,6 +79,12 @@ export function fetchMakeDealConfig() {
 
 export function previewMakeDeal(testScenarioId: string) {
   return http.post<MakeDealPreviewResult>('/makedeal/preview', {
+    test_scenario_id: testScenarioId,
+  })
+}
+
+export function previewPlayScript(testScenarioId: string) {
+  return http.post<MakeDealPlayScriptResult>('/makedeal/play-script-preview', {
     test_scenario_id: testScenarioId,
   })
 }

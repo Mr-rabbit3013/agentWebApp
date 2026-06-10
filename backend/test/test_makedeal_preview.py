@@ -28,6 +28,7 @@ from app.business.card_library_deal import (  # noqa: E402
     build_full_deal_from_scenario,
     make_deal_id_to_label,
 )
+from app.business.make_deal_service import build_play_script_preview_from_scenario  # noqa: E402
 from app.core.automation_enums import card_enum_to_make_deal_id  # noqa: E402
 from app.schemas.deck_config import AppDeckConfig  # noqa: E402
 from app.services.card_type_service import card_type_service  # noqa: E402
@@ -141,7 +142,14 @@ def _format_card_line(index: int, card: dict) -> str:
     return f"  {index:02d}. id={card['id']:3d}  {card['label']}  [{tag}]"
 
 
-def print_run_summary(doc: dict) -> None:
+def print_run_summary(
+    doc: dict,
+    *,
+    scenario: dict | None = None,
+    played_item_ids: set[tuple[str, int]] | None = None,
+    deck_config: AppDeckConfig | None = None,
+    role_count: int = 3,
+) -> None:
     print(_console_text(f"\n{'=' * 72}"))
     print(_console_text(f"Run #{doc['run_index']} | {doc['scenario_title']}"))
     print(_console_text(f"{'=' * 72}"))
@@ -185,6 +193,31 @@ def print_run_summary(doc: dict) -> None:
         print(_console_text(f"  {i:03d}. id={int(cid):3d}  {label}"))
     print(f"  payload: Total={'|'.join(total_ids)}")
     print(_console_text(f"\n{'=' * 72}\n"))
+
+    if scenario is not None and deck_config is not None:
+        script = build_play_script_preview_from_scenario(
+            scenario,
+            app_id="test_preview",
+            played_item_ids=played_item_ids or set(),
+            deck_config=deck_config,
+            role_count=role_count,
+        )["play_script"]
+        print(_console_text("--- 完整场景剧本 full_play_sequence ---"))
+        print(_console_text(
+            f"牌权角色: {script.get('lead_actor')} | 场景 {len(script.get('scenario_steps') or [])} 步 "
+            f"+ 续出 {len(script.get('extension_steps') or [])} 步"
+        ))
+        if script.get("lead_library_item"):
+            li = script["lead_library_item"]
+            print(f"  牌库续出: {li.get('cards')} -> {li.get('combo_enums')}")
+        for step in script.get("full_play_sequence") or []:
+            cards = step.get("cards") or []
+            src = step.get("source") or ""
+            print(_console_text(
+                f"  step{step.get('step'):2d} actor={step.get('actor')} {step.get('action')} "
+                f"cards={cards} type={step.get('card_type')} [{src}] {step.get('purpose') or ''}"
+            ))
+        print(_console_text(f"\n{'=' * 72}\n"))
 
 
 def main() -> int:
@@ -231,7 +264,7 @@ def main() -> int:
             played_item_ids=played,
         )
         runs.append(doc)
-        print_run_summary(doc)
+        print_run_summary(doc, scenario=scenario, played_item_ids=played, deck_config=deck_cfg, role_count=args.role_count)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
