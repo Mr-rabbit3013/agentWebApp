@@ -136,6 +136,36 @@ class CardTypeService:
             items = [x for x in items if int(x.get("minor_size", 0)) == minor_size]
         return items
 
+    def match_library_items_for_throw(
+        self,
+        card_type: str,
+        minor_size: Optional[int],
+        cards: List[str],
+    ) -> List[Dict[str, Any]]:
+        """将实际打出的 Card_* 与牌库组合按 rank multiset 匹配。"""
+        if not card_type or not cards:
+            return []
+        from app.business.card_rank_match import card_enums_to_rank_tokens, library_cards_str_to_rank_tokens
+
+        self._ensure_loaded()
+        throw_ranks = card_enums_to_rank_tokens(cards)
+        if not throw_ranks:
+            return []
+        items = self.list_items_by_type(card_type, minor_size=minor_size)
+        matches: List[Dict[str, Any]] = []
+        for item in items:
+            item_ranks = library_cards_str_to_rank_tokens(str(item.get("cards") or ""))
+            if item_ranks != throw_ranks:
+                continue
+            matches.append(
+                {
+                    "type": card_type,
+                    "item_id": int(item.get("id", 0)),
+                    "cards": str(item.get("cards") or ""),
+                }
+            )
+        return matches
+
 
 def _normalize_item(obj: Dict[str, Any]) -> Dict[str, Any]:
     return {

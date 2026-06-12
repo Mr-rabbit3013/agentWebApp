@@ -43,7 +43,6 @@ import {
   type AppScenarioLibraryItem,
   type TestGroup,
 } from '@/api/testGroups'
-import { clearSimulatedRobots, simulateRobots } from '@/api/devices'
 import {
   fetchMakeDealConfig,
   previewMakeDeal,
@@ -53,6 +52,25 @@ import {
   type MakeDealPlayScriptResult,
   type MakeDealPreviewResult,
 } from '@/api/makedeal'
+import {
+  fetchNextAction,
+  fetchRobotInitCommand,
+  fetchRobotSession,
+  mockRobotApplyInit,
+  mockRobotEnterGame,
+  mockRobotPerception,
+  mockRobotRun,
+  mockRobotTick,
+  mockStartRobotSession,
+  reportActionResult,
+  startRobotSession,
+  type RobotExchangeEntry,
+  type RobotMockRunData,
+  type RobotNextActionData,
+  type RobotSessionStartData,
+  type RobotSessionStatusData,
+} from '@/api/robotSessions'
+import { clearSimulatedRobots, fetchDevices, simulateRobots, type ClientDevice } from '@/api/devices'
 
 const apps = ref<AppIdRule[]>([])
 const selectedAppId = ref('')
@@ -80,29 +98,72 @@ const cardTypeDetailMinorSize = ref<number | undefined>(undefined)
 const cardTypeDetailMinorSizes = ref<number[]>([])
 const cardTypePlayedFilter = ref<'all' | 'played' | 'unplayed'>('all')
 
-/** 牌型组合「是否出过」本地记录：appId -> cardType -> itemId -> boolean */
+/** 牌型组合出牌次数：appId -> cardType -> itemId -> count */
 const CARD_PLAYED_STORAGE = 'agent_card_type_played'
 
-type PlayedStore = Record<string, Record<string, Record<string, boolean>>>
+type PlayedCountStore = Record<string, Record<string, Record<string, number>>>
 
-function readPlayedStore(): PlayedStore {
+function normalizePlayedValue(value: unknown): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return Math.max(0, Math.floor(value))
+  if (value === true) return 1
+  return 0
+}
+
+function readPlayedStore(): PlayedCountStore {
   try {
     const raw = localStorage.getItem(CARD_PLAYED_STORAGE)
-    return raw ? (JSON.parse(raw) as PlayedStore) : {}
+    if (!raw) return {}
+    const parsed = JSON.parse(raw) as Record<string, Record<string, Record<string, unknown>>>
+    const store: PlayedCountStore = {}
+    for (const appId of Object.keys(parsed)) {
+      store[appId] = {}
+      for (const cardType of Object.keys(parsed[appId] || {})) {
+        store[appId][cardType] = {}
+        for (const itemId of Object.keys(parsed[appId][cardType] || {})) {
+          const count = normalizePlayedValue(parsed[appId][cardType][itemId])
+          if (count > 0) store[appId][cardType][itemId] = count
+        }
+      }
+    }
+    return store
   } catch {
     return {}
   }
 }
 
-function writePlayedStore(store: PlayedStore) {
+function writePlayedStore(store: PlayedCountStore) {
   localStorage.setItem(CARD_PLAYED_STORAGE, JSON.stringify(store))
 }
 
-function isItemPlayed(cardType: string, itemId: number): boolean {
+function getItemPlayedCount(cardType: string, itemId: number): number {
   const appId = selectedAppId.value
-  if (!appId) return false
+  if (!appId) return 0
   const store = readPlayedStore()
-  return !!store[appId]?.[cardType]?.[String(itemId)]
+  return store[appId]?.[cardType]?.[String(itemId)] || 0
+}
+
+function isItemPlayed(cardType: string, itemId: number): boolean {
+  return getItemPlayedCount(cardType, itemId) > 0
+}
+
+function incrementItemPlayedCount(cardType: string, itemId: number, delta = 1) {
+  const appId = selectedAppId.value
+  if (!appId || delta <= 0) return
+  const store = readPlayedStore()
+  if (!store[appId]) store[appId] = {}
+  if (!store[appId][cardType]) store[appId][cardType] = {}
+  const key = String(itemId)
+  store[appId][cardType][key] = (store[appId][cardType][key] || 0) + delta
+  writePlayedStore(store)
+  playedRevision.value += 1
+  refreshCardTypePlayedCounts()
+}
+
+function markMatchedLibraryItems(items: Array<{ type: string; item_id: number }>) {
+  if (!items.length) return
+  for (const item of items) {
+    incrementItemPlayedCount(item.type, item.item_id, 1)
+  }
 }
 
 function setItemPlayed(cardType: string, itemId: number, played: boolean) {
@@ -111,10 +172,13 @@ function setItemPlayed(cardType: string, itemId: number, played: boolean) {
   const store = readPlayedStore()
   if (!store[appId]) store[appId] = {}
   if (!store[appId][cardType]) store[appId][cardType] = {}
+  const key = String(itemId)
   if (played) {
-    store[appId][cardType][String(itemId)] = true
+    if (!(store[appId][cardType][key] > 0)) {
+      store[appId][cardType][key] = 1
+    }
   } else {
-    delete store[appId][cardType][String(itemId)]
+    delete store[appId][cardType][key]
   }
   writePlayedStore(store)
   playedRevision.value += 1
@@ -125,7 +189,8 @@ function countPlayedInType(cardType: string): number {
   const appId = selectedAppId.value
   if (!appId) return 0
   const bucket = readPlayedStore()[appId]?.[cardType]
-  return bucket ? Object.keys(bucket).length : 0
+  if (!bucket) return 0
+  return Object.values(bucket).reduce((sum, n) => sum + (n || 0), 0)
 }
 
 const cardTypePlayedCounts = ref<Record<string, number>>({})
@@ -144,6 +209,7 @@ const cardTypeDetailItemsDisplay = computed(() => {
   let rows = cardTypeDetailItems.value.map((row) => ({
     ...row,
     played: isItemPlayed(row.type, row.id),
+    playCount: getItemPlayedCount(row.type, row.id),
   }))
   if (cardTypePlayedFilter.value === 'played') {
     rows = rows.filter((r) => r.played)
@@ -1924,6 +1990,367 @@ async function copyMockScriptJson() {
     ElMessage.error('复制失败')
   }
 }
+
+// ---- Mock Robot 会话编排 ----
+const mockRobotVisible = ref(false)
+const mockRobotLoading = ref(false)
+const mockRobotScenarioId = ref('')
+const mockRobotRoleId = ref('0')
+const mockRobotDeviceId = ref('')
+const mockRobotDevices = ref<ClientDevice[]>([])
+const mockRobotSession = ref<RobotSessionStartData | null>(null)
+const mockRobotStatus = ref<RobotSessionStatusData | null>(null)
+const mockRobotRunResult = ref<RobotMockRunData | null>(null)
+const mockRobotPendingAction = ref<RobotNextActionData | null>(null)
+const mockRobotExchangeLog = ref<RobotExchangeEntry[]>([])
+let mockRobotExchangeSeq = 0
+
+const CARD_ENUM_LABEL: Record<string, string> = {
+  Card_BL: '小王',
+  Card_RB: '大王',
+  Card_R3: '红3', Card_B3: '黑3',
+  Card_R4: '红4', Card_B4: '黑4',
+  Card_R5: '红5', Card_B5: '黑5',
+  Card_R6: '红6', Card_B6: '黑6',
+  Card_R7: '红7', Card_B7: '黑7',
+  Card_R8: '红8', Card_B8: '黑8',
+  Card_R9: '红9', Card_B9: '黑9',
+  Card_RX: '红10', Card_BX: '黑10',
+  Card_RJ: '红J', Card_BJ: '黑J',
+  Card_RQ: '红Q', Card_BQ: '黑Q',
+  Card_RK: '红K', Card_BK: '黑K',
+  Card_RA: '红A', Card_BA: '黑A',
+  Card_R2: '红2', Card_B2: '黑2',
+}
+
+const CARD_RANK_ORDER = ['3', '4', '5', '6', '7', '8', '9', 'X', 'J', 'Q', 'K', 'A', '2', 'BL', 'RB']
+
+function cardEnumRank(card: string): string {
+  if (card === 'Card_BL') return 'BL'
+  if (card === 'Card_RB') return 'RB'
+  if (card.startsWith('Card_R') || card.startsWith('Card_B')) return card.slice(6)
+  return card.replace('Card_', '')
+}
+
+function sortCardEnums(cards: string[]): string[] {
+  const rankIndex = (card: string) => {
+    const idx = CARD_RANK_ORDER.indexOf(cardEnumRank(card))
+    return idx >= 0 ? idx : CARD_RANK_ORDER.length
+  }
+  return [...cards].sort((a, b) => {
+    const diff = rankIndex(a) - rankIndex(b)
+    return diff !== 0 ? diff : a.localeCompare(b)
+  })
+}
+
+function formatCardEnum(card: string) {
+  return CARD_ENUM_LABEL[card] || card.replace('Card_', '')
+}
+
+function mockRobotHandCards() {
+  const raw = mockRobotStatus.value?.current_hand || mockRobotPendingAction.value?.current_hand || []
+  return sortCardEnums(raw)
+}
+
+function isCardInPendingAction(card: string) {
+  return mockRobotPendingAction.value?.cards?.includes(card) ?? false
+}
+
+function appendRobotExchange(
+  label: string,
+  method: 'GET' | 'POST',
+  response: unknown,
+  ok: boolean,
+  request?: unknown,
+) {
+  mockRobotExchangeLog.value.unshift({
+    id: ++mockRobotExchangeSeq,
+    at: new Date().toLocaleTimeString(),
+    label,
+    method,
+    request,
+    response,
+    ok,
+  })
+}
+
+async function openMockRobotDialog() {
+  closeMockMenu()
+  if (!selectedAppId.value) {
+    ElMessage.warning('请先选择测试应用')
+    return
+  }
+  mockRobotScenarioId.value = ''
+  mockRobotRoleId.value = '0'
+  mockRobotDeviceId.value = ''
+  mockRobotSession.value = null
+  mockRobotStatus.value = null
+  mockRobotRunResult.value = null
+  mockRobotPendingAction.value = null
+  mockRobotExchangeLog.value = []
+  mockRobotExchangeSeq = 0
+  mockRobotVisible.value = true
+  await Promise.all([loadScenarioLibrary(), loadMockRobotDevices()])
+}
+
+async function loadMockRobotDevices() {
+  try {
+    const { data } = await fetchDevices()
+    mockRobotDevices.value = data || []
+    const simulated = mockRobotDevices.value.filter((d) => d.extra?.simulated)
+    if (simulated.length && !mockRobotDeviceId.value) {
+      mockRobotDeviceId.value = simulated[0].device_id
+    }
+  } catch {
+    mockRobotDevices.value = []
+  }
+}
+
+async function handleMockRobotStart() {
+  if (!mockRobotScenarioId.value) {
+    ElMessage.warning('请选择测试场景')
+    return
+  }
+  if (!mockRobotDeviceId.value) {
+    ElMessage.warning('请选择模拟机器人设备')
+    return
+  }
+  mockRobotLoading.value = true
+  mockRobotRunResult.value = null
+  mockRobotPendingAction.value = null
+  mockRobotExchangeLog.value = []
+  mockRobotExchangeSeq = 0
+  const startBody = {
+    device_id: mockRobotDeviceId.value,
+    scenario_id: mockRobotScenarioId.value,
+    robot_role_id: mockRobotRoleId.value,
+  }
+  try {
+    const { data: resp } = await startRobotSession(startBody)
+    appendRobotExchange('POST /robot-sessions/start', 'POST', resp, resp.code === 0, startBody)
+    if (resp.code !== 0 || !resp.data) {
+      ElMessage.error(resp.message || '启动会话失败')
+      return
+    }
+    mockRobotSession.value = resp.data
+    mockRobotStatus.value = null
+    ElMessage.success(`会话已启动 ${resp.data.session_id}`)
+    await refreshMockRobotStatus(true)
+    await handleRobotPrepEnterGame()
+    await handleRobotPrepApplyInit()
+    await handleRobotPrepPerception()
+  } catch (e: any) {
+    const err = e?.response?.data || { message: e?.message }
+    appendRobotExchange('POST /robot-sessions/start', 'POST', err, false, startBody)
+    ElMessage.error(e?.response?.data?.detail || e?.response?.data?.message || '启动失败')
+  } finally {
+    mockRobotLoading.value = false
+  }
+}
+
+async function refreshMockRobotStatus(silent = false) {
+  if (!mockRobotSession.value?.session_id) return
+  const sid = mockRobotSession.value.session_id
+  const { data: resp } = await fetchRobotSession(sid)
+  if (!silent) {
+    appendRobotExchange(`GET /robot-sessions/${sid}`, 'GET', resp, resp.code === 0)
+  }
+  if (resp.code === 0 && resp.data) {
+    mockRobotStatus.value = resp.data
+  }
+}
+
+async function handleRobotPrepEnterGame() {
+  if (!mockRobotSession.value?.session_id) return
+  const sid = mockRobotSession.value.session_id
+  const { data: resp } = await mockRobotEnterGame(sid)
+  appendRobotExchange(`POST /robot-sessions/mock/${sid}/enter-game`, 'POST', resp, resp.code === 0)
+  await refreshMockRobotStatus(true)
+}
+
+async function handleRobotPrepApplyInit() {
+  if (!mockRobotSession.value?.session_id) return
+  const sid = mockRobotSession.value.session_id
+  const { data: resp } = await mockRobotApplyInit(sid)
+  appendRobotExchange(`POST /robot-sessions/mock/${sid}/apply-init`, 'POST', resp, resp.code === 0)
+  const initReq = { robot_role_id: mockRobotRoleId.value }
+  const initResp = await fetchRobotInitCommand(sid, mockRobotRoleId.value)
+  appendRobotExchange(
+    `GET /robot-sessions/${sid}/init-command`,
+    'GET',
+    initResp.data,
+    initResp.data.code === 0,
+    initReq,
+  )
+  await refreshMockRobotStatus(true)
+}
+
+async function handleRobotPrepPerception() {
+  if (!mockRobotSession.value?.session_id) return
+  const sid = mockRobotSession.value.session_id
+  const { data: resp } = await mockRobotPerception(sid)
+  appendRobotExchange(`POST /robot-sessions/mock/${sid}/perception`, 'POST', resp, resp.code === 0)
+  await refreshMockRobotStatus(true)
+}
+
+async function handleRobotFetchNextAction() {
+  if (!mockRobotSession.value?.session_id) return
+  mockRobotLoading.value = true
+  const sid = mockRobotSession.value.session_id
+  const req = { robot_role_id: mockRobotRoleId.value }
+  try {
+    const { data: resp } = await fetchNextAction(sid, mockRobotRoleId.value)
+    appendRobotExchange(
+      `GET /robot-sessions/${sid}/next-action`,
+      'GET',
+      resp,
+      resp.code === 0,
+      req,
+    )
+    if (resp.code !== 0) {
+      ElMessage.warning(resp.message || '暂无待执行动作')
+      mockRobotPendingAction.value = null
+      return
+    }
+    if (!resp.data) {
+      ElMessage.info(resp.message || 'no_pending_action')
+      mockRobotPendingAction.value = null
+      return
+    }
+    mockRobotPendingAction.value = resp.data
+    ElMessage.success(`已获取 Action：step ${resp.data.step} · ${resp.data.command}`)
+    await refreshMockRobotStatus(true)
+  } catch (e: any) {
+    appendRobotExchange(
+      `GET /robot-sessions/${sid}/next-action`,
+      'GET',
+      e?.response?.data || e?.message,
+      false,
+      req,
+    )
+    ElMessage.error(e?.response?.data?.detail || '获取 Action 失败')
+  } finally {
+    mockRobotLoading.value = false
+  }
+}
+
+async function handleRobotReportResult() {
+  const action = mockRobotPendingAction.value
+  if (!mockRobotSession.value?.session_id || !action) {
+    ElMessage.warning('请先获取当前 Action')
+    return
+  }
+  mockRobotLoading.value = true
+  const sid = mockRobotSession.value.session_id
+  const resultBody = {
+    robot_role_id: mockRobotRoleId.value,
+    status: 'success' as const,
+    before_snapshot: {
+      table_state: { current_turn: mockRobotRoleId.value },
+      hands: {},
+    },
+    after_snapshot: {
+      table_state: { current_turn: mockRobotRoleId.value },
+      hands: {},
+    },
+    robot_raw: {
+      code: 0,
+      message: 'ok',
+      data: {
+        executed_command: action.command,
+        actual_cards: action.cards,
+      },
+    },
+    compare_result: 'pass',
+  }
+  try {
+    const { data: resp } = await reportActionResult(sid, action.action_id, resultBody)
+    appendRobotExchange(
+      `POST /robot-sessions/${sid}/actions/${action.action_id}/result`,
+      'POST',
+      resp,
+      resp.code === 0,
+      resultBody,
+    )
+    if (resp.code !== 0) {
+      ElMessage.error(resp.message || '汇报结果失败')
+      return
+    }
+    const matched = resp.data?.matched_library_items || []
+    if (matched.length) {
+      markMatchedLibraryItems(matched)
+    }
+    mockRobotPendingAction.value = null
+    const matchHint = matched.length
+      ? `，已标记 ${matched.length} 个牌型组合（出牌 +1）`
+      : action.command === 'Btn_Throw' && (resp.data?.played_cards?.length || action.cards?.length)
+        ? '，未匹配到牌库组合'
+        : ''
+    ElMessage.success(`已存储 step ${action.step} 执行结果${matchHint}`)
+    await refreshMockRobotStatus(true)
+    await handleRobotPrepPerception()
+  } catch (e: any) {
+    appendRobotExchange(
+      `POST /robot-sessions/${sid}/actions/${action.action_id}/result`,
+      'POST',
+      e?.response?.data || e?.message,
+      false,
+      resultBody,
+    )
+    ElMessage.error(e?.response?.data?.detail || '汇报结果失败')
+  } finally {
+    mockRobotLoading.value = false
+  }
+}
+
+async function handleMockRobotTick() {
+  if (!mockRobotSession.value?.session_id) return
+  mockRobotLoading.value = true
+  try {
+    const { data: resp } = await mockRobotTick(mockRobotSession.value.session_id)
+    appendRobotExchange('POST mock/tick', 'POST', resp, resp.code === 0)
+    if (resp.code !== 0) {
+      ElMessage.error(resp.message || '单步推进失败')
+      return
+    }
+    const matched = resp.data?.detail?.result?.matched_library_items
+    if (Array.isArray(matched) && matched.length) {
+      markMatchedLibraryItems(matched)
+    }
+    await refreshMockRobotStatus(true)
+    ElMessage.success(resp.data?.completed ? '会话已完成' : `tick: ${resp.data?.action}`)
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || 'tick 失败')
+  } finally {
+    mockRobotLoading.value = false
+  }
+}
+
+async function handleMockRobotRun() {
+  if (!mockRobotSession.value?.session_id) return
+  mockRobotLoading.value = true
+  try {
+    const { data: resp } = await mockRobotRun(mockRobotSession.value.session_id)
+    appendRobotExchange('POST mock/run', 'POST', resp, resp.code === 0)
+    if (resp.code !== 0 || !resp.data) {
+      ElMessage.error(resp.message || '自动跑通失败')
+      return
+    }
+    mockRobotRunResult.value = resp.data
+    for (const tick of resp.data.ticks || []) {
+      const matched = tick.detail?.result?.matched_library_items
+      if (Array.isArray(matched) && matched.length) {
+        markMatchedLibraryItems(matched)
+      }
+    }
+    await refreshMockRobotStatus(true)
+    ElMessage.success(`跑通完成：执行 ${resp.data.actions_executed} 个动作，phase=${resp.data.final_phase}`)
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '跑通失败')
+  } finally {
+    mockRobotLoading.value = false
+  }
+}
 </script>
 
 <template>
@@ -1966,6 +2393,9 @@ async function copyMockScriptJson() {
               </button>
               <button type="button" class="mock-menu-item mock-menu-item--primary" @click="openMockScriptDialog">
                 完整场景剧本
+              </button>
+              <button type="button" class="mock-menu-item mock-menu-item--primary" @click="openMockRobotDialog">
+                Robot 会话 Mock
               </button>
             </div>
           </div>
@@ -2430,15 +2860,18 @@ async function copyMockScriptJson() {
             height="100%"
             empty-text="暂无数据"
           >
-            <el-table-column label="是否出过" width="100" align="center" fixed="left">
+            <el-table-column label="出牌" width="120" align="center" fixed="left">
               <template #default="{ row }">
-                <el-checkbox
-                  :model-value="!!row.played"
-                  @update:model-value="(val: boolean) => toggleItemPlayed(row, val)"
-                  @click.stop
-                >
-                  已出
-                </el-checkbox>
+                <div class="card-type-played-cell">
+                  <el-checkbox
+                    :model-value="!!row.played"
+                    @update:model-value="(val: boolean) => toggleItemPlayed(row, val)"
+                    @click.stop
+                  >
+                    已出
+                  </el-checkbox>
+                  <span v-if="row.playCount > 0" class="card-type-play-count">×{{ row.playCount }}</span>
+                </div>
               </template>
             </el-table-column>
             <el-table-column prop="id" label="ID" width="72" />
@@ -3566,13 +3999,158 @@ async function copyMockScriptJson() {
         </el-button>
       </template>
     </el-dialog>
+
+    <!-- Mock：Robot 会话编排 -->
+    <el-dialog
+      v-model="mockRobotVisible"
+      title="Mock · Robot 会话编排"
+      width="920px"
+      destroy-on-close
+      append-to-body
+      class="mock-robot-dialog"
+    >
+      <div v-loading="mockRobotLoading" class="mock-deal-body">
+        <div class="mock-deal-field">
+          <label>选择场景</label>
+          <el-select
+            v-model="mockRobotScenarioId"
+            placeholder="从当前 App 场景库选择"
+            filterable
+            class="mock-deal-select"
+            @change="mockRobotSession = null; mockRobotStatus = null; mockRobotRunResult = null; mockRobotPendingAction = null; mockRobotExchangeLog = []"
+          >
+            <el-option
+              v-for="item in scenarioLibrary"
+              :key="item.id"
+              :label="`${item.test_case_title} · ${item.title}`"
+              :value="item.id"
+            />
+          </el-select>
+        </div>
+        <div class="mock-deal-field mock-deal-field--row">
+          <div>
+            <label>Robot 角色编号</label>
+            <el-select v-model="mockRobotRoleId" class="mock-deal-select mock-deal-select--sm">
+              <el-option label="0 号" value="0" />
+              <el-option label="1 号" value="1" />
+              <el-option label="2 号" value="2" />
+            </el-select>
+          </div>
+          <div>
+            <label>模拟机器人设备</label>
+            <el-select
+              v-model="mockRobotDeviceId"
+              placeholder="请选择 mock-robot"
+              filterable
+              class="mock-deal-select"
+            >
+              <el-option
+                v-for="d in mockRobotDevices"
+                :key="d.device_id"
+                :label="`${d.device_id} (${d.connection_status || d.status})`"
+                :value="d.device_id"
+              />
+            </el-select>
+          </div>
+        </div>
+        <div v-if="mockRobotSession" class="mock-deal-preview">
+          <p class="mock-script-meta">
+            session_id: <code>{{ mockRobotSession.session_id }}</code>
+            · game_id: <code>{{ mockRobotSession.game_id }}</code>
+          </p>
+          <p v-if="mockRobotStatus" class="mock-script-meta">
+            phase: <code>{{ mockRobotStatus.phase }}</code>
+            · 进度 {{ mockRobotStatus.current_step }}/{{ mockRobotStatus.total_steps }}
+            <span v-if="mockRobotStatus.last_error"> · 错误: {{ mockRobotStatus.last_error }}</span>
+          </p>
+          <div v-if="mockRobotHandCards().length" class="mock-robot-hand-panel">
+            <div class="mock-deal-fill-title">
+              当前手牌（{{ mockRobotRoleId }} 号 · 剩 {{ mockRobotHandCards().length }} 张）
+            </div>
+            <div class="mock-robot-hand-chips">
+              <span
+                v-for="(card, idx) in mockRobotHandCards()"
+                :key="`${card}-${idx}`"
+                class="mock-robot-hand-chip"
+                :class="{ 'mock-robot-hand-chip--pending': isCardInPendingAction(card) }"
+                :title="card"
+              >
+                {{ formatCardEnum(card) }}
+              </span>
+            </div>
+            <p v-if="mockRobotPendingAction && mockRobotPendingAction.action_cards_in_hand === false" class="mock-robot-hand-warn">
+              动作牌不在手牌中：{{ (mockRobotPendingAction.missing_cards || []).map(formatCardEnum).join('、') }}
+            </p>
+          </div>
+          <div v-if="mockRobotPendingAction" class="mock-robot-pending">
+            <div class="mock-deal-fill-title">当前待执行 Action（已拉取，待汇报）</div>
+            <pre class="mock-deal-json mock-script-json">{{ JSON.stringify(mockRobotPendingAction, null, 2) }}</pre>
+          </div>
+          <div class="mock-robot-action-bar">
+            <span class="mock-robot-action-label">阶段准备</span>
+            <el-button size="small" @click="handleRobotPrepEnterGame">进入游戏</el-button>
+            <el-button size="small" @click="handleRobotPrepApplyInit">初始化</el-button>
+            <el-button size="small" @click="handleRobotPrepPerception">上报感知</el-button>
+          </div>
+          <div class="mock-robot-action-bar mock-robot-action-bar--primary">
+            <span class="mock-robot-action-label">动作循环</span>
+            <el-button type="primary" size="small" @click="handleRobotFetchNextAction">
+              ① 获取 Action
+            </el-button>
+            <el-button
+              type="success"
+              size="small"
+              :disabled="!mockRobotPendingAction"
+              @click="handleRobotReportResult"
+            >
+              ② 汇报结果
+            </el-button>
+          </div>
+          <div v-if="mockRobotExchangeLog.length" class="mock-robot-exchange">
+            <div class="mock-deal-fill-title">收发日志（最新在上）</div>
+            <div class="mock-robot-exchange-list">
+              <div
+                v-for="entry in mockRobotExchangeLog"
+                :key="entry.id"
+                class="mock-robot-exchange-item"
+                :class="{ 'mock-robot-exchange-item--fail': !entry.ok }"
+              >
+                <div class="mock-robot-exchange-head">
+                  <span class="mock-robot-exchange-time">{{ entry.at }}</span>
+                  <span class="mock-robot-exchange-method">{{ entry.method }}</span>
+                  <span class="mock-robot-exchange-label">{{ entry.label }}</span>
+                  <span class="mock-robot-exchange-status">{{ entry.ok ? 'OK' : 'FAIL' }}</span>
+                </div>
+                <div v-if="entry.request !== undefined" class="mock-robot-exchange-block">
+                  <div class="mock-robot-exchange-dir">发送 →</div>
+                  <pre class="mock-deal-json mock-robot-exchange-json">{{ JSON.stringify(entry.request, null, 2) }}</pre>
+                </div>
+                <div class="mock-robot-exchange-block">
+                  <div class="mock-robot-exchange-dir">接收 ←</div>
+                  <pre class="mock-deal-json mock-robot-exchange-json">{{ JSON.stringify(entry.response, null, 2) }}</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p v-else-if="mockRobotScenarioId" class="mock-deal-empty-hint">选择设备后点击「启动会话」</p>
+      </div>
+      <template #footer>
+        <el-button @click="mockRobotVisible = false">关闭</el-button>
+        <el-button :disabled="!mockRobotScenarioId || !mockRobotDeviceId" @click="handleMockRobotStart">
+          启动会话
+        </el-button>
+        <el-button :disabled="!mockRobotSession" @click="handleMockRobotTick">自动 Tick</el-button>
+        <el-button type="warning" :disabled="!mockRobotSession" @click="handleMockRobotRun">一键跑通</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <style scoped>
 .test-hall {
   display: grid;
-  grid-template-columns: 1fr 300px;
+  grid-template-columns: 1fr minmax(520px, 38vw);
   height: calc(100vh - 56px);
   overflow: hidden;
   background: linear-gradient(160deg, #f0f2ff 0%, #fafbff 40%, #f5f7fa 100%);
@@ -3897,6 +4475,157 @@ async function copyMockScriptJson() {
 
 .mock-script-json {
   max-height: 480px;
+}
+
+.mock-deal-field--row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.mock-robot-hand-panel {
+  margin: 12px 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #c4b5fd;
+  background: linear-gradient(135deg, #faf5ff 0%, #f5f3ff 100%);
+}
+
+.mock-robot-hand-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.mock-robot-hand-chip {
+  display: inline-block;
+  padding: 3px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 6px;
+  background: #fff;
+  border: 1px solid #ddd6fe;
+  color: #5b21b6;
+}
+
+.mock-robot-hand-chip--pending {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #b45309;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
+}
+
+.mock-robot-hand-warn {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: #dc2626;
+  font-weight: 600;
+}
+
+.mock-robot-pending {
+  margin: 12px 0;
+  border: 1px solid #86efac;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #f0fdf4;
+}
+
+.mock-robot-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 8px 10px;
+  background: #f8fafc;
+  border-radius: 8px;
+  border: 1px solid #e2e8f0;
+}
+
+.mock-robot-action-bar--primary {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+
+.mock-robot-action-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+  min-width: 64px;
+}
+
+.mock-robot-exchange {
+  margin-top: 12px;
+}
+
+.mock-robot-exchange-list {
+  max-height: 420px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mock-robot-exchange-item {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: #fff;
+}
+
+.mock-robot-exchange-item--fail {
+  border-color: #fecaca;
+  background: #fef2f2;
+}
+
+.mock-robot-exchange-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.mock-robot-exchange-time {
+  color: #94a3b8;
+}
+
+.mock-robot-exchange-method {
+  font-weight: 700;
+  color: #6366f1;
+}
+
+.mock-robot-exchange-label {
+  flex: 1;
+  color: #334155;
+  word-break: break-all;
+}
+
+.mock-robot-exchange-status {
+  font-weight: 700;
+  color: #059669;
+}
+
+.mock-robot-exchange-item--fail .mock-robot-exchange-status {
+  color: #dc2626;
+}
+
+.mock-robot-exchange-block {
+  margin-top: 6px;
+}
+
+.mock-robot-exchange-dir {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+  margin-bottom: 4px;
+}
+
+.mock-robot-exchange-json {
+  max-height: 200px;
+  font-size: 10px;
 }
 
 .mock-deal-empty-hint {
@@ -4579,22 +5308,38 @@ async function copyMockScriptJson() {
   color: #94a3b8;
 }
 
-/* ===== 右侧面板 ===== */
+/* ===== 右侧面板（2×2 四宫格） ===== */
 .resource-panel {
   min-height: 0;
-  overflow-y: auto;
-  padding: 20px 16px;
+  height: 100%;
+  overflow: hidden;
+  padding: 12px;
   background: rgba(255, 255, 255, 0.6);
   backdrop-filter: blur(8px);
   border-left: 1px solid rgba(99, 102, 241, 0.08);
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 12px;
+  align-content: stretch;
 }
 
+.resource-card {
+  background: #fff;
+  border-radius: 14px;
+  border: 1px solid #e2e8f0;
+  overflow: hidden;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.resource-card--test-groups,
+.resource-card--rules-docs,
+.resource-card--cases,
 .resource-card--card-types {
-  flex: 1;
-  min-height: 120px;
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }
@@ -4604,20 +5349,14 @@ async function copyMockScriptJson() {
   min-height: 0;
   padding: 0;
   overflow: hidden;
-}
-
-.resource-card {
-  background: #fff;
-  border-radius: 14px;
-  border: 1px solid #e2e8f0;
-  overflow: hidden;
-  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
-}
-
-.resource-card--test-groups {
-  max-height: 320px;
   display: flex;
   flex-direction: column;
+}
+
+.resource-card--test-groups .resource-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .simulate-robot-bar {
@@ -4716,13 +5455,14 @@ async function copyMockScriptJson() {
 .resource-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 12px 14px;
-  font-size: 13px;
+  gap: 6px;
+  padding: 10px 12px;
+  font-size: 12px;
   font-weight: 600;
   color: #334155;
   border-bottom: 1px solid #f1f5f9;
   background: #fafbfc;
+  flex-shrink: 0;
 }
 
 .resource-count-badge {
@@ -4738,7 +5478,7 @@ async function copyMockScriptJson() {
 .resource-card--rules-docs {
   display: flex;
   flex-direction: column;
-  max-height: 260px;
+  min-height: 0;
 }
 
 .resource-head-upload {
@@ -4750,6 +5490,7 @@ async function copyMockScriptJson() {
   flex-direction: column;
   min-height: 0;
   flex: 1;
+  overflow: hidden;
 }
 
 .resource-rules-docs-tabs :deep(.el-tabs__header) {
@@ -4809,23 +5550,24 @@ async function copyMockScriptJson() {
 }
 
 .resource-tab-body {
-  padding: 10px;
-  max-height: 200px;
+  padding: 8px;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  min-height: 100px;
 }
 
 .resource-card--cases {
-  max-height: 280px;
   display: flex;
   flex-direction: column;
+  min-height: 0;
 }
 
 .tc-batch-toolbar {
   display: flex;
   gap: 6px;
-  padding: 8px 10px 0;
+  padding: 6px 8px 0;
   border-bottom: 1px solid #f1f5f9;
+  flex-shrink: 0;
 }
 
 .tc-batch-btn {
@@ -4951,7 +5693,6 @@ async function copyMockScriptJson() {
 .resource-body--cases {
   flex: 1;
   min-height: 0;
-  max-height: 160px;
   overflow-y: auto;
 }
 
@@ -5075,11 +5816,11 @@ async function copyMockScriptJson() {
 }
 
 .resource-body {
-  padding: 10px;
+  padding: 8px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  min-height: 48px;
+  gap: 6px;
+  min-height: 0;
 }
 
 .rule-chip {
@@ -5172,46 +5913,55 @@ async function copyMockScriptJson() {
   margin: 0;
 }
 
-/* 牌型列表 */
+/* 牌型列表 — 单元格内两列 */
 .card-type-list {
   list-style: none;
   margin: 0;
   padding: 6px;
-  max-height: 100%;
+  flex: 1;
+  min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  align-content: start;
 }
 
 .card-type-list-item {
   margin: 0;
   padding: 0;
+  min-width: 0;
 }
 
 .card-type-list-main {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: flex-start;
   width: 100%;
-  padding: 8px 10px;
-  border: none;
-  background: transparent;
+  height: 100%;
+  padding: 8px;
+  border: 1px solid #f1f5f9;
+  background: #fafbfc;
   border-radius: 8px;
   cursor: pointer;
   text-align: left;
-  transition: background 0.15s;
-  gap: 8px;
+  transition: background 0.15s, border-color 0.15s;
+  gap: 4px;
+  box-sizing: border-box;
 }
 
 .card-type-list-main:hover {
   background: #f1f5f9;
+  border-color: #e2e8f0;
 }
 
 .card-type-list-meta {
   display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 2px;
-  flex-shrink: 0;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
 }
 
 .card-type-played-badge {
@@ -5220,6 +5970,20 @@ async function copyMockScriptJson() {
   background: #dcfce7;
   padding: 1px 6px;
   border-radius: 4px;
+}
+
+.card-type-played-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+
+.card-type-play-count {
+  font-size: 11px;
+  font-weight: 600;
+  color: #15803d;
+  line-height: 1;
 }
 
 .card-type-detail-body {
@@ -5265,26 +6029,34 @@ async function copyMockScriptJson() {
 
 .card-type-left {
   display: flex;
-  align-items: center;
-  gap: 6px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  min-width: 0;
 }
 
 .card-type-name {
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 600;
   color: #334155;
+  line-height: 1.2;
 }
 
 .card-type-code {
   font-size: 10px;
   background: #f1f5f9;
   color: #6366f1;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 3px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .card-type-count {
-  font-size: 11px;
+  font-size: 10px;
   color: #94a3b8;
 }
 

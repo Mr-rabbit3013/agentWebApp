@@ -15,6 +15,7 @@ from app.api.v1 import (
     test_cases,
     test_groups,
     makedeal,
+    robot_sessions,
 )
 
 api_router = APIRouter(prefix="/api/v1")
@@ -33,3 +34,4 @@ api_router.include_router(card_types.router, tags=["card-types"])
 api_router.include_router(test_cases.router, tags=["test-cases"])
 api_router.include_router(test_groups.router, tags=["test-groups"])
 api_router.include_router(makedeal.router, tags=["makedeal"])
+api_router.include_router(robot_sessions.router, tags=["robot-sessions"])

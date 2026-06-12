@@ -12,8 +12,9 @@ from app.core.automation_enums import (
     card_enums_to_make_deal_ids,
     make_deal_id_to_card_enum,
 )
+from app.business.card_rank_match import assign_library_combo_from_hand, assign_combo_enums_from_hand
 from app.schemas.deck_config import AppDeckConfig, normalize_deck_config
-from app.services.card_type_service import card_type_service
+from app.services.card_type_service import CARD_TYPE_META, card_type_service
 
 # 斗地主默认（单副 3×17+3=54）
 DEFAULT_HAND_SIZE = 17
@@ -64,24 +65,10 @@ def resolve_deal_params(
     cfg.validate_for_roles(rc)
     return DealBuildParams(deck_config=cfg, role_count=rc)
 
-RANK_TOKEN_ALIASES: dict[str, str] = {
-    "10": "X",
-    "L": "BL",
-    "BL": "BL",
-    "小王": "BL",
-    "B": "RB",
-    "RB": "RB",
-    "大王": "RB",
-}
-
-
 def _normalize_rank_token(token: str) -> str:
-    t = (token or "").strip().upper()
-    if t in RANK_TOKEN_ALIASES:
-        return RANK_TOKEN_ALIASES[t]
-    if t in MAKE_DEAL_RANK_OFFSET:
-        return t
-    raise ValueError(f"无法识别的牌面 token: {token!r}")
+    from app.business.card_rank_match import normalize_rank_token
+
+    return normalize_rank_token(token)
 
 
 def _rank_to_deck_ids(rank: str, deck_count: int = 1) -> list[int]:
@@ -278,6 +265,93 @@ def pick_library_item_for_script(
                 "combo_enums": combo_enums,
             }
     return None
+
+
+def pick_next_library_throw_from_hand(
+    hand: list[str],
+    card_type: str,
+    minor_size: int,
+    played_item_ids: set[tuple[str, int]],
+    *,
+    exclude_item_ids: set[int] | None = None,
+    prefer_unplayed: bool = True,
+) -> dict[str, Any] | None:
+    """从指定牌型库中选取一手可从当前手牌打出的组合，优先未出过的条目。"""
+    exclude = exclude_item_ids or set()
+    items = card_type_service.list_items_by_type(card_type, minor_size=minor_size)
+
+    def scan(*, only_unplayed: bool) -> dict[str, Any] | None:
+        for item in items:
+            iid = int(item.get("id", -1))
+            ct = str(item.get("type") or card_type)
+            ms = int(item.get("minor_size") or minor_size)
+            if iid in exclude:
+                continue
+            if only_unplayed and (ct, iid) in played_item_ids:
+                continue
+            cards_str = str(item.get("cards") or "")
+            throw_cards = assign_library_combo_from_hand(hand, cards_str)
+            if not throw_cards:
+                continue
+            return {
+                "item_id": iid,
+                "cards": cards_str,
+                "card_type": ct,
+                "minor_size": ms,
+                "throw_cards": throw_cards,
+            }
+        return None
+
+    if prefer_unplayed:
+        hit = scan(only_unplayed=True)
+        if hit:
+            return hit
+    return scan(only_unplayed=False)
+
+
+def pick_next_library_throw_any_type(
+    hand: list[str],
+    played_item_ids: set[tuple[str, int]],
+    *,
+    prefer_type: str = "single",
+    prefer_minor_size: int = 0,
+    exclude_item_ids: set[int] | None = None,
+    prefer_unplayed: bool = True,
+) -> dict[str, Any] | None:
+    """跨牌型搜索：优先角色主牌型，再按组合规模从大到小尝试未出过的牌库条目。"""
+    exclude = exclude_item_ids or set()
+    type_order = [prefer_type] + [m["type"] for m in CARD_TYPE_META if m["type"] != prefer_type]
+
+    def scan(*, only_unplayed: bool) -> dict[str, Any] | None:
+        for ct in type_order:
+            ms_filter = prefer_minor_size if ct == prefer_type else None
+            items = card_type_service.list_items_by_type(ct, minor_size=ms_filter)
+            for item in items:
+                iid = int(item.get("id", -1))
+                ct_key = str(item.get("type") or ct)
+                ms = int(item.get("minor_size") or 0)
+                if iid in exclude:
+                    continue
+                if only_unplayed and (ct_key, iid) in played_item_ids:
+                    continue
+                cards_str = str(item.get("cards") or "")
+                throw_cards = assign_library_combo_from_hand(hand, cards_str)
+                if not throw_cards:
+                    continue
+                return {
+                    "item_id": iid,
+                    "cards": cards_str,
+                    "card_type": ct_key,
+                    "minor_size": ms,
+                    "throw_cards": throw_cards,
+                }
+        return None
+
+    if prefer_unplayed:
+        hit = scan(only_unplayed=True)
+        if hit:
+            return hit
+    return scan(only_unplayed=False)
 
 
 def _infer_card_type_for_role(scenario_json: dict[str, Any], role: str) -> tuple[str, int]:

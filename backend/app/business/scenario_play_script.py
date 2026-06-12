@@ -20,7 +20,13 @@ from app.business.card_library_deal import (
 
     pick_library_item_for_script,
 
+    pick_next_library_throw_any_type,
+
+    pick_next_library_throw_from_hand,
+
 )
+
+from app.business.card_rank_match import assign_combo_enums_from_hand, assign_library_combo_from_hand
 
 from app.core.automation_enums import make_deal_id_to_card_enum
 
@@ -536,7 +542,11 @@ def _plan_lead_actor_plays(
 
     library_combo: list[str],
 
-) -> list[tuple[list[str], str, int]]:
+    picked_item: dict[str, Any] | None = None,
+
+    played_item_ids: set[tuple[str, int]] | None = None,
+
+) -> list[tuple[list[str], str, int, str]]:
 
     """
 
@@ -544,39 +554,131 @@ def _plan_lead_actor_plays(
 
 
 
-    首出优先打牌库组合；之后按牌库条目的 card_type 策略逐轮领出直至手牌为空。
+    每一手均从牌型库中选取可组成的组合出牌，优先未出过的牌库条目；
+
+    首出优先打组牌阶段选中的牌库组合。
 
     """
 
+    played = played_item_ids or set()
+
     hand = list(remaining_hand)
 
-    plays: list[tuple[list[str], str, int]] = []
+    plays: list[tuple[list[str], str, int, str]] = []
+
+    used_item_ids: set[int] = set()
 
 
 
-    lib_in_hand = [c for c in library_combo if c in hand]
+    def append_play(throw_cards: list[str], ct: str, ms: int, label: str, item_id: int | None) -> None:
 
-    if lib_in_hand:
+        plays.append((throw_cards, ct, ms, label))
 
-        plays.append((lib_in_hand, card_type, minor_size))
+        hand[:] = _remove_cards(hand, throw_cards)
 
-        hand = _remove_cards(hand, lib_in_hand)
+        if item_id is not None:
+
+            used_item_ids.add(int(item_id))
+
+
+
+    if picked_item:
+
+        cards_label = str(picked_item.get("cards") or "")
+
+        ct0 = str(picked_item.get("card_type") or card_type)
+
+        ms0 = int(picked_item.get("minor_size") if picked_item.get("minor_size") is not None else minor_size)
+
+        iid_raw = picked_item.get("item_id")
+
+        iid0 = int(iid_raw) if iid_raw is not None else None
+
+        combo = _resolve_combo_enums(picked_item)
+
+        throw0 = assign_combo_enums_from_hand(hand, combo) if combo else None
+
+        if not throw0 and cards_label:
+
+            throw0 = assign_library_combo_from_hand(hand, cards_label)
+
+        if throw0:
+
+            append_play(throw0, ct0, ms0, cards_label or ct0, iid0)
+
+    elif library_combo:
+
+        lib_in_hand = [c for c in library_combo if c in hand]
+
+        if len(lib_in_hand) == len(library_combo):
+
+            append_play(lib_in_hand, card_type, minor_size, str(card_type), None)
 
 
 
     while hand:
 
-        nxt = _pick_next_throw_by_card_type(hand, card_type, minor_size)
+        pick = pick_next_library_throw_from_hand(
 
-        if not nxt:
+            hand,
 
-            break
+            card_type,
 
-        cards, ct, ms = nxt
+            minor_size,
 
-        plays.append((cards, ct, ms))
+            played,
 
-        hand = _remove_cards(hand, cards)
+            exclude_item_ids=used_item_ids,
+
+            prefer_unplayed=True,
+
+        )
+
+        if not pick:
+
+            pick = pick_next_library_throw_any_type(
+
+                hand,
+
+                played,
+
+                prefer_type=card_type,
+
+                prefer_minor_size=minor_size,
+
+                exclude_item_ids=used_item_ids,
+
+                prefer_unplayed=True,
+
+            )
+
+        if not pick:
+
+            nxt = _pick_next_throw_by_card_type(hand, card_type, minor_size)
+
+            if not nxt:
+
+                break
+
+            cards, ct, ms = nxt
+
+            append_play(cards, ct, ms, ct, None)
+
+            continue
+
+        append_play(
+
+            pick["throw_cards"],
+
+            str(pick["card_type"]),
+
+            int(pick["minor_size"] or 0),
+
+            str(pick.get("cards") or pick["card_type"]),
+
+            int(pick["item_id"]),
+
+        )
 
 
 
@@ -601,6 +703,8 @@ def build_library_followup_steps(
     payload: dict[str, Any] | None = None,
 
     scenario_steps: list[dict[str, Any]] | None = None,
+
+    played_item_ids: set[tuple[str, int]] | None = None,
 
 ) -> list[dict[str, Any]]:
 
@@ -658,6 +762,10 @@ def build_library_followup_steps(
 
         library_combo=library_combo,
 
+        picked_item=picked_item,
+
+        played_item_ids=played_item_ids,
+
     )
 
     if not planned:
@@ -672,7 +780,7 @@ def build_library_followup_steps(
 
     round_idx = 0
 
-    for throw_cards, throw_type, throw_minor in planned:
+    for throw_cards, throw_type, throw_minor, throw_label in planned:
 
         round_idx += 1
 
@@ -694,7 +802,7 @@ def build_library_followup_steps(
 
                 "minor_size": throw_minor,
 
-                "purpose": f"{lead_actor}号{purpose_suffix}（{cards_label or throw_type}）",
+                "purpose": f"{lead_actor}号{purpose_suffix}（{throw_label or throw_type}）",
 
                 "expected_result": "success",
 
@@ -753,6 +861,8 @@ def build_full_play_script(
     *,
 
     role_count: int = 3,
+
+    played_item_ids: set[tuple[str, int]] | None = None,
 
 ) -> dict[str, Any]:
 
@@ -828,6 +938,8 @@ def build_full_play_script(
 
             scenario_steps=normalized_base,
 
+            played_item_ids=played_item_ids,
+
         )
 
         drain_rounds = sum(
@@ -852,7 +964,7 @@ def build_full_play_script(
 
         else:
 
-            extension_note = f"牌权角色 {lead_actor} 按牌库牌型 {picked.get('card_type')} 续出 {drain_rounds} 轮直至手牌打完"
+            extension_note = f"牌权角色 {lead_actor} 按牌库牌型 {picked.get('card_type')} 逐手组牌续出 {drain_rounds} 轮直至手牌打完"
 
     else:
 

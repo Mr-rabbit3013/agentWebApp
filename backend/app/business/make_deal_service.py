@@ -64,7 +64,13 @@ def build_play_script_preview_from_scenario(
         role_count=role_count,
     )
     rc = int(role_count or fill_meta.get("role_count") or 3)
-    play_script = build_full_play_script(scenario_json, fill_meta, payload, role_count=rc)
+    play_script = build_full_play_script(
+        scenario_json,
+        fill_meta,
+        payload,
+        role_count=rc,
+        played_item_ids=played_item_ids or set(),
+    )
     return {"payload": payload, "fill_meta": fill_meta, "play_script": play_script}
 
 
