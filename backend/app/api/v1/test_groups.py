@@ -12,12 +12,15 @@ from app.schemas.test_groups import (
     TestGroupAutoAssignRequest,
     TestGroupAutoAssignResponse,
     TestGroupBindScenarioRequest,
+    TestGroupManualCreateRequest,
     TestGroupMemberOut,
     TestGroupOut,
+    TestGroupRoomSettings,
+    TestGroupSettingsUpdateRequest,
     TestGroupStartResponse,
 )
 from app.services.app_id_service import AppIdService
-from app.services.test_group_service import TestGroupService
+from app.services.test_group_service import TestGroupService, _normalize_group_settings
 from app.services.test_scenario_service import TestScenarioService
 
 router = APIRouter(prefix="/test-groups", tags=["test-groups"])
@@ -83,6 +86,7 @@ async def _to_out(db: AsyncSession, group: TestGroupModel) -> TestGroupOut:
         test_scenario_title=scenario_title,
         test_case_title=case_title,
         bound_scenarios=bound_out,
+        settings=TestGroupRoomSettings(**_normalize_group_settings(group.settings)),
         ready_at=TestGroupService.fmt_dt(group.ready_at),
         started_at=TestGroupService.fmt_dt(group.started_at),
         created_at=TestGroupService.fmt_dt(group.created_at),
@@ -154,6 +158,20 @@ async def get_test_group(group_id: str, db: AsyncSession = Depends(get_db)) -> T
     return await _to_out(db, group)
 
 
+@router.post("/manual-create", response_model=TestGroupOut)
+async def manual_create_test_group(
+    body: TestGroupManualCreateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> TestGroupOut:
+    """手动选择机器人编组，按选择顺序分配绑定编号。"""
+    group = await TestGroupOrchestrator(db).manual_create(
+        body.app_id,
+        body.device_ids,
+        name=body.name.strip(),
+    )
+    return await _to_out(db, group)
+
+
 @router.post("/auto-assign", response_model=TestGroupAutoAssignResponse)
 async def auto_assign_test_groups(
     body: TestGroupAutoAssignRequest,
@@ -193,6 +211,33 @@ async def bind_test_scenario(
     return await _to_out(db, updated)
 
 
+@router.patch("/{group_id}/settings", response_model=TestGroupOut)
+async def update_test_group_settings(
+    group_id: str,
+    body: TestGroupSettingsUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+) -> TestGroupOut:
+    """更新测试组名称、测试房间配置、机器人绑定。"""
+    svc = TestGroupService(db)
+    room_payload = body.room.model_dump(exclude_unset=True) if body.room else None
+    members_payload = [m.model_dump() for m in body.members] if body.members else None
+    try:
+        updated = await svc.update_settings(
+            group_id,
+            name=body.name,
+            room=room_payload,
+            members=members_payload,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    refreshed = await svc.get_by_id(group_id)
+    if not refreshed:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    return await _to_out(db, refreshed)
+
+
 @router.post("/{group_id}/start", response_model=TestGroupStartResponse)
 async def start_group_test(
     group_id: str,
@@ -229,3 +274,22 @@ async def cancel_test_group(
         raise HTTPException(status_code=404, detail="测试组不存在")
     updated = await TestGroupService(db).get_by_id(group_id)
     return await _to_out(db, updated)
+
+
+@router.delete("/{group_id}", response_model=dict)
+async def delete_test_group(
+    group_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """删除测试组及其成员绑定（测试中不可删）。"""
+    svc = TestGroupService(db)
+    group = await svc.get_by_id(group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    try:
+        ok = await svc.delete_group(group_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not ok:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    return {"id": group_id, "deleted": True}

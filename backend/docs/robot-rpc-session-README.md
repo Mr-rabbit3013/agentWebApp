@@ -25,7 +25,7 @@
 | **Frontend** | 发起会话、展示 `game_id` / 当前步骤 / 执行结果 |
 | **Backend（FastAPI 主进程）** | 会话状态机、场景步骤解析、缓存、持久化 action 结果 |
 | **device_ws_worker（子进程）** | 建连 Robot、发起 `invoke_native_method`、注册 `@called_remote_function` 回调、**阻塞 `wait_for_user_reversal` 消费感知** |
-| **Robot 客户端** | 执行原生游戏操作、**经 `common_user_reversal_control` 上抛 reversal 事件**、通过回调向 Worker 拉取初始化命令 |
+| **Robot 客户端** | 执行原生游戏操作、**经 `common_user_reversal_control` 上抛 reversal 事件**、接收 Worker 推送的初始化命令 |
 
 ```
 Frontend ──HTTP──► Backend ◄──HTTP(local)── Worker 子进程
@@ -81,17 +81,19 @@ sequenceDiagram
     BE->>WK: 通知启动会话（game_id, scenario_id, robot_role_id）
     BE-->>FE: game_id + session_id
 
-    WK->>RB: RPC enter_game_hall(game_device_id)
+    WK->>BE: GET .../enter-game?device_id=...
+    BE-->>WK: 会话快照（RobotEnterGameData）
+    WK->>RB: RPC enter_game_hall(dict)
     RB-->>WK: {code, message, data}
     alt code != 0
         WK->>BE: POST .../events {phase: enter_game, failed}
     end
 
-    WK->>BE: GET .../init-command
-    BE-->>WK: 初始化命令（按场景+角色绑定）
     WK->>RB: RPC notify_init_command_ready
-    RB->>WK: callback get_init_command()
-    WK-->>RB: {code, message, data: init_command}
+    RB-->>WK: {code:0, data:{ack:true}}
+    WK->>BE: GET .../init-command
+    BE-->>WK: 初始化命令（App + 场景 + 角色绑定）
+    WK->>RB: RPC apply_init_command(init_command)
     RB-->>WK: {code, message, data: apply_result}
 
     loop 对局循环
@@ -115,7 +117,7 @@ sequenceDiagram
 | 阶段 | 名称 | 触发 | 成功条件 |
 |------|------|------|----------|
 | 1 | 进入游戏 | 会话启动 | Robot RPC 返回 `code=0`；Frontend 已收到 `game_id` |
-| 2 | 初始化命令 | 阶段 1 成功 | Robot 拉取并应用 init command 成功 |
+| 2 | 初始化命令 | 阶段 1 成功 | Worker 推送 init command 且 Robot `apply_init_command` 返回 `code=0` |
 | 3 | 感知等待 | 阶段 2 成功 | `wait_for_user_reversal` 收到 reversal 事件并解析成功，Backend 确认可继续 |
 | 4 | 场景动作执行 | 阶段 3 且 `need_action=true` | Robot 执行 `execute_scene_action` 返回 `code=0` |
 | 5 | 结果回写 | 阶段 4 完成 | Backend 持久化 action 前后快照；进入下一感知循环或结束 |
@@ -243,6 +245,16 @@ GET /api/v1/robot-sessions/{session_id}
 
 ---
 
+### 6.2.1 获取进入游戏上下文（Worker 阶段 1）
+
+```
+GET /api/v1/robot-sessions/enter-game?device_id={device_id}
+```
+
+返回该设备上 `phase=enter_game` 的待处理会话快照（`RobotEnterGameData`），Worker 原样作为 `enter_game_hall` 的 dict 参数下发 Robot。
+
+---
+
 ### 6.3 获取初始化命令（Worker 调用）
 
 ```
@@ -266,15 +278,15 @@ GET /api/v1/robot-sessions/{session_id}/init-command
   "init_command": {
     "command_type": "match_init",
     "setup_mode": "match_init",
-    "init_hands": {
-      "0": ["Card_R3"],
-      "1": ["Card_R5", "Card_RJ"],
-      "2": []
-    },
-    "protagonist_actions": [
-      { "step": 1, "command": "Btn_Ready", "cards": [], "purpose": "准备" }
+    "robot_role_id": "1",
+    "scene_role_id": "0",
+    "role_type": "supporting",
+    "init_actions": [
+      { "step": 1, "command": "Btn_Ready", "cards": [], "purpose": "配角准备" }
     ],
-    "supporting_actions": [],
+    "supporting_actions": [
+      { "step": 1, "command": "Btn_Ready", "cards": [], "purpose": "配角准备" }
+    ],
     "verify_points": ["进入出牌阶段"]
   }
 }
@@ -284,8 +296,11 @@ GET /api/v1/robot-sessions/{session_id}/init-command
 
 | 条件 | 下发内容 |
 |------|----------|
-| `robot_role_id == scene_role_id`（被测） | `init_hands` 全量 + `protagonist_actions` + `robot_script` 中初始化相关步骤 |
-| `robot_role_id != scene_role_id`（配角） | 该 actor 在 `play_sequence` 中的前置步骤 + `supporting_actions` 子集 |
+| `robot_role_id == scene_role_id`（主角） | `role_type=protagonist`，`init_actions`=主角前置序列 |
+| `robot_role_id != scene_role_id`（配角） | `role_type=supporting`，`init_actions` / `supporting_actions`=配角前置序列 |
+| 场景无 match_setup | 回退 App `match_setup`（`app_ids`）按 `protagonist_robot_id` 派发 |
+
+> **不下发 Robot：** `init_hands`、`protagonist_actions`（手牌仅 Backend 内部用于会话状态）。
 
 `command` / `action` 字段仅允许 `Btn_*` 枚举；`cards` 为 `Card_*` 数组（见 [automation_enums.py](../app/core/automation_enums.py)）。
 
@@ -440,32 +455,25 @@ Robot 端原生方法 **必须** 返回 §3 规定的 `{code, message, data}` JS
 enter_result = invoke_native_method(
     className="game_hall.game_entry_module",
     methodName="enter_game_hall",
-    parameterTypes=["str"],
-    params=[game_device_id],
+    parameterTypes=["dict"],
+    params=[enter_game_payload],  # GET /enter-game 返回的 data
 )
-```
-
-**Robot 返回 `data` 示例**
-
-```json
-{
-  "game_device_id": "RFCX60B0LBN",
-  "entered": true,
-  "hall_state": "in_table"
-}
 ```
 
 **Worker 逻辑**
 
-1. 调用 RPC，解析 `enter_result`
-2. 若 `code != 0`：上报 Backend `phase=enter_game, failed`，终止会话
-3. 若 `code == 0`：上报 Backend `phase=init_command`，进入阶段 2
+1. `GET /robot-sessions/enter-game?device_id=...` 拉取 `enter_game_payload`
+2. 调用 RPC，解析 `enter_result`
+3. 若 `code != 0`：上报 Backend `phase=enter_game, failed`，终止会话
+4. 若 `code == 0`：上报 Backend `phase=init_command`，进入阶段 2
 
 ---
 
-### 7.2 阶段 2 — 初始化命令（拉取模式）
+### 7.2 阶段 2 — 初始化命令（Worker → Robot 推送）
 
-#### 7.2.1 Worker → Robot：通知初始化就绪
+#### 7.2.1 Worker → Robot：通知进入游戏 / 初始化就绪
+
+Robot 完成进厅等本地准备后，Worker 先调用：
 
 ```python
 invoke_native_method(
@@ -486,26 +494,15 @@ invoke_native_method(
 }
 ```
 
-#### 7.2.2 Robot → Worker：拉取初始化命令
+#### 7.2.2 Worker → Backend：拉取当前 App/场景初始化配置
 
-Worker 进程内注册回调（`@called_remote_function`）：
+收到 Robot `ack` 后，Worker 调用：
 
-```python
-class SessionRemoteBridge(RemoteObject):
-    @called_remote_function
-    def get_init_command(self, session_id: str, robot_role_id: str):
-        # Worker 已在内存缓存 init_command（来自 GET .../init-command）
-        return {"code": 0, "message": "ok", "data": {"init_command": ...}}
-```
+`GET /api/v1/robot-sessions/{session_id}/init-command?robot_role_id=...`
 
-**Worker 前置步骤**
+返回体含 `data.init_command`（由 Backend 按 App + 场景 + 角色绑定生成，见 `app_ids` / 场景 JSON）。
 
-1. `GET /api/v1/robot-sessions/{session_id}/init-command?robot_role_id=...`
-2. 校验 `code==0`，缓存 `data.init_command`
-3. 再调用 `notify_init_command_ready`
-4. Robot 回调 `get_init_command` 取走命令并本地应用
-
-#### 7.2.3 Worker → Robot：确认初始化完成（可选）
+#### 7.2.3 Worker → Robot：推送并应用初始化命令
 
 ```python
 invoke_native_method(
@@ -525,7 +522,7 @@ invoke_native_method(
 }
 ```
 
----
+> **说明：** 初始化命令由 Worker 经 `invoke_native_method` 直接推送给 Robot，**不使用** `RemoteObject` / `@called_remote_function` 回调拉取，避免远程参数类型不匹配。
 
 ### 7.3 阶段 3 — reversal_control 感知等待
 
@@ -852,7 +849,7 @@ HTTP 层：`code != 0` 时仍返回 200（业务错误），或 4xx/5xx（参数
 请确认以下设计点后再进入编码：
 
 - [ ] HTTP 路径前缀 `/api/v1/robot-sessions` 是否合适，或合并到 `/api/v1/devices/{device_id}/sessions`
-- [ ] 初始化命令采用 **Robot 回调拉取** 还是 **Worker 直接 push `apply_init_command`**
+- [x] 初始化命令采用 **Worker 直接 push `apply_init_command`**（不经 Robot 回调拉取）
 - [ ] 牌局感知 `resId` 枚举（§8.4.2）是否需要增减
 - [ ] 结构化感知是否始终走 `text` JSON，或部分场景 `text` 保持纯文本
 - [ ] `game_id` 与 `session_id` 是否需要分离

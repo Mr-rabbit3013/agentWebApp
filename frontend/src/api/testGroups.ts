@@ -19,6 +19,14 @@ export interface BoundScenario {
   status: string
 }
 
+export interface TestGroupRoomSettings {
+  room_id?: number | null
+  game_device_id?: string
+  razz_value?: number | null
+  banker?: number | null
+  room_name?: string
+}
+
 export interface TestGroup {
   id: string
   app_id: string
@@ -31,6 +39,7 @@ export interface TestGroup {
   test_scenario_title: string
   test_case_title: string
   bound_scenarios: BoundScenario[]
+  settings?: TestGroupRoomSettings
   ready_at: string
   started_at: string
   created_at: string
@@ -69,6 +78,14 @@ export function autoAssignTestGroups(appId: string) {
   return http.post<TestGroupAutoAssignResult>('/test-groups/auto-assign', { app_id: appId })
 }
 
+export function createTestGroupManually(data: {
+  app_id: string
+  device_ids: string[]
+  name?: string
+}) {
+  return http.post<TestGroup>('/test-groups/manual-create', data)
+}
+
 export function bindTestGroupScenarios(
   groupId: string,
   scenarios: { test_scenario_id: string; test_case_id?: string }[],
@@ -90,4 +107,19 @@ export function startTestGroup(groupId: string) {
 
 export function cancelTestGroup(groupId: string) {
   return http.post<TestGroup>(`/test-groups/${groupId}/cancel`)
+}
+
+export function deleteTestGroup(groupId: string) {
+  return http.delete<{ id: string; deleted: boolean }>(`/test-groups/${groupId}`)
+}
+
+export function updateTestGroupSettings(
+  groupId: string,
+  data: {
+    name?: string
+    room?: TestGroupRoomSettings
+    members?: { role_id: number; device_id: string }[]
+  },
+) {
+  return http.patch<TestGroup>(`/test-groups/${groupId}/settings`, data)
 }

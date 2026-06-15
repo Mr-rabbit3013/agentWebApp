@@ -30,6 +30,9 @@ import urllib.request
 from urllib.parse import urlparse
 
 _script_dir = os.path.dirname(os.path.abspath(__file__))
+_backend_root = os.path.abspath(os.path.join(_script_dir, ".."))
+if _backend_root not in sys.path:
+    sys.path.insert(0, _backend_root)
 _sdk_dir = os.path.join(_script_dir, "DesktopClientSdk")
 if os.path.isdir(_sdk_dir) and _sdk_dir not in sys.path:
     sys.path.insert(0, _sdk_dir)
@@ -50,7 +53,7 @@ from auto_engine_client.listeners.robot_task_status_listener import RpaTaskStatu
 from auto_engine_client.models.activity_robot_model import ActivityRobotModel
 from auto_engine_client.models.robot_client_model import RobotClientModel
 
-from game_hall.session_module import configure_session_mock
+from game_hall.game_entry_module import configure_session_mock
 
 MSG_WATCH_DOG = 9100012
 DEF_WATCH_DOG_MAX_TIME = 100000
@@ -150,9 +153,10 @@ def _log_rpc_endpoints() -> None:
     logger.info("📦 已加载 game_hall RPC Mock（Worker invoke_native_method 入口会打印 [RPC] 日志）")
     for name in (
         "game_hall.game_entry_module.enter_game_hall",
-        "game_hall.session_module.notify_init_command_ready",
-        "game_hall.session_module.apply_init_command",
-        "game_hall.session_module.execute_scene_action",
+        "game_hall.game_entry_module.ready_game",
+        "game_hall.game_entry_module.notify_init_command_ready",
+        "game_hall.game_entry_module.apply_init_command",
+        "game_hall.game_entry_module.execute_scene_action",
     ):
         logger.info("  · %s", name)
     logger.info("  · reversal: common_user_reversal_control / EVENT_GAME_TURN_START")

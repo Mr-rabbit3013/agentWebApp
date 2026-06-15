@@ -20,6 +20,104 @@ from app.workers.robot_session_client import (
 EmitFn = Callable[..., None]
 InvokeFn = Callable[..., Any]
 
+# ---- reversal / 游戏感知事件（对齐 Robot 上抛 resId） ----
+EVENT_GAME_TURN_START = "EVENT_GAME_TURN_START"
+EVENT_GAME_RECOGNITION_ERROR = "EVENT_GAME_RECOGNITION_ERROR"
+EVENT_GAME_OVER = "EVENT_GAME_OVER"
+EVENT_GAME_HOSTED = "EVENT_GAME_HOSTED"
+EVENT_GAME_TABLE_CHANGED = "EVENT_GAME_TABLE_CHANGED"
+RES_BUSY = "BUSY"
+
+# Backend next-action command → Robot execute_scene_action play/pass
+_PASS_COMMANDS = frozenset(
+    {
+        "Btn_Pass",
+        "Btn_NoAfford",
+        "Btn_NoCall",
+        "Btn_NotDouble",
+        "Btn_NotSuperDouble",
+    }
+)
+
+
+# 牌面编码规则（Robot execute_scene_action / detect_game_perception）
+# | 编码 | 牌面     |
+# | 3~9  | 数字3~9  |
+# | X    | 10       |
+# | J/Q/K/A/2 | 同左 |
+# | L    | 小王     |
+# | B    | 大王     |
+_SCENE_CARD_RANKS = frozenset({"3", "4", "5", "6", "7", "8", "9", "X", "J", "Q", "K", "A", "2"})
+_SCENE_JOKER_TOKENS = frozenset({"L", "B"})
+
+
+def card_enum_to_scene_token(card: str) -> str:
+    """Backend Card_* / 牌库 token → Robot 牌面编码（3~9, X, J, Q, K, A, 2, L, B）。"""
+    key = (card or "").strip()
+    if not key:
+        return ""
+
+    if key == "Card_BL":
+        return "L"
+    if key == "Card_RB":
+        return "B"
+
+    if key.startswith("Card_R") or key.startswith("Card_B"):
+        rank = key[6:].upper()
+        if rank in _SCENE_CARD_RANKS:
+            return rank
+        return rank
+
+    normalized = key.upper()
+    if normalized == "10":
+        return "X"
+    if normalized in _SCENE_CARD_RANKS or normalized in _SCENE_JOKER_TOKENS:
+        return normalized
+    if normalized in {"3", "4", "5", "6", "7", "8", "9", "2"}:
+        return normalized
+
+    return key
+
+
+def cards_to_scene_encoding(cards: list[str]) -> str:
+    """Card 列表 → execute_scene_action 的 cards 字段（逗号分隔编码）。"""
+    return ",".join(card_enum_to_scene_token(c) for c in cards if str(c or "").strip())
+
+
+def build_execute_scene_action_payload(
+    action: dict[str, Any],
+    *,
+    session_id: str,
+    device_id: str,
+) -> dict[str, Any]:
+    """
+    Backend GET /next-action → Robot execute_scene_action JSON。
+
+    play: {"action":"play","cards":"3,3,X,K","device_id":"<本机注册 device_id>","match_id":"rs_..."}
+    pass: {"action":"pass","device_id":"<本机注册 device_id>","match_id":"rs_..."}
+
+    cards 编码：3~9 / X(10) / J / Q / K / A / 2 / L(小王) / B(大王)
+    """
+    command = str(action.get("command") or "Btn_Pass")
+    cards_raw = action.get("cards") or []
+    cards_list = [str(c) for c in cards_raw if c is not None and str(c).strip()]
+
+    device = (device_id or "").strip()
+    match_id = session_id.strip()
+
+    is_pass = command in _PASS_COMMANDS or (
+        not cards_list and ("Pass" in command or "NoAfford" in command)
+    )
+    if is_pass:
+        return {"action": "pass", "device_id": device, "match_id": match_id}
+
+    return {
+        "action": "play",
+        "cards": cards_to_scene_encoding(cards_list),
+        "device_id": device,
+        "match_id": match_id,
+    }
+
 
 @dataclass
 class PendingSession:
@@ -40,35 +138,90 @@ class DeviceContext:
     extra: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class ReversalEvent:
+    """wait_for_user_reversal 解析后的事件。"""
+
+    action_type: str
+    action_text: str
+    action_view: str
+    robot_id: str
+    extra: dict[str, Any]
+    raw: dict[str, Any]
+
+
 def string_to_action_type(res_id: str) -> str:
     return str(res_id or "")
 
 
-def get_next_reversal_command(*, timeout_seconds: float | None = None) -> tuple[str, str, str, dict[str, Any]]:
-    """对齐 README §7.3.3：阻塞 wait_for_user_reversal 并解析。"""
+def _load_reversal_data(text: str) -> dict[str, Any]:
+    """解析 reversal text 字段（JSON 字符串或 dict）。"""
+    if not text:
+        return {}
+    if isinstance(text, dict):
+        return text
+    try:
+        data = json.loads(text)
+        return data if isinstance(data, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _parse_reversal_text(text: str) -> dict[str, Any]:
+    if not text:
+        return {}
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            return parsed if isinstance(parsed, dict) else {}
+        except json.JSONDecodeError:
+            return {}
+    if isinstance(text, dict):
+        return text
+    return {}
+
+
+def wait_reversal_event(*, timeout_seconds: float | None = None) -> ReversalEvent | None:
+    """阻塞 wait_for_user_reversal，解析 resId / text / robotId。"""
     from engine_core.engine_bridge_remote.user_reversal_control import wait_for_user_reversal
 
     user_reversal = wait_for_user_reversal(timeout_seconds=timeout_seconds)
     if not user_reversal:
-        return "", "", "", {}
+        return None
 
     action_type = string_to_action_type(str(user_reversal.get("resId") or ""))
     action_text = str(user_reversal.get("text") or "")
     action_view = str(user_reversal.get("viewId") or "reversal_control")
+    robot_id = str(user_reversal.get("robotId") or "")
 
-    extra: dict[str, Any] = {}
-    if action_text.startswith("{"):
-        try:
-            extra = json.loads(action_text)
-        except json.JSONDecodeError:
-            pass
+    extra = _parse_reversal_text(action_text)
+    if action_type == EVENT_GAME_TURN_START:
+        extra.setdefault("is_current_turn_role", True)
+        extra.setdefault("event_type", EVENT_GAME_TURN_START)
+        extra.setdefault("current_turn", str(extra.get("robot_role_id") or robot_id or "0"))
 
     raw = {
         "viewId": user_reversal.get("viewId"),
         "resId": user_reversal.get("resId"),
         "text": user_reversal.get("text"),
+        "robotId": user_reversal.get("robotId"),
     }
-    return action_type, action_text, action_view, extra if isinstance(extra, dict) else {}
+    return ReversalEvent(
+        action_type=action_type,
+        action_text=action_text,
+        action_view=action_view,
+        robot_id=robot_id,
+        extra=extra,
+        raw=raw if isinstance(raw, dict) else {},
+    )
+
+
+def get_next_reversal_command(*, timeout_seconds: float | None = None) -> tuple[str, str, str, dict[str, Any]]:
+    """兼容旧调用：返回 (action_type, action_text, action_view, extra)。"""
+    event = wait_reversal_event(timeout_seconds=timeout_seconds)
+    if not event:
+        return "", "", "", {}
+    return event.action_type, event.action_text, event.action_view, event.extra
 
 
 class RobotSessionRunner:
@@ -77,17 +230,19 @@ class RobotSessionRunner:
         *,
         client: RobotSessionClient,
         invoke: InvokeFn,
-        bridge: Any,
         emit: EmitFn,
         device: DeviceContext,
         perception_timeout: float = 120.0,
     ) -> None:
         self.client = client
         self.invoke = invoke
-        self.bridge = bridge
         self.emit = emit
         self.device = device
         self.perception_timeout = perception_timeout
+
+    def _self_device_id(self) -> str:
+        """当前 Worker 注册设备 ID（execute_scene_action 的 device_id，非 game_device_id）。"""
+        return (self.device.device_id or "").strip()
 
     def _invoke_rpc(
         self,
@@ -125,226 +280,291 @@ class RobotSessionRunner:
         return envelope_ok(resp)
 
     def run_session(self, pending: PendingSession, *, running: Callable[[], bool]) -> None:
+        """阶段 3~5：阻塞等待 reversal 事件，轮到我出牌则取动作并 execute_scene_action。"""
         session_id = pending.session_id
         robot_role_id = pending.robot_role_id
-        game_device_id = pending.game_device_id or self.device.extra.get("game_device_id", "")
 
-        phase = pending.phase or "enter_game"
-        if phase == "enter_game":
-            if not self._phase_enter_game(session_id, game_device_id):
-                return
-            phase = "init_command"
-
-        if phase in ("init_command", "enter_game"):
-            if not self._phase_init(session_id, robot_role_id):
-                return
-            phase = "perception_wait"
-
-        if phase not in ("completed", "failed"):
-            self._phase_loop(session_id, robot_role_id, game_device_id, running=running)
-
-    def _phase_enter_game(self, session_id: str, game_device_id: str) -> bool:
-        if not game_device_id:
-            self._report_event(session_id, phase="failed", code=2001, message="missing game_device_id")
-            return False
-
-        env = self._invoke_rpc(
-            class_name="game_hall.game_entry_module",
-            method_name="enter_game_hall",
-            parameter_types=["str"],
-            params=[game_device_id],
-            emit_method="enter_game_hall",
-        )
-        if env.get("code") != 0:
-            self._report_event(
-                session_id,
-                phase="failed",
-                code=2001,
-                message=str(env.get("message") or "enter_game_hall failed"),
-            )
-            return False
-
-        return self._report_event(session_id, phase="init_command")
-
-    def _phase_init(self, session_id: str, robot_role_id: str) -> bool:
-        resp = self.client.get_init_command(session_id, robot_role_id)
-        if not envelope_ok(resp):
-            self._report_event(
-                session_id,
-                phase="failed",
-                code=int(resp.get("code") or 2002),
-                message=str(resp.get("message") or "get init-command failed"),
-            )
-            return False
-
-        data = envelope_data(resp) or {}
-        init_command = data.get("init_command")
-        if not isinstance(init_command, dict):
-            self._report_event(session_id, phase="failed", code=2002, message="init_command missing")
-            return False
-
-        self.bridge.set_init_command(session_id, init_command)
-
-        notify_env = self._invoke_rpc(
-            class_name="game_hall.session_module",
-            method_name="notify_init_command_ready",
-            parameter_types=["str", "str"],
-            params=[session_id, robot_role_id],
-            emit_method="notify_init_command_ready",
-        )
-        if notify_env.get("code") != 0:
-            self.bridge.clear_init_command(session_id)
-            self._report_event(
-                session_id,
-                phase="failed",
-                code=2002,
-                message=str(notify_env.get("message") or "notify_init_command_ready failed"),
-            )
-            return False
-
-        apply_env = self._invoke_rpc(
-            class_name="game_hall.session_module",
-            method_name="apply_init_command",
-            parameter_types=["str"],
-            params=[json.dumps(init_command, ensure_ascii=False)],
-            emit_method="apply_init_command",
-        )
-        self.bridge.clear_init_command(session_id)
-
-        if apply_env.get("code") != 0:
-            self._report_event(
-                session_id,
-                phase="failed",
-                code=2002,
-                message=str(apply_env.get("message") or "apply_init_command failed"),
-            )
-            return False
-
-        return self._report_event(session_id, phase="perception_wait")
-
-    def _phase_loop(
-        self,
-        session_id: str,
-        robot_role_id: str,
-        game_device_id: str,
-        *,
-        running: Callable[[], bool],
-    ) -> None:
         while running():
-            action_type, action_text, action_view, extra = get_next_reversal_command(
-                timeout_seconds=self.perception_timeout,
-            )
-            if not action_type and not action_text:
+            event = wait_reversal_event(timeout_seconds=self.perception_timeout)
+            if event is None:
                 self.emit("reversal", session_id=session_id, code=2003, message="reversal timeout")
                 continue
+
+            res_id = event.action_type
+            text = event.action_text
+            robot_id = event.robot_id
 
             self.emit(
                 "reversal",
                 session_id=session_id,
-                action_type=action_type,
-                action_view=action_view,
+                action_type=res_id,
+                action_view=event.action_view,
+                robot_id=robot_id,
                 code=0,
             )
 
-            perc_body = build_perception_body(
-                session_id=session_id,
-                robot_role_id=robot_role_id,
-                action_type=action_type,
-                action_text=action_text,
-                action_view=action_view,
-                extra=extra,
-                raw={"viewId": action_view, "resId": action_type, "text": action_text},
-            )
-            perc_resp = self.client.report_perception(session_id, perc_body)
-            if not envelope_ok(perc_resp):
-                self.emit(
-                    "session",
-                    session_id=session_id,
-                    phase="failed",
-                    code=perc_resp.get("code", 2003),
-                    message=perc_resp.get("message", ""),
-                )
-                return
+            keep_running = True
 
-            perc_data = envelope_data(perc_resp) or {}
-            next_phase = str(perc_data.get("next_phase") or "perception_wait")
-            if next_phase == "completed":
-                self.emit("session", session_id=session_id, phase="completed", code=0)
-                return
-            if next_phase == "failed":
-                return
-
-            if not perc_data.get("need_action"):
-                continue
-
-            action_resp = self.client.get_next_action(session_id, robot_role_id)
-            if not envelope_ok(action_resp):
-                if int(action_resp.get("code", 0)) == 2004:
-                    continue
-                self._report_event(
+            if res_id == EVENT_GAME_TURN_START:
+                data = _load_reversal_data(text)
+                cards = data.get("cards", [])
+                screenshot_url = data.get("screenshot_url", "")
+                event.extra.update(data)
+                event.extra["cards"] = cards
+                event.extra["screenshot_url"] = screenshot_url
+                event.extra.setdefault("is_current_turn_role", True)
+                event.extra.setdefault("current_turn", robot_role_id)
+                keep_running = self._handle_turn_start(
                     session_id,
-                    phase="failed",
-                    code=int(action_resp.get("code") or 2004),
-                    message=str(action_resp.get("message") or "get next-action failed"),
+                    robot_role_id,
+                    event,
                 )
-                return
 
-            action = envelope_data(action_resp)
-            if not action:
-                continue
+            elif res_id == EVENT_GAME_OVER:
+                keep_running = self._handle_game_over(session_id, robot_role_id, event)
 
-            action_id = str(action.get("action_id") or "")
-            command = str(action.get("command") or "Btn_Pass")
-            cards = list(action.get("cards") or [])
-            event = action.get("event") if isinstance(action.get("event"), dict) else {}
+            elif res_id == EVENT_GAME_HOSTED:
+                data = _load_reversal_data(text)
+                status = data.get("hosted_status", "")
+                event.extra.update(data)
+                keep_running = self._handle_game_hosted(session_id, event, status=status)
 
-            payload = json.dumps(
-                {
-                    "action_id": action_id,
-                    "command": command,
-                    "cards": cards,
-                    "event": event,
-                    "game_device_id": game_device_id or action.get("game_device_id") or "",
-                },
-                ensure_ascii=False,
-            )
-            exec_env = self._invoke_rpc(
-                class_name="game_hall.session_module",
-                method_name="execute_scene_action",
-                parameter_types=["str"],
-                params=[payload],
-                emit_method="execute_scene_action",
-            )
+            elif res_id == EVENT_GAME_RECOGNITION_ERROR:
+                data = _load_reversal_data(text)
+                error = data.get("error") or event.action_text
+                screenshot_url = data.get("screenshot_url", "")
+                event.extra.update(data)
+                self.emit(
+                    "reversal",
+                    session_id=session_id,
+                    action_type=res_id,
+                    screenshot_url=screenshot_url,
+                    code=2003,
+                    message=str(error),
+                )
+                keep_running = self._handle_recognition_error(session_id, robot_role_id, event)
 
-            exec_data = exec_env.get("data") if isinstance(exec_env.get("data"), dict) else {}
-            result_body = build_action_result_body(
-                robot_role_id=robot_role_id,
-                robot_raw=exec_env,
-                before_snapshot=exec_data.get("before_snapshot") if isinstance(exec_data.get("before_snapshot"), dict) else {},
-                after_snapshot=exec_data.get("after_snapshot") if isinstance(exec_data.get("after_snapshot"), dict) else {},
-                status="success" if exec_env.get("code") == 0 else "failed",
-                compare_result="pass" if exec_env.get("code") == 0 else "fail",
-            )
-            if exec_env.get("code") != 0:
-                result_body["error"] = str(exec_env.get("message") or "execute failed")
+            elif res_id == RES_BUSY:
+                message = text.get("message") if isinstance(text, dict) else text
+                self.emit(
+                    "reversal",
+                    session_id=session_id,
+                    action_type=res_id,
+                    code=0,
+                    message=str(message or "system busy"),
+                )
 
-            result_resp = self.client.report_action_result(session_id, action_id, result_body)
+            else:
+                keep_running = self._handle_generic_perception(session_id, robot_role_id, event)
+
+            time.sleep(0.05)
+
+    def _report_perception_for_event(
+        self,
+        session_id: str,
+        robot_role_id: str,
+        event: ReversalEvent,
+    ) -> tuple[bool, dict[str, Any]]:
+        perc_body = build_perception_body(
+            session_id=session_id,
+            robot_role_id=robot_role_id,
+            action_type=event.action_type,
+            action_text=event.action_text,
+            action_view=event.action_view,
+            extra=event.extra,
+            raw=event.raw,
+        )
+        perc_resp = self.client.report_perception(session_id, perc_body)
+        if not envelope_ok(perc_resp):
             self.emit(
                 "session",
                 session_id=session_id,
-                phase="action_execute",
-                action_id=action_id,
-                code=result_resp.get("code", 0),
-                message=result_resp.get("message", ""),
+                phase="failed",
+                code=perc_resp.get("code", 2003),
+                message=str(perc_resp.get("message") or "report perception failed"),
             )
+            return False, {}
+        return True, envelope_data(perc_resp) or {}
 
-            if not envelope_ok(result_resp):
-                return
+    def _handle_game_over(self, session_id: str, robot_role_id: str, event: ReversalEvent) -> bool:
+        ok, perc_data = self._report_perception_for_event(session_id, robot_role_id, event)
+        if not ok:
+            return False
+        next_phase = str(perc_data.get("next_phase") or "completed")
+        self._report_event(session_id, phase=next_phase if next_phase in ("completed", "failed") else "completed")
+        self.emit(
+            "session",
+            session_id=session_id,
+            phase="completed",
+            code=0,
+            message="game over",
+        )
+        return False
 
-            result_data = envelope_data(result_resp) or {}
-            session_phase = str(result_data.get("session_phase") or "perception_wait")
-            if session_phase in ("completed", "failed"):
-                self.emit("session", session_id=session_id, phase=session_phase, code=0)
-                return
+    def _handle_recognition_error(self, session_id: str, robot_role_id: str, event: ReversalEvent) -> bool:
+        error = str(event.extra.get("error") or event.action_text or "recognition error")
+        self.emit(
+            "reversal",
+            session_id=session_id,
+            action_type=event.action_type,
+            code=2003,
+            message=error,
+        )
+        ok, _ = self._report_perception_for_event(session_id, robot_role_id, event)
+        return ok
 
-            time.sleep(0.05)
+    def _handle_game_hosted(self, session_id: str, event: ReversalEvent, *, status: str = "") -> bool:
+        hosted_status = status or str(event.extra.get("hosted_status") or "")
+        message = str(event.extra.get("message") or event.action_text or "")
+        self.emit(
+            "reversal",
+            session_id=session_id,
+            action_type=event.action_type,
+            hosted_status=hosted_status,
+            code=0 if hosted_status == "cancelled" else 2003,
+            message=message,
+        )
+        if hosted_status == "error" and event.extra.get("error"):
+            self.emit(
+                "session",
+                session_id=session_id,
+                phase="perception_wait",
+                code=2003,
+                message=str(event.extra.get("error")),
+            )
+        return True
+
+    def _handle_generic_perception(self, session_id: str, robot_role_id: str, event: ReversalEvent) -> bool:
+        ok, perc_data = self._report_perception_for_event(session_id, robot_role_id, event)
+        if not ok:
+            return False
+        next_phase = str(perc_data.get("next_phase") or "perception_wait")
+        if next_phase in ("completed", "failed"):
+            self._report_event(session_id, phase=next_phase)
+            return False
+        return True
+
+    def _handle_turn_start(
+        self,
+        session_id: str,
+        robot_role_id: str,
+        event: ReversalEvent,
+    ) -> bool:
+        """
+        出牌流程（对齐 mock/tick：感知 → next-action → execute → result）：
+        1. POST /robot-sessions/{id}/perception  （等同 mock/perception 正式版）
+        2. GET  /robot-sessions/{id}/next-action （mock/tick 取动作）
+        3. RPC  execute_scene_action(play|pass)  （Robot 真实出牌）
+        4. POST /robot-sessions/{id}/actions/{action_id}/result
+        """
+        # 1. 上报感知
+        ok, perc_data = self._report_perception_for_event(session_id, robot_role_id, event)
+        if not ok:
+            return False
+
+        next_phase = str(perc_data.get("next_phase") or "perception_wait")
+        if next_phase == "completed":
+            self._report_event(session_id, phase="completed")
+            return False
+        if next_phase == "failed":
+            return False
+        if not perc_data.get("need_action"):
+            return True
+
+        # 2. 获取本步应出牌/事件
+        action_resp = self.client.get_next_action(session_id, robot_role_id)
+        if not envelope_ok(action_resp):
+            if int(action_resp.get("code", 0)) == 2004:
+                return True
+            self._report_event(
+                session_id,
+                phase="failed",
+                code=int(action_resp.get("code") or 2004),
+                message=str(action_resp.get("message") or "get next-action failed"),
+            )
+            return False
+
+        action = envelope_data(action_resp)
+        if not action:
+            return True
+
+        self.emit(
+            "session",
+            session_id=session_id,
+            phase="action_execute",
+            code=0,
+            message="next-action fetched",
+            command=str(action.get("command") or ""),
+            cards=action.get("cards") or [],
+        )
+
+        # 3~4. 转化 payload → execute_scene_action → report_action_result（device_id=本机注册 ID）
+        if not self._execute_action(session_id, robot_role_id, action):
+            return False
+
+        return True
+
+    def _execute_action(
+        self,
+        session_id: str,
+        robot_role_id: str,
+        action: dict[str, Any],
+    ) -> bool:
+        action_id = str(action.get("action_id") or "")
+        device_id = self._self_device_id()
+
+        rpc_payload = build_execute_scene_action_payload(
+            action,
+            session_id=session_id,
+            device_id=device_id,
+        )
+        payload_json = json.dumps(rpc_payload, ensure_ascii=False)
+
+        self.emit(
+            "rpc",
+            method="execute_scene_action",
+            session_id=session_id,
+            action_id=action_id,
+            cloud_params=rpc_payload,
+        )
+
+        exec_env = self._invoke_rpc(
+            class_name="game_hall.game_entry_module",
+            method_name="execute_scene_action",
+            parameter_types=["str"],
+            params=[payload_json],
+            emit_method="execute_scene_action",
+        )
+
+        exec_data = exec_env.get("data") if isinstance(exec_env.get("data"), dict) else {}
+        result_body = build_action_result_body(
+            robot_role_id=robot_role_id,
+            robot_raw=exec_env,
+            before_snapshot=exec_data.get("before_snapshot") if isinstance(exec_data.get("before_snapshot"), dict) else {},
+            after_snapshot=exec_data.get("after_snapshot") if isinstance(exec_data.get("after_snapshot"), dict) else {},
+            status="success" if exec_env.get("code") == 0 else "failed",
+            compare_result="pass" if exec_env.get("code") == 0 else "fail",
+        )
+        if exec_env.get("code") != 0:
+            result_body["error"] = str(exec_env.get("message") or "execute failed")
+
+        result_resp = self.client.report_action_result(session_id, action_id, result_body)
+        self.emit(
+            "session",
+            session_id=session_id,
+            phase="action_execute",
+            action_id=action_id,
+            code=result_resp.get("code", 0),
+            message=result_resp.get("message", ""),
+            executed_action=rpc_payload.get("action"),
+        )
+
+        if not envelope_ok(result_resp):
+            return False
+
+        result_data = envelope_data(result_resp) or {}
+        session_phase = str(result_data.get("session_phase") or "perception_wait")
+        if session_phase in ("completed", "failed"):
+            self._report_event(session_id, phase=session_phase)
+            return False
+        return True

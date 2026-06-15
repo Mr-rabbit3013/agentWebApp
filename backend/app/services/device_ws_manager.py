@@ -26,6 +26,19 @@ logger = logging.getLogger(__name__)
 _BACKEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 WORKER_SCRIPT = os.path.join(_BACKEND_ROOT, "app", "workers", "device_ws_worker.py")
 _IS_WINDOWS = sys.platform == "win32"
+_SUBPROCESS_ENCODING = "utf-8"
+
+
+def _worker_subprocess_env() -> dict[str, str]:
+    """子进程统一 UTF-8 输出，避免 Windows 默认 GBK 解码失败。"""
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("PYTHONUTF8", "1")
+    workers_dir = _BACKEND_ROOT
+    path_sep = ";" if _IS_WINDOWS else ":"
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = workers_dir if not existing else f"{workers_dir}{path_sep}{existing}"
+    return env
 
 
 def _terminate_process_tree(proc: subprocess.Popen) -> None:
@@ -82,6 +95,7 @@ class _ConnectionRuntime:
     device_id: str
     ws_url: str
     target_id: str
+    game_device_id: str = ""
     status: str = "disconnected"
     error: str = ""
     task: Optional[asyncio.Task] = None
@@ -127,10 +141,10 @@ class DeviceWsManager:
         ws_url: str,
         target_id: str = "",
         on_status_change: Optional[Callable[[str, str, str], None]] = None,
+        *,
+        game_device_id: str = "",
     ) -> bool:
-        """建立或重建到客户端 WebSocket 的长连接。"""
-        await self.disconnect(device_id)
-
+        """建立或重建到客户端 WebSocket 的长连接（每台设备至多一个 worker 子进程）。"""
         resolved_target = target_id or settings.rpa_target_id
         if not resolved_target:
             logger.error("设备 %s 缺少 target_id，无法建立 robot 连接", device_id)
@@ -138,16 +152,56 @@ class DeviceWsManager:
                 on_status_change(device_id, "error", "缺少 target_id")
             return False
 
+        resolved_game_device_id = (game_device_id or "").strip()
+
+        async with self._lock:
+            existing = self._runtime.get(device_id)
+            if (
+                existing
+                and existing.process
+                and existing.process.poll() is None
+                and existing.ws_url == ws_url
+                and existing.target_id == resolved_target
+            ):
+                if resolved_game_device_id:
+                    existing.game_device_id = resolved_game_device_id
+                logger.info(
+                    "设备 %s worker 已在运行 pid=%s，跳过重复启动",
+                    device_id,
+                    existing.process.pid,
+                )
+                return True
+            old_rt = self._runtime.pop(device_id, None)
+
+        if old_rt:
+            await self._terminate_rt(old_rt)
+
         stop_event = asyncio.Event()
         rt = _ConnectionRuntime(
             device_id=device_id,
             ws_url=ws_url,
             target_id=resolved_target,
+            game_device_id=resolved_game_device_id,
             status="connecting",
             stop_event=stop_event,
         )
 
         async with self._lock:
+            # 并发 connect 时，若已有其他协程先一步启动成功则不再重复 spawn
+            racing = self._runtime.get(device_id)
+            if (
+                racing
+                and racing.process
+                and racing.process.poll() is None
+                and racing.ws_url == ws_url
+                and racing.target_id == resolved_target
+            ):
+                logger.info(
+                    "设备 %s worker 已由并发请求启动 pid=%s，跳过重复 spawn",
+                    device_id,
+                    racing.process.pid,
+                )
+                return True
             self._runtime[device_id] = rt
 
         if on_status_change:
@@ -208,14 +262,18 @@ class DeviceWsManager:
         ]
         if settings.rpa_logger_switch:
             cmd.append("--logger-switch")
+        game_device_id = (rt.game_device_id or "").strip()
+        if game_device_id:
+            cmd.extend(["--game-device-id", game_device_id])
 
         popen_kwargs: dict = {
             "stdout": subprocess.PIPE,
             "stderr": None,
             "stdin": subprocess.DEVNULL,
             "cwd": _BACKEND_ROOT,
-            "env": os.environ.copy(),
-            "text": True,
+            "env": _worker_subprocess_env(),
+            "encoding": _SUBPROCESS_ENCODING,
+            "errors": "replace",
             "bufsize": 1,
         }
         if _IS_WINDOWS:
@@ -308,11 +366,7 @@ class DeviceWsManager:
 
         await loop.run_in_executor(None, _wait)
 
-    async def disconnect(self, device_id: str) -> None:
-        async with self._lock:
-            rt = self._runtime.pop(device_id, None)
-        if not rt:
-            return
+    async def _terminate_rt(self, rt: _ConnectionRuntime) -> None:
         rt.stop_event.set()
         if rt.process:
             await self._terminate_subprocess(rt)
@@ -323,6 +377,13 @@ class DeviceWsManager:
             except asyncio.CancelledError:
                 pass
         rt.status = "disconnected"
+
+    async def disconnect(self, device_id: str) -> None:
+        async with self._lock:
+            rt = self._runtime.pop(device_id, None)
+        if not rt:
+            return
+        await self._terminate_rt(rt)
 
     async def shutdown_all(self) -> None:
         device_ids = list(self._runtime.keys())

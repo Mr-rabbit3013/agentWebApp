@@ -47,17 +47,28 @@ async def _ensure_schema_columns():
             pass
         try:
             await conn.execute(
-                text("ALTER TABLE test_groups ADD COLUMN bound_scenarios JSON")
+                text("ALTER TABLE test_groups ADD COLUMN settings JSON")
             )
         except Exception:
             pass
+
+
+def _should_reconnect_on_startup(dev) -> bool:
+    """仅对曾在线的真实设备可选重连；默认由 POST /register 按需拉起 worker。"""
+    extra = dev.extra if isinstance(dev.extra, dict) else {}
+    if extra.get("simulated"):
+        return False
+    status = (dev.status or "").strip().lower()
+    if status in ("unregistered", "offline", ""):
+        return False
+    return True
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await _ensure_schema_columns()
 
-    # 启动时重连已注册设备，拉齐 RPA work 服务
+    # 可选：启动时重连（默认关闭；worker 由 POST /devices/register 按需拉起）
     if settings.device_reconnect_on_startup:
         import asyncio
 
@@ -71,10 +82,14 @@ async def lifespan(app: FastAPI):
         async with AsyncSessionLocal() as db:
             svc = DeviceService(db)
             for dev in await svc.list_all():
+                if not _should_reconnect_on_startup(dev):
+                    continue
+                extra = dev.extra if isinstance(dev.extra, dict) else {}
                 await device_ws_manager.connect(
                     device_id=dev.device_id,
                     ws_url=dev.ws_url,
                     target_id=dev.target_id or "",
+                    game_device_id=str(extra.get("game_device_id") or ""),
                     on_status_change=_status_cb,
                 )
 

@@ -4,7 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Upload, Document, Refresh, Promotion, Close,
   Collection, ArrowDown, ArrowUp, InfoFilled,
-  DataAnalysis, RefreshRight, Download,
+  DataAnalysis, RefreshRight, Download, Plus, Delete, Setting,
 } from '@element-plus/icons-vue'
 import { marked } from 'marked'
 import { fetchAppIdRules, type AppIdRule } from '@/api/appIds'
@@ -38,10 +38,14 @@ import {
   autoAssignTestGroups,
   bindTestGroupScenarios,
   cancelTestGroup,
+  createTestGroupManually,
+  deleteTestGroup,
   fetchAppScenarioLibrary,
   startTestGroup,
+  updateTestGroupSettings,
   type AppScenarioLibraryItem,
   type TestGroup,
+  type TestGroupRoomSettings,
 } from '@/api/testGroups'
 import {
   fetchMakeDealConfig,
@@ -515,6 +519,7 @@ interface ChatMessage {
   /** 测试组满桌卡片 */
   cardType?: 'test_group_ready'
   testGroup?: TestGroup
+  testGroupSource?: 'auto' | 'manual'
 }
 
 const messages = ref<ChatMessage[]>([])
@@ -1524,6 +1529,23 @@ const testGroupsLoading = ref(false)
 const testGroupPollTimer = ref<ReturnType<typeof setInterval> | null>(null)
 const shownReadyGroupIds = ref<Set<string>>(new Set())
 const testGroupActionLoading = ref<string | null>(null)
+const testGroupDeletingId = ref<string | null>(null)
+const testGroupSettingsVisible = ref(false)
+const testGroupSettingsLoading = ref(false)
+const testGroupSettingsSaving = ref(false)
+const testGroupSettingsGroup = ref<TestGroup | null>(null)
+const testGroupSettingsName = ref('')
+const testGroupSettingsRoom = ref<TestGroupRoomSettings>({
+  room_id: undefined,
+  game_device_id: '',
+  razz_value: undefined,
+  banker: undefined,
+  room_name: '',
+})
+const testGroupSettingsMembers = ref<Record<number, string>>({})
+const testGroupSettingsDevices = ref<ClientDevice[]>([])
+const testGroupSettingsDevicesLoading = ref(false)
+const makeDealDefaults = ref<{ room_id: number; razz_value: number; banker: number } | null>(null)
 const simulateRobotLoading = ref(false)
 const simulatedRobotCount = ref(0)
 
@@ -1536,6 +1558,305 @@ const readyTestGroups = computed(() => testGroups.value.filter(groupNeedsScenari
 const formingTestGroups = computed(() =>
   testGroups.value.filter((g) => g.status === 'forming'),
 )
+
+// ---- 手动编组（选择机器人） ----
+const manualGroupPickerVisible = ref(false)
+const manualGroupDevicesLoading = ref(false)
+const manualGroupCreating = ref(false)
+const manualGroupDevices = ref<ClientDevice[]>([])
+const manualGroupKeyword = ref('')
+const manualGroupStatusFilter = ref('')
+const manualGroupSimFilter = ref<'all' | 'simulated' | 'real'>('all')
+const manualGroupSelectedIds = ref<string[]>([])
+
+const manualGroupRoleCount = computed(() => selectedApp.value?.role_count ?? 3)
+
+const manualGroupAssignedDeviceIds = computed(() => {
+  const ids = new Set<string>()
+  for (const g of testGroups.value) {
+    if (['forming', 'ready', 'running'].includes(g.status)) {
+      for (const m of g.members) ids.add(m.device_id)
+    }
+  }
+  return ids
+})
+
+const manualGroupStatusOptions = computed(() => {
+  const set = new Set(manualGroupDevices.value.map((d) => d.connection_status || d.status || 'offline'))
+  return Array.from(set)
+})
+
+const filteredManualGroupDevices = computed(() => {
+  const kw = manualGroupKeyword.value.trim().toLowerCase()
+  return manualGroupDevices.value.filter((d) => {
+    if (manualGroupStatusFilter.value) {
+      const st = d.connection_status || d.status || 'offline'
+      if (st !== manualGroupStatusFilter.value) return false
+    }
+    if (manualGroupSimFilter.value === 'simulated' && !d.extra?.simulated) return false
+    if (manualGroupSimFilter.value === 'real' && d.extra?.simulated) return false
+    if (!kw) return true
+    const hay = `${d.device_name} ${d.device_id} ${d.ip}`.toLowerCase()
+    return hay.includes(kw)
+  })
+})
+
+const manualGroupSelectedDevices = computed(() =>
+  manualGroupSelectedIds.value
+    .map((id) => manualGroupDevices.value.find((d) => d.device_id === id))
+    .filter(Boolean) as ClientDevice[],
+)
+
+function isManualGroupDeviceDisabled(device: ClientDevice) {
+  if (manualGroupAssignedDeviceIds.value.has(device.device_id)) return true
+  const st = device.connection_status || device.status || 'offline'
+  if (!['connected', 'connecting'].includes(st)) return true
+  if (
+    manualGroupSelectedIds.value.length >= manualGroupRoleCount.value
+    && !manualGroupSelectedIds.value.includes(device.device_id)
+  ) {
+    return true
+  }
+  return false
+}
+
+function toggleManualGroupDevice(deviceId: string, checked: boolean) {
+  if (checked) {
+    if (manualGroupSelectedIds.value.includes(deviceId)) return
+    if (manualGroupSelectedIds.value.length >= manualGroupRoleCount.value) {
+      ElMessage.warning(`最多选择 ${manualGroupRoleCount.value} 台机器人`)
+      return
+    }
+    manualGroupSelectedIds.value = [...manualGroupSelectedIds.value, deviceId]
+  } else {
+    manualGroupSelectedIds.value = manualGroupSelectedIds.value.filter((id) => id !== deviceId)
+  }
+}
+
+function onManualGroupRowClick(device: ClientDevice) {
+  if (isManualGroupDeviceDisabled(device) && !manualGroupSelectedIds.value.includes(device.device_id)) {
+    return
+  }
+  toggleManualGroupDevice(
+    device.device_id,
+    !manualGroupSelectedIds.value.includes(device.device_id),
+  )
+}
+
+function removeManualGroupSelection(deviceId: string) {
+  manualGroupSelectedIds.value = manualGroupSelectedIds.value.filter((id) => id !== deviceId)
+}
+
+async function loadManualGroupDevices() {
+  manualGroupDevicesLoading.value = true
+  try {
+    const { data } = await fetchDevices()
+    manualGroupDevices.value = data || []
+  } catch {
+    manualGroupDevices.value = []
+    ElMessage.warning('加载机器人列表失败')
+  } finally {
+    manualGroupDevicesLoading.value = false
+  }
+}
+
+async function openManualGroupPicker() {
+  if (!selectedAppId.value) {
+    ElMessage.warning('请先选择测试应用')
+    return
+  }
+  manualGroupKeyword.value = ''
+  manualGroupStatusFilter.value = ''
+  manualGroupSimFilter.value = 'all'
+  manualGroupSelectedIds.value = []
+  manualGroupPickerVisible.value = true
+  await loadManualGroupDevices()
+}
+
+async function confirmManualGroupCreate() {
+  if (!selectedAppId.value) return
+  if (manualGroupSelectedIds.value.length !== manualGroupRoleCount.value) {
+    ElMessage.warning(`请选择 ${manualGroupRoleCount.value} 台机器人`)
+    return
+  }
+  manualGroupCreating.value = true
+  try {
+    const { data: group } = await createTestGroupManually({
+      app_id: selectedAppId.value,
+      device_ids: [...manualGroupSelectedIds.value],
+    })
+    manualGroupPickerVisible.value = false
+    ElMessage.success(`测试组「${group.name}」已创建`)
+    await refreshTestGroups(true)
+    pushTestGroupReadyCard(group, 'manual')
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '创建测试组失败')
+  } finally {
+    manualGroupCreating.value = false
+  }
+}
+
+function testGroupSettingsRoleIds(group: TestGroup) {
+  return Array.from({ length: group.role_count }, (_, i) => i)
+}
+
+function testGroupSettingsAssignedElsewhere(group: TestGroup) {
+  const ids = new Set<string>()
+  const current = new Set((group.members || []).map((m) => m.device_id))
+  for (const g of testGroups.value) {
+    if (g.id === group.id || !['forming', 'ready', 'running'].includes(g.status)) continue
+    for (const m of g.members) {
+      if (!current.has(m.device_id)) ids.add(m.device_id)
+    }
+  }
+  return ids
+}
+
+function testGroupSettingsDeviceOptions(group: TestGroup, roleId: number) {
+  const busy = testGroupSettingsAssignedElsewhere(group)
+  const selectedElsewhere = new Set(
+    Object.entries(testGroupSettingsMembers.value)
+      .filter(([rid, did]) => Number(rid) !== roleId && did)
+      .map(([, did]) => did),
+  )
+  const currentId = testGroupSettingsMembers.value[roleId] || ''
+  const options = testGroupSettingsDevices.value.filter((d) => {
+    if (d.device_id === currentId) return true
+    const st = d.connection_status || d.status || 'offline'
+    if (!['connected', 'connecting'].includes(st)) return false
+    if (busy.has(d.device_id)) return false
+    if (selectedElsewhere.has(d.device_id)) return false
+    return true
+  })
+  if (currentId && !options.some((d) => d.device_id === currentId)) {
+    options.unshift({
+      id: currentId,
+      device_id: currentId,
+      device_name: currentId,
+      ip: '',
+      port: 0,
+      ws_url: '',
+      target_id: '',
+      status: 'offline',
+      last_error: '',
+      extra: {},
+      registered_at: '',
+      last_seen_at: '',
+      connection_status: 'offline',
+      engine_core_available: false,
+    })
+  }
+  return options
+}
+
+async function loadTestGroupSettingsDevices() {
+  testGroupSettingsDevicesLoading.value = true
+  try {
+    const { data } = await fetchDevices()
+    testGroupSettingsDevices.value = data || []
+  } catch {
+    testGroupSettingsDevices.value = []
+  } finally {
+    testGroupSettingsDevicesLoading.value = false
+  }
+}
+
+async function ensureMakeDealDefaults() {
+  if (makeDealDefaults.value) return
+  try {
+    const { data } = await fetchMakeDealConfig()
+    makeDealDefaults.value = {
+      room_id: data.room_id,
+      razz_value: data.razz_value,
+      banker: data.banker,
+    }
+  } catch {
+    makeDealDefaults.value = { room_id: 14492, razz_value: 12, banker: 1 }
+  }
+}
+
+async function openTestGroupSettings(group: TestGroup) {
+  if (group.status === 'running') {
+    ElMessage.warning('测试组正在测试中，无法修改设置')
+    return
+  }
+  testGroupSettingsGroup.value = group
+  testGroupSettingsName.value = group.name
+  await ensureMakeDealDefaults()
+  const defaults = makeDealDefaults.value!
+  const room = group.settings || {}
+  testGroupSettingsRoom.value = {
+    room_name: room.room_name || '',
+    room_id: room.room_id ?? defaults.room_id,
+    game_device_id: room.game_device_id || 'MOCK-DEVICE-001',
+    razz_value: room.razz_value ?? defaults.razz_value,
+    banker: room.banker ?? defaults.banker,
+  }
+  const memberMap: Record<number, string> = {}
+  for (const m of group.members || []) {
+    memberMap[m.role_id] = m.device_id
+  }
+  testGroupSettingsMembers.value = memberMap
+  testGroupSettingsVisible.value = true
+  testGroupSettingsLoading.value = true
+  await loadTestGroupSettingsDevices()
+  testGroupSettingsLoading.value = false
+}
+
+function syncTestGroupInMessages(updated: TestGroup) {
+  for (const msg of messages.value) {
+    if (msg.cardType === 'test_group_ready' && msg.testGroup?.id === updated.id) {
+      msg.testGroup = updated
+    }
+  }
+}
+
+async function confirmTestGroupSettings() {
+  const group = testGroupSettingsGroup.value
+  if (!group) return
+  const roleCount = group.role_count
+  const members = testGroupSettingsRoleIds(group).map((roleId) => ({
+    role_id: roleId,
+    device_id: (testGroupSettingsMembers.value[roleId] || '').trim(),
+  }))
+  if (members.some((m) => !m.device_id)) {
+    ElMessage.warning(`请为全部 ${roleCount} 个机器人角色选择设备`)
+    return
+  }
+  testGroupSettingsSaving.value = true
+  try {
+    const { data: updated } = await updateTestGroupSettings(group.id, {
+      name: testGroupSettingsName.value.trim() || group.name,
+      room: {
+        room_name: testGroupSettingsRoom.value.room_name?.trim() || '',
+        room_id: testGroupSettingsRoom.value.room_id ?? undefined,
+        game_device_id: testGroupSettingsRoom.value.game_device_id?.trim() || 'MOCK-DEVICE-001',
+        razz_value: testGroupSettingsRoom.value.razz_value ?? undefined,
+        banker: testGroupSettingsRoom.value.banker ?? undefined,
+      },
+      members,
+    })
+    ElMessage.success('测试组设置已保存')
+    testGroupSettingsVisible.value = false
+    const idx = testGroups.value.findIndex((g) => g.id === group.id)
+    if (idx >= 0) testGroups.value[idx] = updated
+    syncTestGroupInMessages(updated)
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '保存设置失败')
+  } finally {
+    testGroupSettingsSaving.value = false
+  }
+}
+
+function testGroupRoomLabel(group: TestGroup) {
+  const s = group.settings
+  if (!s) return ''
+  const parts: string[] = []
+  if (s.room_name) parts.push(s.room_name)
+  if (s.room_id != null) parts.push(`房间 ${s.room_id}`)
+  if (s.game_device_id) parts.push(s.game_device_id)
+  return parts.join(' · ')
+}
 
 // ---- 场景库选择器（绑定测试组） ----
 const scenarioPickerVisible = ref(false)
@@ -1719,7 +2040,7 @@ function boundScenarioLabel(group: TestGroup) {
   return `${list.length} 个场景`
 }
 
-function pushTestGroupReadyCard(group: TestGroup) {
+function pushTestGroupReadyCard(group: TestGroup, source: 'auto' | 'manual' = 'auto') {
   if (shownReadyGroupIds.value.has(group.id)) return
   shownReadyGroupIds.value.add(group.id)
   messages.value.push({
@@ -1730,6 +2051,7 @@ function pushTestGroupReadyCard(group: TestGroup) {
     phase: 'done',
     cardType: 'test_group_ready',
     testGroup: group,
+    testGroupSource: source,
   })
   scrollToBottom()
 }
@@ -1778,6 +2100,37 @@ async function handleCancelTestGroup(group: TestGroup) {
     ElMessage.success('已取消测试组')
   } catch {
     /* cancelled */
+  }
+}
+
+function removeTestGroupFromChat(groupId: string) {
+  shownReadyGroupIds.value.delete(groupId)
+  messages.value = messages.value.filter(
+    (m) => !(m.cardType === 'test_group_ready' && m.testGroup?.id === groupId),
+  )
+}
+
+async function handleDeleteTestGroup(group: TestGroup) {
+  if (group.status === 'running') {
+    ElMessage.warning('测试组正在测试中，无法删除')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `确定删除测试组「${group.name}」？删除后机器人将释放，可重新编组。`,
+      '删除测试组',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+    testGroupDeletingId.value = group.id
+    await deleteTestGroup(group.id)
+    removeTestGroupFromChat(group.id)
+    testGroups.value = testGroups.value.filter((g) => g.id !== group.id)
+    ElMessage.success('已删除测试组')
+  } catch (e: any) {
+    if (e === 'cancel') return
+    ElMessage.error(e?.response?.data?.detail || '删除失败')
+  } finally {
+    testGroupDeletingId.value = null
   }
 }
 
@@ -2165,23 +2518,37 @@ async function handleRobotPrepEnterGame() {
   const sid = mockRobotSession.value.session_id
   const { data: resp } = await mockRobotEnterGame(sid)
   appendRobotExchange(`POST /robot-sessions/mock/${sid}/enter-game`, 'POST', resp, resp.code === 0)
+  if (resp.code === 0 && resp.data) {
+    appendRobotExchange(
+      `enter_game_hall payload (session=${resp.data.session_id})`,
+      'GET',
+      resp.data,
+      true,
+    )
+  }
   await refreshMockRobotStatus(true)
 }
 
 async function handleRobotPrepApplyInit() {
   if (!mockRobotSession.value?.session_id) return
   const sid = mockRobotSession.value.session_id
-  const { data: resp } = await mockRobotApplyInit(sid)
-  appendRobotExchange(`POST /robot-sessions/mock/${sid}/apply-init`, 'POST', resp, resp.code === 0)
   const initReq = { robot_role_id: mockRobotRoleId.value }
-  const initResp = await fetchRobotInitCommand(sid, mockRobotRoleId.value)
+  const { data: resp } = await mockRobotApplyInit(sid)
   appendRobotExchange(
-    `GET /robot-sessions/${sid}/init-command`,
-    'GET',
-    initResp.data,
-    initResp.data.code === 0,
+    `POST /robot-sessions/mock/${sid}/apply-init`,
+    'POST',
+    resp,
+    resp.code === 0,
     initReq,
   )
+  if (resp.code === 0 && resp.data?.init_command) {
+    appendRobotExchange(
+      `init_command (role=${resp.data.robot_role_id}, scene=${resp.data.scene_role_id})`,
+      'GET',
+      resp.data.init_command,
+      true,
+    )
+  }
   await refreshMockRobotStatus(true)
 }
 
@@ -2453,12 +2820,14 @@ async function handleMockRobotRun() {
               <div class="msg-col">
                 <div class="test-group-card">
                   <div class="test-group-card-head">
-                    <span class="test-group-card-badge">自动凑组</span>
+                    <span class="test-group-card-badge">{{ msg.testGroupSource === 'manual' ? '手动编组' : '自动凑组' }}</span>
                     <strong>{{ msg.testGroup.name }}</strong>
                     <span class="test-group-card-status">已满 {{ msg.testGroup.role_count }} 台机器人</span>
                   </div>
                   <p class="test-group-card-desc">
-                    机器人已按注册顺序分配绑定编号，请从当前 App 场景库中选择要测试的场景。
+                    {{ msg.testGroupSource === 'manual'
+                      ? '已手动选定机器人并分配绑定编号，请从当前 App 场景库中选择要测试的场景。'
+                      : '机器人已按注册顺序分配绑定编号，请从当前 App 场景库中选择要测试的场景。' }}
                   </p>
                   <ul class="test-group-bind-list">
                     <li v-for="m in msg.testGroup.members" :key="m.id">
@@ -2470,6 +2839,13 @@ async function handleMockRobotRun() {
                     已绑定：{{ boundScenarioLabel(msg.testGroup) }}
                   </div>
                   <div class="test-group-card-actions">
+                    <el-button
+                      plain
+                      :disabled="msg.testGroup.status === 'running'"
+                      @click="openTestGroupSettings(msg.testGroup)"
+                    >
+                      设置
+                    </el-button>
                     <el-button
                       type="primary"
                       plain
@@ -2617,15 +2993,26 @@ async function handleMockRobotRun() {
         <header class="resource-head">
           <el-icon><Promotion /></el-icon>
           <span>测试组</span>
-          <button
-            type="button"
-            class="resource-action-btn"
-            title="刷新并自动凑组"
-            :disabled="!selectedAppId || testGroupsLoading"
-            @click="refreshTestGroups()"
-          >
-            <el-icon><Refresh /></el-icon>
-          </button>
+          <div class="resource-head-actions">
+            <button
+              type="button"
+              class="resource-action-btn"
+              title="手动编组"
+              :disabled="!selectedAppId || manualGroupCreating"
+              @click="openManualGroupPicker()"
+            >
+              <el-icon><Plus /></el-icon>
+            </button>
+            <button
+              type="button"
+              class="resource-action-btn"
+              title="刷新并自动凑组"
+              :disabled="!selectedAppId || testGroupsLoading"
+              @click="refreshTestGroups()"
+            >
+              <el-icon><Refresh /></el-icon>
+            </button>
+          </div>
         </header>
         <div v-loading="testGroupsLoading" class="resource-body">
           <p v-if="selectedApp && selectedApp.role_count" class="test-group-hint">
@@ -2635,10 +3022,31 @@ async function handleMockRobotRun() {
             <div v-for="grp in testGroups" :key="grp.id" class="test-group-row">
               <div class="test-group-row-head">
                 <strong>{{ grp.name }}</strong>
-                <span :class="['test-group-status', grp.status]">{{ testGroupStatusLabel(grp.status) }}</span>
+                <div class="test-group-row-head-end">
+                  <span :class="['test-group-status', grp.status]">{{ testGroupStatusLabel(grp.status) }}</span>
+                  <button
+                    type="button"
+                    class="test-group-settings-btn"
+                    title="设置测试组"
+                    :disabled="grp.status === 'running'"
+                    @click="openTestGroupSettings(grp)"
+                  >
+                    <el-icon><Setting /></el-icon>
+                  </button>
+                  <button
+                    type="button"
+                    class="test-group-delete-btn"
+                    title="删除测试组"
+                    :disabled="testGroupDeletingId === grp.id || grp.status === 'running'"
+                    @click="handleDeleteTestGroup(grp)"
+                  >
+                    <el-icon><Delete /></el-icon>
+                  </button>
+                </div>
               </div>
               <div class="test-group-row-meta">
                 {{ grp.member_count }}/{{ grp.role_count }} 台
+                <span v-if="testGroupRoomLabel(grp)"> · {{ testGroupRoomLabel(grp) }}</span>
                 <span v-if="grp.bound_scenarios?.length">
                   · 已绑 {{ grp.bound_scenarios.length }} 场景
                 </span>
@@ -3729,6 +4137,88 @@ async function handleMockRobotRun() {
       </template>
     </el-dialog>
 
+    <!-- 测试组：设置（房间 + 机器人） -->
+    <el-dialog
+      v-model="testGroupSettingsVisible"
+      :title="testGroupSettingsGroup ? `测试组设置 · ${testGroupSettingsGroup.name}` : '测试组设置'"
+      width="720px"
+      :close-on-click-modal="false"
+      destroy-on-close
+      class="test-group-settings-dialog"
+    >
+      <div v-loading="testGroupSettingsLoading || testGroupSettingsDevicesLoading" class="test-group-settings-body">
+        <section class="test-group-settings-section">
+          <h4 class="test-group-settings-section-title">基本信息</h4>
+          <div class="test-group-settings-field">
+            <label>测试组名称</label>
+            <el-input v-model="testGroupSettingsName" placeholder="测试组名称" />
+          </div>
+        </section>
+
+        <section class="test-group-settings-section">
+          <h4 class="test-group-settings-section-title">测试房间</h4>
+          <div class="test-group-settings-grid">
+            <div class="test-group-settings-field">
+              <label>房间名称（备注）</label>
+              <el-input v-model="testGroupSettingsRoom.room_name" placeholder="可选，如 A 桌 / 联调房" />
+            </div>
+            <div class="test-group-settings-field">
+              <label>房间 ID (roomId)</label>
+              <el-input-number v-model="testGroupSettingsRoom.room_id" :min="1" :step="1" controls-position="right" />
+            </div>
+            <div class="test-group-settings-field">
+              <label>牌桌设备 ID (game_device_id)</label>
+              <el-input v-model="testGroupSettingsRoom.game_device_id" placeholder="MOCK-DEVICE-001" />
+            </div>
+            <div class="test-group-settings-field">
+              <label>赖子 (RazzValue)</label>
+              <el-input-number v-model="testGroupSettingsRoom.razz_value" :min="0" :max="15" controls-position="right" />
+            </div>
+            <div class="test-group-settings-field">
+              <label>庄家 (Banker)</label>
+              <el-input-number v-model="testGroupSettingsRoom.banker" :min="0" :max="8" controls-position="right" />
+            </div>
+          </div>
+        </section>
+
+        <section v-if="testGroupSettingsGroup" class="test-group-settings-section">
+          <h4 class="test-group-settings-section-title">机器人绑定</h4>
+          <p class="test-group-settings-hint">
+            为每个角色选择一台机器人，共 {{ testGroupSettingsGroup.role_count }} 台
+          </p>
+          <div class="test-group-settings-members">
+            <div
+              v-for="roleId in testGroupSettingsRoleIds(testGroupSettingsGroup)"
+              :key="roleId"
+              class="test-group-settings-member-row"
+            >
+              <span class="test-group-settings-role">机器人 {{ roleId }}</span>
+              <el-select
+                v-model="testGroupSettingsMembers[roleId]"
+                placeholder="选择设备"
+                filterable
+                clearable
+                class="test-group-settings-device-select"
+              >
+                <el-option
+                  v-for="device in testGroupSettingsDeviceOptions(testGroupSettingsGroup, roleId)"
+                  :key="device.device_id"
+                  :label="`${device.device_name || device.device_id} (${device.device_id})`"
+                  :value="device.device_id"
+                />
+              </el-select>
+            </div>
+          </div>
+        </section>
+      </div>
+      <template #footer>
+        <el-button @click="testGroupSettingsVisible = false">取消</el-button>
+        <el-button type="primary" :loading="testGroupSettingsSaving" @click="confirmTestGroupSettings">
+          保存设置
+        </el-button>
+      </template>
+    </el-dialog>
+
     <!-- 测试组：场景库选择器 -->
     <el-dialog
       v-model="scenarioPickerVisible"
@@ -3836,6 +4326,115 @@ async function handleMockRobotRun() {
           @click="confirmScenarioPickerBind"
         >
           确认绑定（{{ scenarioSelectedIds.length }}）
+        </el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 测试组：手动选择机器人编组 -->
+    <el-dialog
+      v-model="manualGroupPickerVisible"
+      title="手动编组 · 选择机器人"
+      width="860px"
+      :close-on-click-modal="false"
+      destroy-on-close
+      class="manual-group-picker-dialog"
+    >
+      <div v-loading="manualGroupDevicesLoading" class="manual-group-picker-body">
+        <p v-if="selectedApp" class="manual-group-picker-hint">
+          需要选择 {{ manualGroupRoleCount }} 台机器人 · 按选择顺序分配绑定编号 0~{{ manualGroupRoleCount - 1 }}
+        </p>
+        <div class="manual-group-picker-toolbar">
+          <el-input
+            v-model="manualGroupKeyword"
+            placeholder="搜索设备名 / device_id / IP"
+            clearable
+            class="manual-group-picker-search"
+          />
+          <el-select
+            v-model="manualGroupStatusFilter"
+            placeholder="连接状态"
+            clearable
+            class="manual-group-picker-filter"
+          >
+            <el-option
+              v-for="st in manualGroupStatusOptions"
+              :key="st"
+              :label="st"
+              :value="st"
+            />
+          </el-select>
+          <el-radio-group v-model="manualGroupSimFilter" size="small" class="manual-group-picker-mode">
+            <el-radio-button value="all">全部</el-radio-button>
+            <el-radio-button value="real">真实</el-radio-button>
+            <el-radio-button value="simulated">模拟</el-radio-button>
+          </el-radio-group>
+        </div>
+
+        <div v-if="manualGroupSelectedDevices.length" class="manual-group-selected-panel">
+          <div class="manual-group-selected-head">
+            <span>已选 {{ manualGroupSelectedIds.length }}/{{ manualGroupRoleCount }}</span>
+            <span class="manual-group-selected-tip">按选择顺序分配 role_id</span>
+          </div>
+          <ul class="manual-group-selected-list">
+            <li v-for="(device, idx) in manualGroupSelectedDevices" :key="device.device_id">
+              <code>{{ idx }}</code>
+              <span class="manual-group-selected-name">{{ device.device_name || device.device_id }}</span>
+              <span class="manual-group-selected-id">{{ device.device_id }}</span>
+              <button type="button" class="manual-group-remove-btn" @click="removeManualGroupSelection(device.device_id)">
+                <el-icon><Close /></el-icon>
+              </button>
+            </li>
+          </ul>
+        </div>
+
+        <div class="manual-group-list-head">
+          <span>可选机器人（{{ filteredManualGroupDevices.length }}）</span>
+        </div>
+
+        <div v-if="filteredManualGroupDevices.length" class="manual-group-list">
+          <label
+            v-for="device in filteredManualGroupDevices"
+            :key="device.device_id"
+            class="manual-group-row"
+            :class="{
+              selected: manualGroupSelectedIds.includes(device.device_id),
+              disabled: isManualGroupDeviceDisabled(device) && !manualGroupSelectedIds.includes(device.device_id),
+            }"
+            @click="onManualGroupRowClick(device)"
+          >
+            <el-checkbox
+              :model-value="manualGroupSelectedIds.includes(device.device_id)"
+              :disabled="isManualGroupDeviceDisabled(device) && !manualGroupSelectedIds.includes(device.device_id)"
+              @update:model-value="(v: boolean) => toggleManualGroupDevice(device.device_id, v)"
+              @click.stop
+            />
+            <div class="manual-group-row-main">
+              <div class="manual-group-row-title">
+                <span class="manual-group-name">{{ device.device_name || device.device_id }}</span>
+                <span v-if="device.extra?.simulated" class="manual-group-tag">模拟</span>
+                <span
+                  v-if="manualGroupAssignedDeviceIds.has(device.device_id)"
+                  class="manual-group-tag manual-group-tag--busy"
+                >已编组</span>
+                <span class="manual-group-status">{{ device.connection_status || device.status }}</span>
+              </div>
+              <p class="manual-group-meta">{{ device.device_id }} · {{ device.ip || '—' }}</p>
+            </div>
+          </label>
+        </div>
+        <p v-else-if="!manualGroupDevicesLoading" class="manual-group-empty">
+          {{ manualGroupDevices.length ? '无匹配机器人，请调整筛选条件' : '暂无已注册机器人' }}
+        </p>
+      </div>
+      <template #footer>
+        <el-button @click="manualGroupPickerVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :loading="manualGroupCreating"
+          :disabled="manualGroupSelectedIds.length !== manualGroupRoleCount"
+          @click="confirmManualGroupCreate"
+        >
+          确认编组（{{ manualGroupSelectedIds.length }}/{{ manualGroupRoleCount }}）
         </el-button>
       </template>
     </el-dialog>
@@ -4954,6 +5553,206 @@ async function handleMockRobotRun() {
   font-size: 13px;
 }
 
+.manual-group-picker-body {
+  min-height: 200px;
+}
+
+.manual-group-picker-hint {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.manual-group-picker-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.manual-group-picker-search {
+  flex: 1;
+  min-width: 200px;
+}
+
+.manual-group-picker-filter {
+  width: 140px;
+}
+
+.manual-group-picker-mode {
+  flex-shrink: 0;
+}
+
+.manual-group-selected-panel {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border: 1px solid #e0e7ff;
+  border-radius: 8px;
+  background: #f8faff;
+}
+
+.manual-group-selected-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: #4338ca;
+  margin-bottom: 8px;
+}
+
+.manual-group-selected-tip {
+  font-weight: 400;
+  color: #64748b;
+}
+
+.manual-group-selected-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.manual-group-selected-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  padding: 6px 8px;
+  background: #fff;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+}
+
+.manual-group-selected-list code {
+  min-width: 20px;
+  text-align: center;
+  font-weight: 700;
+  color: #4f46e5;
+  background: #eef2ff;
+  border-radius: 4px;
+  padding: 2px 6px;
+}
+
+.manual-group-selected-name {
+  font-weight: 600;
+  color: #334155;
+}
+
+.manual-group-selected-id {
+  color: #94a3b8;
+  font-size: 11px;
+  margin-left: auto;
+}
+
+.manual-group-remove-btn {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  padding: 2px;
+}
+
+.manual-group-remove-btn:hover {
+  color: #ef4444;
+}
+
+.manual-group-list-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: #64748b;
+  margin-bottom: 8px;
+}
+
+.manual-group-list {
+  max-height: 320px;
+  overflow-y: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.manual-group-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid #f1f5f9;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+
+.manual-group-row:last-child {
+  border-bottom: none;
+}
+
+.manual-group-row:hover:not(.disabled),
+.manual-group-row.selected {
+  background: #f8fafc;
+}
+
+.manual-group-row.selected {
+  background: #eef2ff;
+}
+
+.manual-group-row.disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.manual-group-row-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.manual-group-row-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.manual-group-name {
+  font-weight: 600;
+  color: #334155;
+}
+
+.manual-group-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #fef3c7;
+  color: #b45309;
+}
+
+.manual-group-tag--busy {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.manual-group-status {
+  margin-left: auto;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.manual-group-meta {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.manual-group-empty {
+  text-align: center;
+  color: #94a3b8;
+  font-size: 13px;
+  padding: 24px 0;
+}
+
 /* 深度思考块 */
 .think-block {
   border: 1px solid #e0e7ff;
@@ -5402,6 +6201,120 @@ async function handleMockRobotRun() {
   font-size: 13px;
 }
 
+.test-group-row-head-end {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.test-group-delete-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s, color 0.15s;
+}
+
+.test-group-delete-btn:hover:not(:disabled) {
+  background: #fee2e2;
+  color: #dc2626;
+}
+
+.test-group-delete-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.test-group-settings-btn {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s, color 0.15s;
+}
+
+.test-group-settings-btn:hover:not(:disabled) {
+  background: #eef2ff;
+  color: #4f46e5;
+}
+
+.test-group-settings-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.test-group-settings-body {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.test-group-settings-section-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.test-group-settings-hint {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.test-group-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.test-group-settings-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.test-group-settings-field label {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.test-group-settings-members {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.test-group-settings-member-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.test-group-settings-role {
+  min-width: 72px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #4338ca;
+}
+
+.test-group-settings-device-select {
+  flex: 1;
+}
+
 .test-group-status {
   font-size: 11px;
   padding: 2px 8px;
@@ -5483,6 +6396,17 @@ async function handleMockRobotRun() {
 
 .resource-head-upload {
   margin-left: auto;
+}
+
+.resource-head-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.resource-head-actions .resource-action-btn {
+  margin-left: 0;
 }
 
 .resource-rules-docs-tabs {

@@ -203,6 +203,7 @@ class TestGroupModel(Base):
     test_case_id = Column(String(32), ForeignKey("test_cases.id", ondelete="SET NULL"), nullable=True)
     test_scenario_id = Column(String(32), ForeignKey("test_scenarios.id", ondelete="SET NULL"), nullable=True)
     bound_scenarios = Column(JSON, default=list, comment="绑定的测试场景列表 [{test_scenario_id,test_case_id,title,...}]")
+    settings = Column(JSON, default=dict, comment="测试房间与机器人配置 {room_id,game_device_id,razz_value,banker,room_name}")
     ready_at = Column(DateTime, nullable=True, comment="满桌时间")
     started_at = Column(DateTime, nullable=True, comment="开始测试时间")
     completed_at = Column(DateTime, nullable=True)

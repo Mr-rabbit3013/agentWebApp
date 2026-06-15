@@ -9,14 +9,18 @@ from app.core.database import get_db
 from app.schemas.robot_sessions import (
     RobotActionResultData,
     RobotActionResultRequest,
+    RobotEnterGameData,
     RobotInitCommandData,
+    RobotMockEnterTestMatchData,
     RobotMockRunData,
     RobotMockStartRequest,
+    RobotMockEnterTestMatchRequest,
     RobotMockTickData,
     RobotNextActionData,
     RobotPendingSessionData,
     RobotPerceptionData,
     RobotPerceptionRequest,
+    RobotReadyGameData,
     RobotRpcResponse,
     RobotSessionEventRequest,
     RobotSessionStartData,
@@ -85,6 +89,24 @@ async def list_pending_sessions(
     )
 
 
+@router.get("/enter-game", response_model=RobotRpcResponse[RobotEnterGameData])
+async def get_enter_game_by_device(
+    device_id: str = Query(..., description="Worker 阶段 1：按设备拉取 enter_game_hall 上下文"),
+    db: AsyncSession = Depends(get_db),
+) -> RobotRpcResponse[RobotEnterGameData]:
+    """Worker 进入游戏：返回与 mock/enter-game 一致的会话快照，供 invoke_native_method 下发 Robot。"""
+    return _svc(db).get_enter_game_for_device(device_id.strip())
+
+
+@router.get("/ready-game", response_model=RobotRpcResponse[RobotReadyGameData])
+async def get_ready_game_by_device(
+    device_id: str = Query(..., description="Worker 阶段 2：按设备拉取 ready_game 初始化命令"),
+    db: AsyncSession = Depends(get_db),
+) -> RobotRpcResponse[RobotReadyGameData]:
+    """Worker 准备游戏：返回 init_command 结构 dict，供 invoke_native_method ready_game 下发 Robot。"""
+    return await _svc(db).get_ready_game_for_device(device_id.strip())
+
+
 @router.get("/{session_id}", response_model=RobotRpcResponse[RobotSessionStatusData])
 async def get_robot_session(
     session_id: str,
@@ -111,7 +133,7 @@ async def get_init_command(
     db: AsyncSession = Depends(get_db),
 ) -> RobotRpcResponse[RobotInitCommandData]:
     """Worker 拉取初始化命令（阶段 2）。"""
-    return _svc(db).get_init_command(session_id, robot_role_id=robot_role_id.strip())
+    return await _svc(db).get_init_command(session_id, robot_role_id=robot_role_id.strip())
 
 
 @router.post("/{session_id}/perception", response_model=RobotRpcResponse[RobotPerceptionData])
@@ -181,22 +203,38 @@ async def mock_start_session(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@router.post("/mock/{session_id}/enter-game", response_model=RobotRpcResponse[RobotSessionStatusData])
+@router.post("/mock/enter-test-match", response_model=RobotRpcResponse[RobotMockEnterTestMatchData])
+async def mock_enter_test_match(
+    body: RobotMockEnterTestMatchRequest,
+    db: AsyncSession = Depends(get_db),
+) -> RobotRpcResponse[RobotMockEnterTestMatchData]:
+    """一键进入 mock 测试局：绑定场景、随机 session、造牌，并重启 worker 走 enter/ready RPC。"""
+    return await _svc(db).mock_enter_test_match(
+        device_id=body.device_id.strip(),
+        scenario_id=body.scenario_id.strip() if body.scenario_id else None,
+        robot_role_id=body.robot_role_id.strip() or "0",
+        game_device_id=body.game_device_id.strip(),
+        trigger_make_deal=body.trigger_make_deal,
+        reconnect_worker=body.reconnect_worker,
+    )
+
+
+@router.post("/mock/{session_id}/enter-game", response_model=RobotRpcResponse[RobotEnterGameData])
 async def mock_enter_game(
     session_id: str,
     db: AsyncSession = Depends(get_db),
-) -> RobotRpcResponse[RobotSessionStatusData]:
-    """Mock：模拟阶段 1 进入游戏成功。"""
+) -> RobotRpcResponse[RobotEnterGameData]:
+    """Mock：返回 enter_game 上下文并推进到 init_command。"""
     return _svc(db).mock_enter_game(session_id)
 
 
-@router.post("/mock/{session_id}/apply-init", response_model=RobotRpcResponse[RobotSessionStatusData])
+@router.post("/mock/{session_id}/apply-init", response_model=RobotRpcResponse[RobotInitCommandData])
 async def mock_apply_init(
     session_id: str,
     db: AsyncSession = Depends(get_db),
-) -> RobotRpcResponse[RobotSessionStatusData]:
-    """Mock：模拟阶段 2 初始化完成。"""
-    return _svc(db).mock_apply_init(session_id)
+) -> RobotRpcResponse[RobotInitCommandData]:
+    """Mock：模拟阶段 2 初始化完成，返回按角色派发的 init_command JSON。"""
+    return await _svc(db).mock_apply_init(session_id)
 
 
 @router.post("/mock/{session_id}/perception", response_model=RobotRpcResponse[RobotPerceptionData])

@@ -38,6 +38,12 @@ class RobotSessionClient:
     def list_pending(self, device_id: str) -> dict[str, Any]:
         return self._request("GET", "/robot-sessions/pending", params={"device_id": device_id})
 
+    def get_enter_game(self, device_id: str) -> dict[str, Any]:
+        return self._request("GET", "/robot-sessions/enter-game", params={"device_id": device_id})
+
+    def get_ready_game(self, device_id: str) -> dict[str, Any]:
+        return self._request("GET", "/robot-sessions/ready-game", params={"device_id": device_id})
+
     def get_status(self, session_id: str) -> dict[str, Any]:
         return self._request("GET", f"/robot-sessions/{session_id}")
 

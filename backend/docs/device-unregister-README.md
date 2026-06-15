@@ -12,6 +12,7 @@
 
 - Robot 客户端即将下线，需由平台侧主动结束长连接与子进程
 - 测试任务结束，释放服务端对该设备的调度能力
+- 解除注册后自动从活跃测试组中移除该机器人
 - 仪表盘点击「解除注册」，与本文档接口行为一致
 - 需要保留设备注册历史（IP、端口、target_id 等），仅标记为已解除注册
 
@@ -144,6 +145,9 @@ with urllib.request.urlopen(req) as resp:
     │     ├─ SIGTERM 终止子进程组
     │     ├─ 取消 stdout 监控 asyncio 任务
     │     └─ 运行时 connection_status → disconnected
+    │
+    ├─ TestGroupOrchestrator.on_device_offline(device_id)
+    │     └─ 从活跃测试组移除该机器人成员并重算组状态
     │
     ├─ DeviceService.unregister(device_id)
     │     ├─ status → unregistered

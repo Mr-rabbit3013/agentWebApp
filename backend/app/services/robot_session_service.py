@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
 from app.business.make_deal_service import build_play_script_preview_from_scenario
+from app.business.make_deal_service import build_make_deal_payload_from_scenario, post_make_deal_start
 from app.business.card_rank_match import sort_card_enums
 from app.core.automation_enums import make_deal_id_to_card_enum
+from app.core.config import settings
 from app.models import ClientDeviceModel, TestScenarioModel
-from app.schemas.deck_config import deck_config_from_app
+from app.schemas.deck_config import deck_config_from_app, AppDeckConfig
 from app.schemas.match_setup import dispatch_match_setup_to_robots
 from app.schemas.robot_sessions import (
     ROBOT_ERR_ACTION_FAILED,
@@ -26,7 +31,12 @@ from app.schemas.robot_sessions import (
     ROBOT_ERR_SESSION_NOT_FOUND,
     InitCommandPayload,
     RobotActionResultData,
+    RobotEnterGameData,
     RobotInitCommandData,
+    RobotReadyGameData,
+    RobotMockEnterTestMatchData,
+    RobotMockMakeDealBrief,
+    init_command_to_robot,
     RobotMockRunData,
     RobotMockTickData,
     RobotNextActionData,
@@ -44,6 +54,8 @@ from app.services.card_type_service import card_type_service
 from app.services.device_service import DeviceService
 from app.services.device_ws_manager import device_ws_manager
 
+logger = logging.getLogger(__name__)
+
 # 进程内会话缓存（文档 §9；生产可换 Redis）
 _SESSIONS: dict[str, "RobotSessionState"] = {}
 
@@ -57,12 +69,69 @@ def _new_session_id() -> str:
     return f"rs_{ts}_{uuid.uuid4().hex[:8]}"
 
 
-def _scene_role_id(scenario_json: dict[str, Any]) -> str:
+def _scene_role_id(scenario_json: dict[str, Any], app_match_setup: dict[str, Any] | None = None) -> str:
+    app_cfg = (app_match_setup or {}).get("config") or {}
+    if not isinstance(app_cfg, dict):
+        app_cfg = {}
+    ms = scenario_json.get("match_setup") or {}
+    if not isinstance(ms, dict):
+        ms = {}
+    ms_ref = ms.get("config_ref") or ms.get("config") or {}
+    if not isinstance(ms_ref, dict):
+        ms_ref = {}
     return str(
         scenario_json.get("protagonist_robot_id")
         or scenario_json.get("test_robot_id")
+        or ms_ref.get("protagonist_robot_id")
+        or app_cfg.get("protagonist_robot_id")
         or "0"
     )
+
+
+def _as_match_setup_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    return {}
+
+
+def _match_setup_for_dispatch(raw: dict[str, Any]) -> dict[str, Any]:
+    if not raw:
+        return {}
+    out = dict(raw)
+    if not out.get("config_ref"):
+        cfg = out.get("config")
+        if isinstance(cfg, dict) and cfg:
+            out["config_ref"] = cfg
+    return out
+
+
+def _resolve_match_setup_source(
+    scenario_json: dict[str, Any],
+    app_match_setup: dict[str, Any] | None,
+) -> dict[str, Any]:
+    scenario_ms = _as_match_setup_dict(scenario_json.get("match_setup"))
+    app_ms = _as_match_setup_dict(app_match_setup)
+    if scenario_ms.get("protagonist_actions"):
+        return _match_setup_for_dispatch(scenario_ms)
+    if app_ms.get("protagonist_actions"):
+        return _match_setup_for_dispatch(app_ms)
+    return _match_setup_for_dispatch(scenario_ms or app_ms)
+
+
+def _normalize_init_steps(steps: list[Any] | None) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for i, row in enumerate(steps or []):
+        if not isinstance(row, dict):
+            continue
+        out.append(
+            {
+                "step": int(row.get("step") or i + 1),
+                "command": str(row.get("command") or row.get("action") or ""),
+                "cards": [str(c) for c in (row.get("cards") or [])],
+                "purpose": str(row.get("purpose") or row.get("note") or ""),
+            }
+        )
+    return out
 
 
 def _robot_script_to_actions(scenario_json: dict[str, Any], robot_role_id: str) -> list[dict[str, Any]]:
@@ -217,7 +286,11 @@ def build_init_command_for_role(
     *,
     scene_role_id: str,
     robot_role_id: str,
+    app_match_setup: dict[str, Any] | None = None,
 ) -> InitCommandPayload:
+    resolved_scene_id = scene_role_id or _scene_role_id(scenario_json, app_match_setup)
+    is_protagonist = str(robot_role_id) == str(resolved_scene_id)
+
     backend = scenario_json.get("backend_payload") or {}
     table = scenario_json.get("table_state") or {}
     init_hands = backend.get("init_hands") or table.get("hands") or {}
@@ -226,34 +299,49 @@ def build_init_command_for_role(
 
     hands_out = {str(k): [str(c) for c in (v or [])] for k, v in init_hands.items()}
 
-    match_setup = scenario_json.get("match_setup") or {}
-    protagonist_actions: list[dict[str, Any]] = []
+    match_setup = _resolve_match_setup_source(scenario_json, app_match_setup)
+    init_actions: list[dict[str, Any]] = []
     supporting_actions: list[dict[str, Any]] = []
 
-    if isinstance(match_setup, dict) and match_setup.get("protagonist_actions"):
-        dispatched = dispatch_match_setup_to_robots(match_setup, match_setup.get("config_ref"))
-        protagonist_actions = list(dispatched.get(str(scene_role_id)) or [])
-        supporting_actions = list(dispatched.get(str(robot_role_id)) or []) if robot_role_id != scene_role_id else []
-    elif str(robot_role_id) == str(scene_role_id):
-        protagonist_actions = _robot_script_to_actions(scenario_json, robot_role_id)
+    if match_setup.get("protagonist_actions"):
+        cfg_ref = match_setup.get("config_ref") or match_setup.get("config") or {}
+        dispatched = dispatch_match_setup_to_robots(
+            match_setup,
+            cfg_ref if isinstance(cfg_ref, dict) else None,
+        )
+        init_actions = _normalize_init_steps(dispatched.get(str(robot_role_id)) or [])
+        pid = str(
+            (cfg_ref.get("protagonist_robot_id") if isinstance(cfg_ref, dict) else None)
+            or resolved_scene_id
+        )
+        for rid, steps in dispatched.items():
+            if str(rid) != pid:
+                supporting_actions = _normalize_init_steps(steps)
+                break
+    elif is_protagonist:
+        init_actions = _robot_script_to_actions(scenario_json, robot_role_id)
     else:
         prefix: list[dict[str, Any]] = []
         for step in scenario_json.get("play_sequence") or []:
             if str(step.get("actor")) != str(robot_role_id):
                 continue
             prefix.append(_play_step_to_action(step))
-        supporting_actions = prefix[:3]
+        init_actions = prefix[:3]
+        supporting_actions = list(init_actions)
 
     verify_points = list(scenario_json.get("verify_points") or [])
-    if isinstance(match_setup, dict) and match_setup.get("verify_points"):
+    if match_setup.get("verify_points"):
         verify_points = list(match_setup.get("verify_points") or verify_points)
 
     return InitCommandPayload(
         command_type="match_init",
         setup_mode="match_init",
+        robot_role_id=str(robot_role_id),
+        scene_role_id=str(resolved_scene_id),
+        role_type="protagonist" if is_protagonist else "supporting",
+        init_actions=init_actions,
         init_hands=hands_out,
-        protagonist_actions=protagonist_actions if str(robot_role_id) == str(scene_role_id) else [],
-        supporting_actions=supporting_actions if str(robot_role_id) != str(scene_role_id) else [],
+        supporting_actions=supporting_actions if not is_protagonist else [],
         verify_points=verify_points,
     )
 
@@ -407,14 +495,21 @@ class RobotSessionService:
             return RobotRpcResponse(code=ROBOT_ERR_DEVICE_OFFLINE, message="device not connected", data=None)
 
         sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
-        scene_role_id = _scene_role_id(sj)
+        app_ms = _as_match_setup_dict(app.match_setup if app else None)
+        scene_role_id = _scene_role_id(sj, app_ms)
         gid = _new_session_id()
         gdevice = await self._resolve_game_device_id(device, game_device_id)
 
         full_seq, deal_payload = await self._build_play_preview(scenario)
         action_queue = build_action_queue_for_role(sj, robot_role_id, full_play_sequence=full_seq)
         action_queue = _filter_queue_after_scenario(action_queue, sj, str(robot_role_id))
-        init_cmd = build_init_command_for_role(sj, scene_role_id=scene_role_id, robot_role_id=robot_role_id)
+        init_cmd = build_init_command_for_role(
+            sj,
+            scene_role_id=scene_role_id,
+            robot_role_id=robot_role_id,
+            app_match_setup=app_ms,
+        )
+        scene_role_id = init_cmd.scene_role_id or scene_role_id
         current_hand = _resolve_current_hand_at_start(
             payload=deal_payload,
             scenario_json=sj,
@@ -486,7 +581,23 @@ class RobotSessionService:
         state.touch()
         return RobotRpcResponse(data=state.to_status())
 
-    def get_init_command(
+    async def _rebuild_init_command(self, state: RobotSessionState) -> InitCommandPayload | None:
+        """按场景 + App match_setup 重新生成本角色初始化 JSON。"""
+        try:
+            scenario = await self._load_scenario(state.scenario_id)
+        except ValueError:
+            return state.init_command
+        sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
+        app = await AppIdService(self.db).get_by_id(scenario.app_id)
+        app_ms = _as_match_setup_dict(app.match_setup if app else None)
+        return build_init_command_for_role(
+            sj,
+            scene_role_id=state.scene_role_id,
+            robot_role_id=state.robot_role_id,
+            app_match_setup=app_ms,
+        )
+
+    async def get_init_command(
         self,
         session_id: str,
         *,
@@ -498,10 +609,12 @@ class RobotSessionService:
         if str(robot_role_id) != state.robot_role_id:
             return RobotRpcResponse(code=ROBOT_ERR_INVALID_BINDING, message="invalid role binding", data=None)
 
-        init_cmd = state.init_command
+        init_cmd = await self._rebuild_init_command(state)
         if not init_cmd:
             return RobotRpcResponse(code=ROBOT_ERR_INIT_FAILED, message="init command not ready", data=None)
 
+        state.init_command = init_cmd
+        state.scene_role_id = init_cmd.scene_role_id or state.scene_role_id
         state.phase = "init_command"
         state.touch()
         return RobotRpcResponse(
@@ -510,7 +623,7 @@ class RobotSessionService:
                 scenario_id=state.scenario_id,
                 scene_role_id=state.scene_role_id,
                 robot_role_id=state.robot_role_id,
-                init_command=init_cmd,
+                init_command=init_command_to_robot(init_cmd),
             )
         )
 
@@ -713,6 +826,66 @@ class RobotSessionService:
             if s.device_id == device_id and s.phase not in ("completed", "failed")
         ]
 
+    def _pick_enter_game_session(self, device_id: str) -> RobotSessionState | None:
+        items = [s for s in self.list_pending_for_device(device_id) if s.phase == "enter_game"]
+        if not items:
+            return None
+        items.sort(key=lambda s: s.updated_at or "")
+        return items[0]
+
+    def get_enter_game_for_device(self, device_id: str) -> RobotRpcResponse[RobotEnterGameData]:
+        """Worker 阶段 1：按 device_id 获取 enter_game_hall 所需会话上下文。"""
+        state = self._pick_enter_game_session(device_id.strip())
+        if not state:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_SESSION_NOT_FOUND,
+                message="no enter_game session for device",
+                data=None,
+            )
+        status = state.to_status()
+        return RobotRpcResponse(
+            data=RobotEnterGameData(
+                game_device_id=state.game_device_id,
+                **status.model_dump(),
+            )
+        )
+
+    def _pick_ready_game_session(self, device_id: str) -> RobotSessionState | None:
+        items = [s for s in self.list_pending_for_device(device_id) if s.phase == "init_command"]
+        if not items:
+            return None
+        items.sort(key=lambda s: s.updated_at or "")
+        return items[0]
+
+    async def get_ready_game_for_device(self, device_id: str) -> RobotRpcResponse[RobotReadyGameData]:
+        """Worker 阶段 2：按 device_id 获取 ready_game 所需初始化命令 dict。"""
+        state = self._pick_ready_game_session(device_id.strip())
+        if not state:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_SESSION_NOT_FOUND,
+                message="no init_command session for device",
+                data=None,
+            )
+
+        init_cmd = await self._rebuild_init_command(state)
+        if not init_cmd:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_INIT_FAILED,
+                message="ready game command not ready",
+                data=None,
+            )
+
+        state.init_command = init_cmd
+        state.scene_role_id = init_cmd.scene_role_id or state.scene_role_id
+        state.touch()
+        robot_cmd = init_command_to_robot(init_cmd)
+        return RobotRpcResponse(
+            data=RobotReadyGameData(
+                session_id=state.session_id,
+                **robot_cmd.model_dump(),
+            )
+        )
+
     async def mock_start(
         self,
         *,
@@ -740,16 +913,175 @@ class RobotSessionService:
             skip_connection_check=True,
         )
 
-    def mock_enter_game(self, session_id: str) -> RobotRpcResponse[RobotSessionStatusData]:
-        return self.report_event(session_id, phase="init_command", code=0)
+    async def _resolve_scenario_id(self, scenario_id: str | None) -> str:
+        if scenario_id and scenario_id.strip():
+            await self._load_scenario(scenario_id.strip())
+            return scenario_id.strip()
+        default_id = (settings.robot_mock_default_scenario_id or "").strip()
+        if default_id:
+            await self._load_scenario(default_id)
+            return default_id
+        result = await self.db.execute(
+            select(TestScenarioModel).order_by(TestScenarioModel.created_at.desc()).limit(1)
+        )
+        row = result.scalar_one_or_none()
+        if not row:
+            raise ValueError("未找到测试场景，请指定 scenario_id 或配置 ROBOT_MOCK_DEFAULT_SCENARIO_ID")
+        return str(row.id)
 
-    def mock_apply_init(self, session_id: str) -> RobotRpcResponse[RobotSessionStatusData]:
+    async def _trigger_make_deal_for_scenario(self, scenario: TestScenarioModel) -> RobotMockMakeDealBrief:
+        app = await AppIdService(self.db).get_by_id(scenario.app_id)
+        deck_cfg = deck_config_from_app(app) if app else AppDeckConfig()
+        role_count = int(app.role_count or 3) if app else 3
+        sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
+        played_svc = CardTypePlayedService(self.db)
+        played = await played_svc.get_played_set(scenario.app_id)
+        payload, fill_meta = build_make_deal_payload_from_scenario(
+            sj,
+            app_id=scenario.app_id,
+            played_item_ids=played,
+            razz_value=settings.make_deal_razz_value,
+            banker=settings.make_deal_banker,
+            room_id=settings.make_deal_room_id,
+            deck_config=deck_cfg,
+            role_count=role_count,
+        )
+        remote = await post_make_deal_start(payload)
+        success = bool(remote.get("success"))
+        if success:
+            await played_svc.mark_played(
+                scenario.app_id,
+                fill_meta.get("picked_items") or [],
+                scenario_id=scenario.id,
+            )
+        return RobotMockMakeDealBrief(
+            success=success,
+            message=str(remote.get("message") or ("ok" if success else "make deal failed")),
+        )
+
+    async def _reconnect_device_worker(self, device_id: str) -> bool:
+        device = await DeviceService(self.db).get_by_device_id(device_id)
+        if not device or not device.ws_url:
+            return False
+        extra = device.extra if isinstance(device.extra, dict) else {}
+        game_device_id = str(extra.get("game_device_id") or "")
+
+        existing_pid = device_ws_manager.get_subprocess_pid(device_id)
+        if existing_pid is not None:
+            logger.info(
+                "设备 %s worker 已在运行 pid=%s，跳过 mock 重连",
+                device_id,
+                existing_pid,
+            )
+            return True
+
+        await device_ws_manager.disconnect(device_id)
+        await asyncio.sleep(0.5)
+        return await device_ws_manager.connect(
+            device_id,
+            device.ws_url,
+            target_id=device.target_id or "",
+            game_device_id=game_device_id,
+        )
+
+    async def mock_enter_test_match(
+        self,
+        *,
+        device_id: str,
+        scenario_id: str | None = None,
+        robot_role_id: str = "0",
+        game_device_id: str = "",
+        trigger_make_deal: bool = True,
+        reconnect_worker: bool = True,
+    ) -> RobotRpcResponse[RobotMockEnterTestMatchData]:
+        """一键进入 mock 测试局：mock 启动会话 → 造牌 → 重启 worker 走 enter/ready RPC。"""
+        try:
+            resolved_scenario_id = await self._resolve_scenario_id(scenario_id)
+        except ValueError as exc:
+            return RobotRpcResponse(code=ROBOT_ERR_SESSION_NOT_FOUND, message=str(exc), data=None)
+
+        resolved_device_id = device_id.strip()
+        if not resolved_device_id:
+            return RobotRpcResponse(code=ROBOT_ERR_DEVICE_OFFLINE, message="device_id required", data=None)
+
+        resolved_game_device_id = game_device_id.strip()
+        if not resolved_game_device_id:
+            device = await DeviceService(self.db).get_by_device_id(resolved_device_id)
+            extra = device.extra if device and isinstance(device.extra, dict) else {}
+            resolved_game_device_id = str(extra.get("game_device_id") or "MOCK-DEVICE-001")
+
+        start_resp = await self.mock_start(
+            scenario_id=resolved_scenario_id,
+            robot_role_id=robot_role_id.strip() or "0",
+            device_id=resolved_device_id,
+            game_device_id=resolved_game_device_id,
+        )
+        if start_resp.code != 0 or not start_resp.data:
+            return RobotRpcResponse(
+                code=start_resp.code,
+                message=start_resp.message or "mock start failed",
+                data=None,
+            )
+
+        make_deal_brief = RobotMockMakeDealBrief()
+        if trigger_make_deal:
+            try:
+                scenario = await self._load_scenario(resolved_scenario_id)
+                make_deal_brief = await self._trigger_make_deal_for_scenario(scenario)
+            except Exception as exc:
+                make_deal_brief = RobotMockMakeDealBrief(success=False, message=str(exc))
+
+        worker_reconnected = False
+        if reconnect_worker:
+            worker_reconnected = await self._reconnect_device_worker(resolved_device_id)
+
+        session_id = start_resp.data.session_id
+        state = self.require_session(session_id)
+        phase = state.phase if state else start_resp.data.phase
+        return RobotRpcResponse(
+            data=RobotMockEnterTestMatchData(
+                session_id=session_id,
+                game_id=start_resp.data.game_id,
+                device_id=resolved_device_id,
+                scenario_id=resolved_scenario_id,
+                robot_role_id=start_resp.data.robot_role_id,
+                game_device_id=start_resp.data.game_device_id or resolved_game_device_id,
+                phase=phase,  # type: ignore[arg-type]
+                make_deal=make_deal_brief,
+                worker_reconnected=worker_reconnected,
+            )
+        )
+
+    def mock_enter_game(self, session_id: str) -> RobotRpcResponse[RobotEnterGameData]:
+        """Mock：返回 enter_game 上下文并标记进入 init_command（跳过真实 Robot RPC）。"""
         state = self.require_session(session_id)
         if not state:
             return RobotRpcResponse(code=ROBOT_ERR_SESSION_NOT_FOUND, message="session not found", data=None)
-        state.phase = "perception_wait"
-        state.touch()
-        return RobotRpcResponse(data=state.to_status())
+        status = state.to_status()
+        payload = RobotEnterGameData(
+            game_device_id=state.game_device_id,
+            **status.model_dump(),
+        )
+        self.report_event(session_id, phase="init_command", code=0)
+        refreshed = self.require_session(session_id)
+        if refreshed:
+            status = refreshed.to_status()
+            payload = RobotEnterGameData(
+                game_device_id=refreshed.game_device_id,
+                **status.model_dump(),
+            )
+        return RobotRpcResponse(data=payload)
+
+    async def mock_apply_init(self, session_id: str) -> RobotRpcResponse[RobotInitCommandData]:
+        state = self.require_session(session_id)
+        if not state:
+            return RobotRpcResponse(code=ROBOT_ERR_SESSION_NOT_FOUND, message="session not found", data=None)
+
+        resp = await self.get_init_command(session_id, robot_role_id=state.robot_role_id)
+        if resp.code == 0:
+            state.phase = "perception_wait"
+            state.touch()
+        return resp
 
     def mock_perception_turn(self, session_id: str) -> RobotRpcResponse[RobotPerceptionData]:
         state = self.require_session(session_id)
@@ -847,7 +1179,7 @@ class RobotSessionService:
 
         ticks: list[RobotMockTickData] = []
         self.mock_enter_game(session_id)
-        self.mock_apply_init(session_id)
+        await self.mock_apply_init(session_id)
 
         for _ in range(max_ticks):
             tick_resp = await self.mock_execute_one(session_id)

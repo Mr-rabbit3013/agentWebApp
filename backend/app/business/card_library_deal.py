@@ -415,7 +415,7 @@ def build_full_deal_from_scenario(
     played_item_ids: set[tuple[str, int]],
     razz_value: int = 12,
     banker: int = 1,
-    room_id: int = 10801,
+    room_id: int = 14492,
     deck_config: dict[str, Any] | AppDeckConfig | None = None,
     role_count: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:

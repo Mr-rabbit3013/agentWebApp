@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.config import settings
 from app.models import ClientDeviceModel, TestCaseModel, TestGroupMemberModel, TestGroupModel, TestScenarioModel
 
 
@@ -21,6 +22,17 @@ def _fmt_dt(dt: datetime | None) -> str:
 
 
 ACTIVE_GROUP_STATUSES = ("forming", "ready", "running")
+
+
+def _normalize_group_settings(raw: dict | None) -> dict:
+    data = raw if isinstance(raw, dict) else {}
+    return {
+        "room_id": data.get("room_id"),
+        "game_device_id": str(data.get("game_device_id") or ""),
+        "razz_value": data.get("razz_value"),
+        "banker": data.get("banker"),
+        "room_name": str(data.get("room_name") or ""),
+    }
 
 
 class TestGroupService:
@@ -65,6 +77,12 @@ class TestGroupService:
             role_count=role_count,
             name=name or f"测试组 #{seq}",
             status="forming",
+            settings=_normalize_group_settings({
+                "room_id": settings.make_deal_room_id,
+                "game_device_id": "MOCK-DEVICE-001",
+                "razz_value": settings.make_deal_razz_value,
+                "banker": settings.make_deal_banker,
+            }),
         )
         self.db.add(obj)
         await self.db.commit()
@@ -232,6 +250,99 @@ class TestGroupService:
         await self.db.commit()
         await self.db.refresh(group)
         return group
+
+    async def delete_group(self, group_id: str) -> bool:
+        group = await self.get_by_id(group_id)
+        if not group:
+            return False
+        if group.status == "running":
+            raise ValueError("测试组正在测试中，无法删除")
+        await self.db.delete(group)
+        await self.db.commit()
+        return True
+
+    async def update_settings(
+        self,
+        group_id: str,
+        *,
+        name: str = "",
+        room: dict | None = None,
+        members: list[dict] | None = None,
+    ) -> TestGroupModel:
+        group = await self.get_by_id(group_id)
+        if not group:
+            raise ValueError("测试组不存在")
+        if group.status == "running":
+            raise ValueError("测试组正在测试中，无法修改设置")
+        if group.status in ("completed", "cancelled"):
+            raise ValueError("测试组已结束，无法修改设置")
+
+        if name.strip():
+            group.name = name.strip()
+
+        if room is not None:
+            current = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+            for key in ("room_id", "game_device_id", "razz_value", "banker", "room_name"):
+                if key in room:
+                    current[key] = room[key]
+            if current.get("room_id") is None:
+                current["room_id"] = settings.make_deal_room_id
+            if not current.get("game_device_id"):
+                current["game_device_id"] = "MOCK-DEVICE-001"
+            if current.get("razz_value") is None:
+                current["razz_value"] = settings.make_deal_razz_value
+            if current.get("banker") is None:
+                current["banker"] = settings.make_deal_banker
+            group.settings = current
+
+        if members is not None:
+            role_count = group.role_count or 3
+            if len(members) != role_count:
+                raise ValueError(f"请为 {role_count} 个机器人角色全部指定设备")
+            role_ids = [int(m["role_id"]) for m in members]
+            if len(set(role_ids)) != role_count or sorted(role_ids) != list(range(role_count)):
+                raise ValueError(f"role_id 须为 0~{role_count - 1} 且不重复")
+            device_ids = [str(m["device_id"]).strip() for m in members]
+            if len(set(device_ids)) != role_count:
+                raise ValueError("同一测试组内不能重复分配同一台机器人")
+            if any(not did for did in device_ids):
+                raise ValueError("device_id 不能为空")
+
+            assigned_elsewhere = await self.get_globally_assigned_device_ids()
+            current_member_devices = {m.device_id for m in (group.members or [])}
+            for did in device_ids:
+                if did in assigned_elsewhere and did not in current_member_devices:
+                    raise ValueError(f"机器人 {did} 已在其他活跃测试组中")
+
+            all_devices = await self.get_connected_devices_ordered()
+            device_map = {d.device_id: d for d in all_devices}
+            missing = [did for did in device_ids if did not in device_map]
+            if missing:
+                raise ValueError(f"机器人不可用或未在线：{', '.join(missing)}")
+
+            for m in list(group.members or []):
+                await self.db.delete(m)
+            await self.db.flush()
+
+            join_order_base = len(await self.get_globally_assigned_device_ids())
+            for item in sorted(members, key=lambda x: int(x["role_id"])):
+                role_id = int(item["role_id"])
+                device_id = str(item["device_id"]).strip()
+                device = device_map[device_id]
+                member = TestGroupMemberModel(
+                    group_id=group.id,
+                    device_id=device_id,
+                    role_id=role_id,
+                    join_order=join_order_base + role_id,
+                    status="connected" if device.status == "connected" else "assigned",
+                )
+                self.db.add(member)
+
+        group.updated_at = _utcnow()
+        await self.db.commit()
+        await self.db.refresh(group)
+        recalculated = await self.recalculate_group_status(group.id)
+        return recalculated or group
 
     @staticmethod
     def fmt_dt(dt: datetime | None) -> str:

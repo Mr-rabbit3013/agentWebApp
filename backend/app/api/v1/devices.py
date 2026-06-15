@@ -85,10 +85,14 @@ async def register_client(
     obj = await svc.register(payload)
     await svc.update_status(obj.device_id, "connecting", "")
 
+    extra = obj.extra if isinstance(obj.extra, dict) else {}
+    game_device_id = str(extra.get("game_device_id") or "")
+
     ok = await device_ws_manager.connect(
         device_id=obj.device_id,
         ws_url=obj.ws_url,
         target_id=obj.target_id or target_id,
+        game_device_id=game_device_id,
         on_status_change=_status_callback,
     )
 

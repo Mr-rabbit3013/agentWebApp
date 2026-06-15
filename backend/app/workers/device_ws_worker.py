@@ -9,12 +9,26 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import sys
 import time
 from typing import Any
 
-from app.workers.robot_session_client import RobotSessionClient, envelope_data, envelope_ok
+from engine_core import cloud_rpa_context
+
+# 使 invoke_native_method 能解析 backend/game_hall.game_entry_module
+_BACKEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+if _BACKEND_ROOT not in sys.path:
+    sys.path.insert(0, _BACKEND_ROOT)
+
+from app.workers.robot_session_client import (
+    RobotSessionClient,
+    envelope_data,
+    envelope_ok,
+    normalize_robot_rpc,
+)
+from app.schemas.robot_sessions import ready_game_payload_for_robot
 from app.workers.robot_session_runner import DeviceContext, PendingSession, RobotSessionRunner
 
 
@@ -82,6 +96,127 @@ def _pick_pending_session(client: RobotSessionClient, device_id: str) -> Pending
     )
 
 
+def _try_enter_game(
+        client: RobotSessionClient,
+        invoke: Any,
+        *,
+        device_id: str,
+) -> bool:
+    """GET /enter-game → invoke_native_method(enter_game_hall, dict) → 上报 init_command。"""
+    resp = client.get_enter_game(device_id)
+    if not envelope_ok(resp):
+        _emit(
+            "invoke",
+            method="enter_game_hall",
+            code=int(resp.get("code") or 2001),
+            message=str(resp.get("message") or "get enter-game failed"),
+        )
+        return False
+
+    data = envelope_data(resp) or {}
+    if not isinstance(data, dict):
+        _emit("invoke", method="enter_game_hall", code=2001, message="enter-game payload missing")
+        return False
+
+    sid = str(data.get("session_id") or "")
+    if not sid:
+        return False
+
+    _emit("rpc", method="enter_game_hall", cloud_params=data)
+    raw = invoke(
+        className="game_hall.game_entry_module",
+        methodName="enter_game_hall",
+        parameterTypes=["str"],
+        params=[json.dumps(data, ensure_ascii=False)],
+    )
+    env = normalize_robot_rpc(raw)
+    _emit(
+        "invoke",
+        method="enter_game_hall",
+        code=env.get("code", 0),
+        message=env.get("message", ""),
+    )
+    if env.get("code") != 0:
+        client.report_event(
+            sid,
+            phase="failed",
+            code=2001,
+            message=str(env.get("message") or "enter_game_hall failed"),
+        )
+        return False
+
+    report = client.report_event(sid, phase="init_command")
+    _emit(
+        "session",
+        session_id=sid,
+        phase="init_command",
+        code=report.get("code", 0),
+        message=report.get("message", ""),
+    )
+    return envelope_ok(report)
+
+
+def _try_ready_game(
+        client: RobotSessionClient,
+        invoke: Any,
+        *,
+        device_id: str,
+) -> bool:
+    """GET /ready-game → invoke_native_method(ready_game, dict) → 上报 perception_wait。"""
+    resp = client.get_ready_game(device_id)
+    if not envelope_ok(resp):
+        _emit(
+            "invoke",
+            method="ready_game",
+            code=int(resp.get("code") or 2002),
+            message=str(resp.get("message") or "get ready-game failed"),
+        )
+        return False
+
+    data = envelope_data(resp) or {}
+    if not isinstance(data, dict):
+        _emit("invoke", method="ready_game", code=2002, message="ready-game payload missing")
+        return False
+
+    sid = str(data.get("session_id") or "")
+    if not sid:
+        return False
+
+    rpc_payload = ready_game_payload_for_robot(data)
+    _emit("rpc", method="ready_game", cloud_params=rpc_payload)
+    raw = invoke(
+        className="game_hall.game_entry_module",
+        methodName="ready_game",
+        parameterTypes=["str"],
+        params=[json.dumps(rpc_payload, ensure_ascii=False)],
+    )
+    env = normalize_robot_rpc(raw)
+    _emit(
+        "invoke",
+        method="ready_game",
+        code=env.get("code", 0),
+        message=env.get("message", ""),
+    )
+    if env.get("code") != 0:
+        client.report_event(
+            sid,
+            phase="failed",
+            code=2002,
+            message=str(env.get("message") or "ready_game failed"),
+        )
+        return False
+
+    report = client.report_event(sid, phase="perception_wait")
+    _emit(
+        "session",
+        session_id=sid,
+        phase="perception_wait",
+        code=report.get("code", 0),
+        message=report.get("message", ""),
+    )
+    return envelope_ok(report)
+
+
 def main() -> int:
     args = _parse_args()
     running = True
@@ -112,12 +247,10 @@ def main() -> int:
     )
 
     client = RobotSessionClient(args.api_base_url)
-    bridge = None
 
     try:
         from engine_core.app import async_main_with_websocket
         from engine_api.remote.remote_controller import invoke_native_method
-        from app.workers.robot_session_bridge import SessionRemoteBridge
 
         async_main_with_websocket(
             targetId=args.target_id,
@@ -126,27 +259,15 @@ def main() -> int:
             role=args.role,
         )
 
-        _emit("status", "connected")
-        _emit(
-            "device",
-            status="connected",
-            device_id=device_ctx.device_id,
-            target_id=device_ctx.target_id,
-            ws_url=device_ctx.ws_url,
-            role=device_ctx.role,
-            api_base_url=args.api_base_url,
-        )
-
-        bridge = SessionRemoteBridge()
         runner = RobotSessionRunner(
             client=client,
             invoke=invoke_native_method,
-            bridge=bridge,
             emit=_emit,
             device=device_ctx,
             perception_timeout=args.perception_timeout,
         )
 
+        # 轮询 pending → run_session：init → 感知循环
         active_session_id: str | None = None
 
         while running:
@@ -159,6 +280,32 @@ def main() -> int:
                 if not pending.game_device_id:
                     pending.game_device_id = device_ctx.extra.get("game_device_id", "")
 
+                cloud_rpa_context.RPC_TIMEOUT  = 3000.0
+                cloud_rpa_context.WAIT_TIMEOUT = 3000.0
+                cloud_rpa_context.FIND_TIMEOUT = 3000.0
+
+                # 建连后立即：enter_game → ready_game
+                _try_enter_game(
+                    client,
+                    invoke_native_method,
+                    device_id=device_ctx.device_id,
+                )
+                _try_ready_game(
+                    client,
+                    invoke_native_method,
+                    device_id=device_ctx.device_id,
+                )
+
+                _emit("status", "connected")
+                _emit(
+                    "device",
+                    status="connected",
+                    device_id=device_ctx.device_id,
+                    target_id=device_ctx.target_id,
+                    ws_url=device_ctx.ws_url,
+                    role=device_ctx.role,
+                    api_base_url=args.api_base_url,
+                )
                 active_session_id = pending.session_id
                 _emit(
                     "session",
@@ -179,8 +326,6 @@ def main() -> int:
         _emit("status", "error", str(exc))
         return 1
     finally:
-        if bridge is not None:
-            bridge._init_commands.clear()
         _emit("status", "disconnected")
 
     return 0

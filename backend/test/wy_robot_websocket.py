@@ -6,15 +6,19 @@
 """
 WebSocket 服务端版机器人启动脚本（配置写死在代码中，参考 wy_robot_mq.py）
 
-牌局会话 RPC Mock（enter_game_hall / session_module 等）请使用：
-  python test/agent_webapp_robot_websocket.py
-该脚本会在 RPC 入口打印 [RPC] 日志，并自动调用 POST /api/v1/devices/register。
+牌局会话 RPC 实现在 backend/game_hall/game_entry_module.py。
+控制台 Enter 可 mock 上抛 EVENT_GAME_TURN_START（common_user_reversal_control）。
 """
+from __future__ import annotations
+
 import os
 import sys
 
-# 确保能从项目根或 DesktopClientSdk 目录找到 desktop_client
+# 确保 backend 根目录在 path 中，供 game_hall RPC 模块加载
 _script_dir = os.path.dirname(os.path.abspath(__file__))
+_backend_root = os.path.abspath(os.path.join(_script_dir, ".."))
+if _backend_root not in sys.path:
+    sys.path.insert(0, _backend_root)
 _sdk_dir = os.path.join(_script_dir, "DesktopClientSdk")
 if os.path.isdir(_sdk_dir) and _sdk_dir not in sys.path:
     sys.path.insert(0, _sdk_dir)
@@ -23,9 +27,12 @@ if _script_dir not in sys.path:
 
 import gc
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
+from typing import Any, Dict
 from urllib.parse import urlparse
 
 from auto_engine_client.logger import _initialize_logger
@@ -39,8 +46,14 @@ from auto_engine_client.cloud_engine_core import CloudEngineCore
 from auto_engine_client.communications.websocket_comm_adapter import WebSocketCommunicationAdapter
 from auto_engine_client.listeners.robot_channel_status_listener import RobotConnectionStatusListener
 from auto_engine_client.listeners.robot_task_status_listener import RpaTaskStatusCallback
+from auto_engine_client.models.action_event_model import ActionEventModel
 from auto_engine_client.models.activity_robot_model import ActivityRobotModel
 from auto_engine_client.models.robot_client_model import RobotClientModel
+
+METHOD_COMMON_USER_REVERSAL_CONTROL = "common_user_reversal_control"
+VIEW_ID_REVERSAL_CONTROL = "reversal_control"
+EVENT_GAME_TURN_START = "EVENT_GAME_TURN_START"
+EVENT_GAME_OVER = "EVENT_GAME_OVER"
 
 MSG_WATCH_DOG = 9100012
 DEF_WATCH_DOG_MAX_TIME = 100000
@@ -111,9 +124,17 @@ class WyRobotWebSocketConfig(object):
     # AgentWebApp 设备注册（POST /api/v1/devices/register）
     register_on_startup = True
     agent_webapp_register_url = "http://127.0.0.1:8000/api/v1/devices/register"
+    agent_webapp_mock_enter_url = "http://127.0.0.1:8000/api/v1/robot-sessions/mock/enter-test-match"
+    mock_enter_on_register = True
+    mock_scenario_id = ""  # 空则使用 Backend 默认/最新测试场景
+    mock_robot_role_id = "0"
     register_client_host = "127.0.0.1"  # 后端 worker 连接地址（监听 0.0.0.0 时用 127.0.0.1）
     device_id = ""  # 空则使用 robot_target_id
     device_name = ""  # 空则自动生成
+    game_device_id = "MOCK-DEVICE-001"
+    # 控制台 mock reversal（Enter 上抛 EVENT_GAME_TURN_START）
+    mock_stdin_listener = True
+    mock_turn_screenshot_path = "/files/xxx.png"
 
 
 def _parse_ws_port(server_uri: str) -> int:
@@ -148,7 +169,7 @@ def register_device_to_agent_webapp(config: WyRobotWebSocketConfig) -> bool:
         "target_id": config.robot_target_id,
         "extra": {
             "source": "wy_robot_websocket.py",
-            "game_device_id": "MOCK-DEVICE-001",
+            "game_device_id": config.game_device_id or "MOCK-DEVICE-001",
         },
     }
 
@@ -194,6 +215,186 @@ def register_device_to_agent_webapp(config: WyRobotWebSocketConfig) -> bool:
             device.get("connection_status"),
         )
     return bool(ws_connected)
+
+
+def start_mock_test_match_after_register(config: WyRobotWebSocketConfig, device_id: str) -> bool:
+    """注册成功后调用 Backend mock/enter-test-match，进入造牌 + 打牌会话链路。"""
+    if not config.mock_enter_on_register:
+        logger.info("已跳过 mock 测试局启动（mock_enter_on_register=False）")
+        return False
+
+    payload: dict = {
+        "device_id": device_id,
+        "robot_role_id": config.mock_robot_role_id or "0",
+        "game_device_id": config.game_device_id or "MOCK-DEVICE-001",
+        "trigger_make_deal": True,
+        "reconnect_worker": False,
+    }
+    if (config.mock_scenario_id or "").strip():
+        payload["scenario_id"] = config.mock_scenario_id.strip()
+
+    logger.info(
+        "启动 mock 测试局: url=%s device_id=%s scenario_id=%s",
+        config.agent_webapp_mock_enter_url,
+        device_id,
+        payload.get("scenario_id") or "(default)",
+    )
+
+    req = urllib.request.Request(
+        config.agent_webapp_mock_enter_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")
+        logger.error("mock 测试局启动失败 HTTP %s: %s", exc.code, err_body)
+        return False
+    except urllib.error.URLError as exc:
+        logger.error("mock 测试局请求失败: %s", exc.reason)
+        return False
+    except Exception as exc:
+        logger.error("mock 测试局启动异常: %s", exc)
+        return False
+
+    code = int(body.get("code") or -1)
+    data = body.get("data") or {}
+    if code != 0:
+        logger.error("mock 测试局启动失败: code=%s message=%s", code, body.get("message"))
+        return False
+
+    logger.info(
+        "mock 测试局已启动 session_id=%s scenario_id=%s phase=%s make_deal=%s worker_reconnected=%s",
+        data.get("session_id"),
+        data.get("scenario_id"),
+        data.get("phase"),
+        (data.get("make_deal") or {}).get("success"),
+        data.get("worker_reconnected"),
+    )
+    return True
+
+
+def _build_reversal_action_event(params: Dict[str, Any]) -> ActionEventModel:
+    event = ActionEventModel()
+    event.data.methodName = METHOD_COMMON_USER_REVERSAL_CONTROL
+    event.data.params = params
+    seed = f"{METHOD_COMMON_USER_REVERSAL_CONTROL}:{json.dumps(params, ensure_ascii=False, sort_keys=True)}"
+    try:
+        from auto_engine_client.utils import generate_plugin_code_hash
+
+        event.actionId = generate_plugin_code_hash(seed)
+    except Exception:
+        event.actionId = uuid.uuid4().hex
+    return event
+
+
+def _mock_screenshot_url(config: WyRobotWebSocketConfig) -> str:
+    port = _parse_ws_port(config.server_uri)
+    host = config.register_client_host or "127.0.0.1"
+    path = (config.mock_turn_screenshot_path or "/files/xxx.png").strip()
+    if not path.startswith("/"):
+        path = f"/{path}"
+    return f"ws://{host}:{port}{path}"
+
+
+def mock_publish_reversal(
+    config: WyRobotWebSocketConfig,
+    *,
+    res_id: str,
+    text: str | dict[str, Any],
+    robot_id: str = "",
+) -> bool:
+    """Mock：上抛 common_user_reversal_control 到已连接 Worker。"""
+    text_str = text if isinstance(text, str) else json.dumps(text, ensure_ascii=False)
+    params: Dict[str, Any] = {
+        "viewId": VIEW_ID_REVERSAL_CONTROL,
+        "resId": res_id,
+        "text": text_str,
+    }
+    rid = (robot_id or config.robot_target_id or "").strip()
+    if rid:
+        params["robotId"] = rid
+
+    adapter = WebSocketCommunicationAdapter.get_instance()
+    if not adapter.is_connected():
+        logger.warning("[mock reversal] WebSocket 无客户端连接，跳过上抛 resId=%s", res_id)
+        return False
+
+    event = _build_reversal_action_event(params)
+    from_client = f"TP_CHAT_RPA_TASK_CMD/p2p/GID_CHAT_RPA_TASK_CMD@@@{config.user_client_id}"
+    adapter.publish_message(from_client=from_client, to_client="", proto_model=event)
+    logger.info("[mock reversal] 已上抛 resId=%s text=%s", res_id, text_str[:200])
+    return True
+
+
+def mock_publish_game_turn_start(config: WyRobotWebSocketConfig) -> bool:
+    """Mock：轮到我出牌 EVENT_GAME_TURN_START。"""
+    payload = {
+        "event_type": EVENT_GAME_TURN_START,
+        "cards": ["3", "4", "5", "K", "A", "2", "L", "B"],
+        "screenshot_url": _mock_screenshot_url(config),
+        "error": None,
+    }
+    return mock_publish_reversal(
+        config,
+        res_id=EVENT_GAME_TURN_START,
+        text=json.dumps(payload, ensure_ascii=False),
+    )
+
+
+def mock_publish_game_over(config: WyRobotWebSocketConfig) -> bool:
+    payload = {
+        "event_type": EVENT_GAME_OVER,
+        "cards": [],
+        "screenshot_url": _mock_screenshot_url(config),
+        "error": None,
+    }
+    return mock_publish_reversal(
+        config,
+        res_id=EVENT_GAME_OVER,
+        text=json.dumps(payload, ensure_ascii=False),
+    )
+
+
+def _stdin_reversal_listener_loop(config: WyRobotWebSocketConfig) -> None:
+    """后台线程：监听控制台输入，触发 mock reversal 上抛。"""
+    logger.info(
+        "⌨️  reversal mock 监听已启动：Enter/t=EVENT_GAME_TURN_START, o=EVENT_GAME_OVER, q=退出监听"
+    )
+    while True:
+        try:
+            line = input().strip().lower()
+        except EOFError:
+            logger.info("⌨️  reversal mock 监听结束（stdin EOF）")
+            break
+        except Exception as exc:
+            logger.warning("⌨️  reversal mock 输入异常: %s", exc)
+            continue
+
+        if line in ("q", "quit", "exit"):
+            logger.info("⌨️  reversal mock 监听已退出")
+            break
+        if line in ("", "t", "turn", "start"):
+            mock_publish_game_turn_start(config)
+        elif line in ("o", "over"):
+            mock_publish_game_over(config)
+        else:
+            logger.info("⌨️  未知命令 %r，可用: Enter/t=出牌, o=结束, q=退出", line)
+
+
+def start_reversal_stdin_listener(config: WyRobotWebSocketConfig) -> None:
+    if not config.mock_stdin_listener:
+        return
+    thread = threading.Thread(
+        target=_stdin_reversal_listener_loop,
+        args=(config,),
+        daemon=True,
+        name="wy-robot-reversal-stdin",
+    )
+    thread.start()
 
 
 wy_robot_ws_config = WyRobotWebSocketConfig()
@@ -301,7 +502,12 @@ if __name__ == "__main__":
         _check_memory_usage("启动完成")
 
         logger.info("📡 阶段6: 向 AgentWebApp 注册设备...")
-        register_device_to_agent_webapp(wy_robot_ws_config)
+        registered_device_id = (wy_robot_ws_config.device_id or "").strip() or wy_robot_ws_config.robot_target_id
+        if register_device_to_agent_webapp(wy_robot_ws_config):
+            time.sleep(0.8)
+            start_mock_test_match_after_register(wy_robot_ws_config, registered_device_id)
+
+        start_reversal_stdin_listener(wy_robot_ws_config)
 
         # 主线程保活：阻塞直到收到退出信号
         engine_core.wait_until_shutdown()

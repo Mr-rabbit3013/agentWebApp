@@ -43,8 +43,10 @@ export interface RobotInitCommandData {
   init_command: {
     command_type: string
     setup_mode: string
-    init_hands: Record<string, string[]>
-    protagonist_actions: Array<Record<string, unknown>>
+    robot_role_id: string
+    scene_role_id: string
+    role_type: 'protagonist' | 'supporting'
+    init_actions: Array<Record<string, unknown>>
     supporting_actions: Array<Record<string, unknown>>
     verify_points: string[]
   }
@@ -174,12 +176,66 @@ export function mockStartRobotSession(body: {
   return http.post<RobotRpcResponse<RobotSessionStartData>>('/robot-sessions/mock/start', body)
 }
 
+export interface RobotMockEnterTestMatchData {
+  session_id: string
+  game_id: string
+  device_id: string
+  scenario_id: string
+  robot_role_id: string
+  game_device_id: string
+  phase: string
+  make_deal: { success: boolean; message: string }
+  worker_reconnected: boolean
+}
+
+export function mockEnterTestMatch(body: {
+  device_id: string
+  scenario_id?: string
+  robot_role_id?: string
+  game_device_id?: string
+  trigger_make_deal?: boolean
+  reconnect_worker?: boolean
+}) {
+  return http.post<RobotRpcResponse<RobotMockEnterTestMatchData>>(
+    '/robot-sessions/mock/enter-test-match',
+    body,
+  )
+}
+
+export interface RobotEnterGameData extends RobotSessionStatusData {
+  game_device_id: string
+}
+
+export function fetchEnterGameByDevice(deviceId: string) {
+  return http.get<RobotRpcResponse<RobotEnterGameData>>('/robot-sessions/enter-game', {
+    params: { device_id: deviceId },
+  })
+}
+
+export interface RobotReadyGameData {
+  session_id: string
+  command_type: string
+  setup_mode: string
+  robot_role_id: string
+  scene_role_id: string
+  role_type: 'protagonist' | 'supporting'
+  init_actions: Array<Record<string, unknown>>
+  supporting_actions: Array<Record<string, unknown>>
+  verify_points: string[]
+}
+
+export function fetchReadyGameByDevice(deviceId: string) {
+  return http.get<RobotRpcResponse<RobotReadyGameData>>('/robot-sessions/ready-game', {
+    params: { device_id: deviceId },
+  })
+}
+
 export function mockRobotEnterGame(sessionId: string) {
-  return http.post<RobotRpcResponse<RobotSessionStatusData>>(`/robot-sessions/mock/${sessionId}/enter-game`)
+  return http.post<RobotRpcResponse<RobotEnterGameData>>(`/robot-sessions/mock/${sessionId}/enter-game`)
 }
 
 export function mockRobotApplyInit(sessionId: string) {
-  return http.post<RobotRpcResponse<RobotSessionStatusData>>(`/robot-sessions/mock/${sessionId}/apply-init`)
+  return http.post<RobotRpcResponse<RobotInitCommandData>>(`/robot-sessions/mock/${sessionId}/apply-init`)
 }
 
 export function mockRobotPerception(sessionId: string) {

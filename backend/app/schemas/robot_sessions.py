@@ -75,13 +75,79 @@ class RobotSessionStatusData(BaseModel):
     initial_hand_count: int = 0
 
 
+class RobotEnterGameData(RobotSessionStatusData):
+    """阶段 1 enter_game_hall RPC 入参（Worker 按 device_id 拉取后原样下发 Robot）。"""
+
+    game_device_id: str = Field("", description="游戏设备序列号")
+
+
+def enter_game_payload_for_robot(data: RobotEnterGameData) -> dict[str, Any]:
+    """转为 invoke_native_method enter_game_hall 的 dict 参数。"""
+    return data.model_dump()
+
+
 class InitCommandPayload(BaseModel):
+    """会话内存缓存（含 init_hands，供手牌计算；不下发 Robot）。"""
+
     command_type: str = "match_init"
     setup_mode: str = "match_init"
+    robot_role_id: str = Field("", description="当前 Robot 承担的角色编号")
+    scene_role_id: str = Field("", description="主角（被测）角色编号")
+    role_type: Literal["protagonist", "supporting"] = Field(
+        "protagonist",
+        description="当前 Robot 是否为主角",
+    )
+    init_actions: List[Dict[str, Any]] = Field(
+        default_factory=list,
+        description="按 robot_role_id 派发的本机初始化动作序列",
+    )
     init_hands: Dict[str, List[str]] = Field(default_factory=dict)
-    protagonist_actions: List[Dict[str, Any]] = Field(default_factory=list)
     supporting_actions: List[Dict[str, Any]] = Field(default_factory=list)
     verify_points: List[str] = Field(default_factory=list)
+
+
+class RobotInitCommandPayload(BaseModel):
+    """下发 Robot / Mock / Worker apply_init_command 的 init 命令。"""
+
+    command_type: str = "match_init"
+    setup_mode: str = "match_init"
+    robot_role_id: str = ""
+    scene_role_id: str = ""
+    role_type: Literal["protagonist", "supporting"] = "protagonist"
+    init_actions: List[Dict[str, Any]] = Field(default_factory=list)
+    supporting_actions: List[Dict[str, Any]] = Field(default_factory=list)
+    verify_points: List[str] = Field(default_factory=list)
+
+
+class RobotReadyGameData(RobotInitCommandPayload):
+    """阶段 2 ready_game RPC 入参（Worker 按 device_id 拉取；session_id 仅用于上报）。"""
+
+    session_id: str = Field(..., description="Worker 上报事件用，不下发 Robot")
+
+
+def ready_game_payload_for_robot(data: RobotReadyGameData | dict[str, Any]) -> dict[str, Any]:
+    """转为 invoke_native_method ready_game 的 dict 参数（不含 session_id）。"""
+    if isinstance(data, RobotReadyGameData):
+        payload = data.model_dump()
+    else:
+        payload = dict(data)
+    payload.pop("session_id", None)
+    return payload
+
+
+def init_command_to_robot(cmd: InitCommandPayload) -> RobotInitCommandPayload:
+    """对外响应：不含 init_hands、protagonist_actions。"""
+    supporting = list(cmd.supporting_actions) if cmd.role_type == "supporting" else []
+    return RobotInitCommandPayload(
+        command_type=cmd.command_type,
+        setup_mode=cmd.setup_mode,
+        robot_role_id=cmd.robot_role_id,
+        scene_role_id=cmd.scene_role_id,
+        role_type=cmd.role_type,
+        init_actions=list(cmd.init_actions),
+        supporting_actions=supporting,
+        verify_points=list(cmd.verify_points),
+    )
 
 
 class RobotInitCommandData(BaseModel):
@@ -89,7 +155,7 @@ class RobotInitCommandData(BaseModel):
     scenario_id: str
     scene_role_id: str
     robot_role_id: str
-    init_command: InitCommandPayload
+    init_command: RobotInitCommandPayload
 
 
 class ReversalRaw(BaseModel):
@@ -218,6 +284,34 @@ class RobotMockStartRequest(BaseModel):
     robot_role_id: str = "0"
     device_id: str = Field("", description="缺省使用 mock-robot-1")
     game_device_id: str = "MOCK-DEVICE-001"
+
+
+class RobotMockEnterTestMatchRequest(BaseModel):
+    """Robot 注册后一键进入 mock 测试局（造 session + 造牌 + 重连 worker）。"""
+
+    device_id: str = Field(..., description="已注册设备 ID")
+    scenario_id: Optional[str] = Field(None, description="测试场景 ID，空则使用配置或库中最新场景")
+    robot_role_id: str = "0"
+    game_device_id: str = Field("", description="空则从设备 extra 读取")
+    trigger_make_deal: bool = Field(True, description="是否调用造牌服务")
+    reconnect_worker: bool = Field(True, description="是否重启 worker 以触发 enter_game/ready_game")
+
+
+class RobotMockMakeDealBrief(BaseModel):
+    success: bool = False
+    message: str = ""
+
+
+class RobotMockEnterTestMatchData(BaseModel):
+    session_id: str
+    game_id: str
+    device_id: str
+    scenario_id: str
+    robot_role_id: str
+    game_device_id: str = ""
+    phase: SessionPhase = "enter_game"
+    make_deal: RobotMockMakeDealBrief = Field(default_factory=RobotMockMakeDealBrief)
+    worker_reconnected: bool = False
 
 
 class RobotMockTickData(BaseModel):
