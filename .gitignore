@@ -6,3 +6,5 @@ dist/
  /.idea/
  .idea/
 /.idea/workspace.xml
+backend/test/ctwl/makedeal_start.py
+backend/pytest.ini
