@@ -5,6 +5,10 @@
 # SoftWare:PyCharm
 """
 WebSocket 服务端版机器人启动脚本（配置写死在代码中，参考 wy_robot_mq.py）
+
+牌局会话 RPC Mock（enter_game_hall / session_module 等）请使用：
+  python test/agent_webapp_robot_websocket.py
+该脚本会在 RPC 入口打印 [RPC] 日志，并自动调用 POST /api/v1/devices/register。
 """
 import os
 import sys
@@ -142,7 +146,10 @@ def register_device_to_agent_webapp(config: WyRobotWebSocketConfig) -> bool:
         "port": port,
         "ws_url": ws_url,
         "target_id": config.robot_target_id,
-        "extra": {"source": "wy_robot_websocket.py"},
+        "extra": {
+            "source": "wy_robot_websocket.py",
+            "game_device_id": "MOCK-DEVICE-001",
+        },
     }
 
     logger.info(

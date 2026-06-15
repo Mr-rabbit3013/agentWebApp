@@ -199,6 +199,12 @@ class DeviceWsManager:
             settings.rpa_ws_role,
             "--connect-timeout",
             str(settings.rpa_ws_connect_timeout),
+            "--api-base-url",
+            settings.robot_session_api_base,
+            "--pending-poll-sec",
+            str(settings.robot_session_pending_poll_sec),
+            "--perception-timeout",
+            str(settings.robot_session_perception_timeout_sec),
         ]
         if settings.rpa_logger_switch:
             cmd.append("--logger-switch")
@@ -250,6 +256,8 @@ class DeviceWsManager:
                 except json.JSONDecodeError:
                     continue
                 if msg.get("event") != "status":
+                    if msg.get("event") in ("device", "session", "reversal", "invoke"):
+                        logger.info("[worker:%s] %s", rt.device_id, line)
                     continue
                 status = msg.get("status") or ""
                 error = msg.get("error") or ""

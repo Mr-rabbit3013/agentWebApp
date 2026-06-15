@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     rpa_ws_connect_timeout: float = 30.0
     device_reconnect_on_startup: bool = True
 
+    # Worker 轮询 Robot 会话 API
+    robot_session_api_base: str = "http://127.0.0.1:8000/api/v1"
+    robot_session_pending_poll_sec: float = 2.0
+    robot_session_perception_timeout_sec: float = 120.0
+
     # 造牌服务（POST /api/makedeal/start）
     make_deal_api_url: str = "http://192.168.102.53:5000/api/makedeal/start"
     make_deal_room_id: int = 10801
