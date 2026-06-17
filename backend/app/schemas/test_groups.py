@@ -38,6 +38,8 @@ class TestGroupRoomSettings(BaseModel):
     active_sessions: List[dict] = Field(default_factory=list)
     scenario_round_index: Optional[int] = None
     last_completed_scenario_id: str = ""
+    rounds_per_scenario: int = 1
+    deal_round_index: Optional[int] = None
 
 
 class TestGroupMemberInput(BaseModel):
@@ -158,6 +160,8 @@ class TestGroupRuntimeResponse(BaseModel):
     group: TestGroupOut
     started_at: str = ""
     scenario_round_index: int = 0
+    deal_round_index: int = 0
+    rounds_per_scenario: int = 1
     current_scenario_id: str = ""
     current_scenario_title: str = ""
     bound_scenario_count: int = 0
@@ -172,3 +176,63 @@ class TestGroupStopResponse(BaseModel):
     group: TestGroupOut
     message: str = ""
     workers_disconnected: int = 0
+
+
+class TestGroupScenarioCardTypePlan(BaseModel):
+    type: str = ""
+    minor_size: int = 0
+    type_value_hint: str = ""
+
+
+class TestGroupScenarioRoundPage(BaseModel):
+    page_no: int = 0
+    deal_round_index: int = 0
+    deal_round_no: int = 1
+    is_current: bool = False
+    is_completed: bool = False
+    status: str = "pending"
+    banker: Optional[int] = None
+    init_hands: dict[str, List[str]] = Field(default_factory=dict)
+    bottom_cards: List[str] = Field(default_factory=list)
+    full_play_sequence: List[dict] = Field(default_factory=list)
+    current_step: int = 0
+    step_results: List[dict] = Field(default_factory=list)
+
+
+class TestGroupScenarioPlanItem(BaseModel):
+    test_scenario_id: str
+    test_case_id: str = ""
+    title: str = ""
+    test_case_title: str = ""
+    summary: str = ""
+    status: str = ""
+    order_index: int = 0
+    is_current: bool = False
+    is_completed: bool = False
+    rounds_per_scenario: int = 1
+    round_page_count: int = 1
+    current_round_page: int = 0
+    round_pages: List[TestGroupScenarioRoundPage] = Field(default_factory=list)
+    card_type_plan: TestGroupScenarioCardTypePlan = Field(default_factory=TestGroupScenarioCardTypePlan)
+    play_sequence: List[dict] = Field(default_factory=list)
+    robot_script: List[dict] = Field(default_factory=list)
+    verify_points: List[str] = Field(default_factory=list)
+    full_play_sequence: List[dict] = Field(default_factory=list)
+    banker: Optional[int] = None
+    init_hands: dict[str, List[str]] = Field(default_factory=dict)
+    bottom_cards: List[str] = Field(default_factory=list)
+    current_step: int = 0
+    step_results: List[dict] = Field(default_factory=list)
+
+
+class TestGroupPlanResponse(BaseModel):
+    group_id: str
+    group_name: str = ""
+    group_status: str = ""
+    scenario_round_index: int = 0
+    deal_round_index: int = 0
+    rounds_per_scenario: int = 1
+    current_deal_round_no: int = 0
+    make_deal_rules: str = ""
+    role_devices: dict[str, dict] = Field(default_factory=dict)
+    scenarios: List[TestGroupScenarioPlanItem] = Field(default_factory=list)

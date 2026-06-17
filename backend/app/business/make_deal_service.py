@@ -63,6 +63,24 @@ def build_play_script_preview_from_scenario(
         deck_config=normalize_deck_config(deck_config) if deck_config else None,
         role_count=role_count,
     )
+    return build_play_script_preview_from_payload(
+        scenario_json,
+        payload,
+        fill_meta,
+        role_count=role_count,
+        played_item_ids=played_item_ids,
+    )
+
+
+def build_play_script_preview_from_payload(
+    scenario_json: dict[str, Any],
+    payload: dict[str, Any],
+    fill_meta: dict[str, Any],
+    *,
+    role_count: int | None = None,
+    played_item_ids: set[tuple[str, int]] | None = None,
+) -> dict[str, Any]:
+    """基于已生成的造牌 payload 构建出牌剧本（与造牌手牌一致）。"""
     rc = int(role_count or fill_meta.get("role_count") or 3)
     play_script = build_full_play_script(
         scenario_json,

@@ -29,6 +29,39 @@ def test_combo_enums_fallback_from_cards_str():
     assert combo_enums_for_library_item([41], "4") == ["Card_B4"]
 
 
+def test_library_followup_includes_bottom_for_banker():
+    picked = {
+        "role": "1",
+        "card_type": "single",
+        "minor_size": 0,
+        "item_id": 1,
+        "cards": "4",
+        "combo_deal_ids": [],
+        "combo_enums": ["Card_B4"],
+    }
+    payload = {
+        "Chair1": "1|5|9|13|17|21|25|29|33|37|41|45|2|6|10|14|18",
+        "Bottom": "22|26|30",
+        "Banker": 1,
+    }
+    scenario_steps = [
+        {"actor": "1", "action": "Btn_Throw", "cards": ["Card_B2"]},
+        {"actor": "1", "action": "Btn_Throw", "cards": ["Card_B6"]},
+    ]
+    steps = build_library_followup_steps(
+        lead_actor="1",
+        picked_item=picked,
+        start_step=11,
+        role_count=3,
+        payload=payload,
+        scenario_steps=scenario_steps,
+    )
+    throws = [s for s in steps if s["action"] == "Btn_Throw" and s["actor"] == "1"]
+    assert len(throws) == 18
+    thrown_cards = [c for t in throws for c in t["cards"]]
+    assert len(thrown_cards) == 18
+
+
 def test_library_followup_drains_remaining_hand():
     picked = {
         "role": "1",
@@ -121,6 +154,7 @@ def test_full_play_script_fallback_when_all_singles_played():
 if __name__ == "__main__":
     test_library_cards_str_to_card_enums()
     test_combo_enums_fallback_from_cards_str()
+    test_library_followup_includes_bottom_for_banker()
     test_library_followup_drains_remaining_hand()
     test_lead_actor_after_rocket_scenario()
     test_full_play_script_extends_until_hand_empty()

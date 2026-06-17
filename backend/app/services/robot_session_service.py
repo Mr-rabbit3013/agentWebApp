@@ -13,10 +13,10 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
+from app.business.card_library_deal import hand_enums_from_deal_payload
 from app.business.make_deal_service import build_play_script_preview_from_scenario
 from app.business.make_deal_service import build_make_deal_payload_from_scenario, post_make_deal_start
 from app.business.card_rank_match import sort_card_enums
-from app.core.automation_enums import make_deal_id_to_card_enum
 from app.core.config import settings
 from app.models import ClientDeviceModel, TestScenarioModel
 from app.schemas.deck_config import deck_config_from_app, AppDeckConfig
@@ -218,12 +218,7 @@ def build_action_queue_for_role(
 
 
 def _hand_from_deal_payload(payload: dict[str, Any], role: str) -> list[str]:
-    pipe = str(payload.get(f"Chair{role}") or "")
-    return [
-        make_deal_id_to_card_enum(int(x))
-        for x in pipe.split("|")
-        if str(x).strip().isdigit()
-    ]
+    return hand_enums_from_deal_payload(payload, role)
 
 
 def _cards_thrown_in_steps(steps: list[dict[str, Any]], actor: str) -> list[str]:
@@ -798,6 +793,9 @@ class RobotSessionService:
             after=json.dumps(body.get("after_snapshot") or {}, ensure_ascii=False),
             compare_result=str(body.get("compare_result") or "pass"),
         )
+        step_record = exec_step.model_dump()
+        if isinstance(body.get("robot_raw"), dict):
+            step_record["robot_raw"] = body["robot_raw"]
         played_idx = max(0, state.action_index)
         action_meta = state.action_queue[played_idx] if played_idx < len(state.action_queue) else {}
         fallback_cards = list(action_meta.get("cards") or [])
@@ -823,7 +821,7 @@ class RobotSessionService:
                     scenario_id=state.scenario_id,
                 )
 
-        state.execution_steps.append(exec_step.model_dump())
+        state.execution_steps.append(step_record)
         state.action_index += 1
         state.pending_action_id = None
 
@@ -892,6 +890,25 @@ class RobotSessionService:
                 )
             )
 
+        active_deal = (
+            (group.settings or {}).get("active_round_deal")
+            if isinstance(group.settings, dict)
+            else None
+        )
+        full_seq = list((active_deal or {}).get("full_play_sequence") or [])
+        if not full_seq and state.init_command:
+            full_seq = list(state.init_command.full_play_sequence or [])
+        snap = self.build_play_snapshot(group.id, full_seq) if full_seq else {"step_results": [], "current_step": 0}
+        await tg_svc.archive_current_round(
+            group.id,
+            scenario_id=completed_scenario_id,
+            full_seq=full_seq,
+            step_results=list(snap.get("step_results") or []),
+            current_step=int(snap.get("current_step") or 0),
+            status="failed" if state.phase == "failed" else "completed",
+        )
+        group = await tg_svc.get_by_id(group.id) or group
+
         next_info = await tg_svc.resolve_next_scenario(group, completed_scenario_id)
         if not next_info:
             return RobotRpcResponse(
@@ -925,7 +942,14 @@ class RobotSessionService:
         if trigger_make_deal:
             try:
                 scenario = await self._load_scenario(next_scenario_id)
-                make_deal_brief = await self._trigger_make_deal_for_scenario(scenario)
+                room_cfg = group.settings if isinstance(group.settings, dict) else {}
+                make_deal_brief = await self.trigger_make_deal_for_scenario(
+                    scenario,
+                    room_id=room_cfg.get("room_id"),
+                    razz_value=room_cfg.get("razz_value"),
+                    banker=room_cfg.get("banker"),
+                    test_group_id=group.id,
+                )
             except Exception as exc:
                 make_deal_brief = RobotMockMakeDealBrief(success=False, message=str(exc))
 
@@ -1271,6 +1295,7 @@ class RobotSessionService:
         room_id: int | None = None,
         razz_value: int | None = None,
         banker: int | None = None,
+        test_group_id: str = "",
     ) -> RobotMockMakeDealBrief:
         app = await AppIdService(self.db).get_by_id(scenario.app_id)
         deck_cfg = deck_config_from_app(app) if app else AppDeckConfig()
@@ -1296,6 +1321,17 @@ class RobotSessionService:
                 fill_meta.get("picked_items") or [],
                 scenario_id=scenario.id,
             )
+            gid = test_group_id.strip()
+            if gid:
+                await TestGroupService(self.db).capture_active_round_deal(
+                    gid,
+                    scenario.id,
+                    payload=payload,
+                    fill_meta=fill_meta,
+                    scenario_json=sj,
+                    role_count=role_count,
+                    played_item_ids=played,
+                )
         return RobotMockMakeDealBrief(
             success=success,
             message=str(remote.get("message") or ("ok" if success else "make deal failed")),
@@ -1670,6 +1706,151 @@ class RobotSessionService:
         if not gid:
             return []
         return [s.to_status() for s in _SESSIONS.values() if s.test_group_id == gid]
+
+    @staticmethod
+    def _parse_snapshot_field(raw: Any) -> dict[str, Any]:
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except json.JSONDecodeError:
+                return {}
+        return {}
+
+    @staticmethod
+    def _screenshot_url_from_snapshot(snap: dict[str, Any]) -> str:
+        for key in ("screenshot_url", "screenshot", "image_url", "screen_image"):
+            val = snap.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return ""
+
+    @staticmethod
+    def build_play_snapshot(
+        test_group_id: str,
+        full_play_sequence: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """汇总测试组各会话已执行步骤，对齐 full_play_sequence 生成结果时间线。"""
+        gid = test_group_id.strip()
+        states = [s for s in _SESSIONS.values() if s.test_group_id == gid]
+
+        completed: dict[int, dict[str, Any]] = {}
+        in_progress_step: int | None = None
+
+        for state in states:
+            role = str(state.robot_role_id)
+            for i in range(state.action_index):
+                if i >= len(state.action_queue):
+                    continue
+                action = state.action_queue[i]
+                step_no = int(action.get("step") or 0)
+                exec_rec = state.execution_steps[i] if i < len(state.execution_steps) else {}
+                before_snap = RobotSessionService._parse_snapshot_field(exec_rec.get("before"))
+                after_snap = RobotSessionService._parse_snapshot_field(exec_rec.get("after"))
+                robot_raw = exec_rec.get("robot_raw") if isinstance(exec_rec.get("robot_raw"), dict) else {}
+                completed[step_no] = {
+                    "step": step_no,
+                    "actor": role,
+                    "command": str(action.get("command") or ""),
+                    "cards": [str(c) for c in (action.get("cards") or [])],
+                    "card_type": str(action.get("card_type") or ""),
+                    "minor_size": action.get("minor_size"),
+                    "compare_result": str(exec_rec.get("compare_result") or ""),
+                    "status": "done",
+                    "device_id": state.device_id,
+                    "before_snapshot": before_snap,
+                    "after_snapshot": after_snap,
+                    "before_screenshot_url": RobotSessionService._screenshot_url_from_snapshot(before_snap),
+                    "after_screenshot_url": RobotSessionService._screenshot_url_from_snapshot(after_snap),
+                    "result": robot_raw,
+                }
+            if state.pending_action_id and state.action_index < len(state.action_queue):
+                action = state.action_queue[state.action_index]
+                in_progress_step = int(action.get("step") or 0)
+
+        sorted_seq = sorted(
+            [s for s in full_play_sequence if isinstance(s, dict)],
+            key=lambda x: int(x.get("step") or 0),
+        )
+
+        step_results: list[dict[str, Any]] = []
+        current_step = 0
+        for step in sorted_seq:
+            step_no = int(step.get("step") or 0)
+            actor = str(step.get("actor") or "")
+            action = str(step.get("action") or step.get("command") or "")
+            cards = [str(c) for c in (step.get("cards") or [])]
+
+            if step_no in completed:
+                rec = completed[step_no]
+                status = "done"
+                compare = str(rec.get("compare_result") or "")
+                result_cards = list(rec.get("cards") or cards)
+                before_snap = rec.get("before_snapshot") if isinstance(rec.get("before_snapshot"), dict) else {}
+                after_snap = rec.get("after_snapshot") if isinstance(rec.get("after_snapshot"), dict) else {}
+                before_url = str(rec.get("before_screenshot_url") or "")
+                after_url = str(rec.get("after_screenshot_url") or "")
+                result_payload = rec.get("result") if isinstance(rec.get("result"), dict) else {}
+                device_id = str(rec.get("device_id") or "")
+            elif in_progress_step == step_no:
+                status = "current"
+                compare = ""
+                result_cards = cards
+                before_snap = {}
+                after_snap = {}
+                before_url = ""
+                after_url = ""
+                result_payload = {}
+                device_id = ""
+            else:
+                status = "pending"
+                compare = ""
+                result_cards = cards
+                before_snap = {}
+                after_snap = {}
+                before_url = ""
+                after_url = ""
+                result_payload = {}
+                device_id = ""
+
+            step_results.append(
+                {
+                    "step": step_no,
+                    "actor": actor,
+                    "action": action,
+                    "command": action,
+                    "cards": result_cards,
+                    "card_type": str(step.get("card_type") or ""),
+                    "minor_size": step.get("minor_size"),
+                    "source": str(step.get("source") or ""),
+                    "purpose": str(step.get("purpose") or step.get("note") or ""),
+                    "status": status,
+                    "compare_result": compare,
+                    "device_id": device_id,
+                    "before_snapshot": before_snap,
+                    "after_snapshot": after_snap,
+                    "before_screenshot_url": before_url,
+                    "after_screenshot_url": after_url,
+                    "result": result_payload,
+                }
+            )
+
+        for sr in step_results:
+            if sr["status"] == "current":
+                current_step = int(sr["step"])
+                break
+        if not current_step:
+            for sr in step_results:
+                if sr["status"] == "pending":
+                    sr["status"] = "current"
+                    current_step = int(sr["step"])
+                    break
+        if not current_step and step_results:
+            current_step = int(step_results[-1]["step"])
+
+        return {"current_step": current_step, "step_results": step_results}
 
     @staticmethod
     def list_all_sessions() -> list[RobotSessionStatusData]:

@@ -29,6 +29,9 @@ export interface TestGroupRoomSettings {
   members_locked?: boolean
   stop_reason?: string
   stopped_by_device_id?: string
+  rounds_per_scenario?: number
+  deal_round_index?: number
+  scenario_round_index?: number
 }
 
 export interface TestGroup {
@@ -134,10 +137,101 @@ export interface TestGroupRuntime {
   group: TestGroup
   started_at: string
   scenario_round_index: number
+  deal_round_index: number
+  rounds_per_scenario: number
   current_scenario_id: string
   current_scenario_title: string
   bound_scenario_count: number
   members: TestGroupRuntimeMember[]
+}
+
+export interface TestGroupScenarioCardTypePlan {
+  type: string
+  minor_size: number
+  type_value_hint: string
+}
+
+export interface TestGroupScenarioRoundPage {
+  page_no: number
+  deal_round_index: number
+  deal_round_no: number
+  is_current: boolean
+  is_completed: boolean
+  status: 'pending' | 'preview' | 'running' | 'completed' | 'failed' | string
+  banker: number | null
+  init_hands: Record<string, string[]>
+  bottom_cards: string[]
+  full_play_sequence: Record<string, unknown>[]
+  current_step: number
+  step_results: TestGroupStepResult[]
+}
+
+export interface TestGroupScenarioPlanItem {
+  test_scenario_id: string
+  test_case_id: string
+  test_case_title: string
+  title: string
+  summary: string
+  status: string
+  order_index: number
+  is_current: boolean
+  is_completed: boolean
+  rounds_per_scenario: number
+  round_page_count: number
+  current_round_page: number
+  round_pages: TestGroupScenarioRoundPage[]
+  card_type_plan: TestGroupScenarioCardTypePlan
+  play_sequence: Record<string, unknown>[]
+  robot_script: Record<string, unknown>[]
+  verify_points: string[]
+  full_play_sequence: Record<string, unknown>[]
+  banker: number | null
+  init_hands: Record<string, string[]>
+  bottom_cards: string[]
+  current_step: number
+  step_results: TestGroupStepResult[]
+}
+
+export interface TestGroupStepResult {
+  step: number
+  actor: string
+  action: string
+  command: string
+  cards: string[]
+  card_type: string
+  minor_size?: number | null
+  source: string
+  purpose: string
+  status: 'pending' | 'current' | 'done' | 'failed'
+  compare_result: string
+  device_id?: string
+  before_snapshot?: Record<string, unknown>
+  after_snapshot?: Record<string, unknown>
+  before_screenshot_url?: string
+  after_screenshot_url?: string
+  result?: Record<string, unknown>
+}
+
+export interface TestGroupRoleDevice {
+  device_id: string
+  device_name: string
+}
+
+export interface TestGroupPlan {
+  group_id: string
+  group_name: string
+  group_status: string
+  scenario_round_index: number
+  deal_round_index: number
+  rounds_per_scenario: number
+  current_deal_round_no: number
+  make_deal_rules: string
+  role_devices: Record<string, TestGroupRoleDevice>
+  scenarios: TestGroupScenarioPlanItem[]
+}
+
+export function fetchTestGroupPlan(groupId: string) {
+  return http.get<TestGroupPlan>(`/test-groups/${groupId}/plan`)
 }
 
 export function fetchTestGroupRuntime(groupId: string) {

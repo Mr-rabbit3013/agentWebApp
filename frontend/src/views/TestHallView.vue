@@ -40,6 +40,7 @@ import {
   createTestGroupManually,
   deleteTestGroup,
   fetchAppScenarioLibrary,
+  fetchTestGroupPlan,
   fetchTestGroupRuntime,
   fetchTestGroups,
   startTestGroup,
@@ -47,6 +48,8 @@ import {
   updateTestGroupSettings,
   type AppScenarioLibraryItem,
   type TestGroup,
+  type TestGroupPlan,
+  type TestGroupStepResult,
   type TestGroupRuntime,
   type TestGroupRoomSettings,
 } from '@/api/testGroups'
@@ -1535,9 +1538,24 @@ const shownReadyGroupIds = ref<Set<string>>(new Set())
 const testGroupActionLoading = ref<string | null>(null)
 const testGroupDeletingId = ref<string | null>(null)
 const testGroupStoppingId = ref<string | null>(null)
-const testGroupRuntimeVisible = ref(false)
+const testGroupDetailVisible = ref(false)
+const testGroupDetailTab = ref<'plan' | 'runtime'>('plan')
+const testGroupDetailGroup = ref<TestGroup | null>(null)
+const testGroupDetailPlan = ref<TestGroupPlan | null>(null)
+const testGroupDetailPlanLoading = ref(false)
+const testGroupDetailSelectedScenarioId = ref('')
+const testGroupDetailSelectedStepNo = ref(0)
+const testGroupDetailSelectedRoundPageNo = ref(1)
+
+const TEST_GROUP_MAKE_DEAL_RULES =
+  '组牌规则：\n' +
+  '1. 按场景 card_type_plan 从牌库选取目标牌型，嵌入各角色 Chair 手牌；\n' +
+  '2. 非必要牌位随机补满至 17 张，底牌 Bottom 单独生成 3 张；\n' +
+  '3. 地主（Banker）手牌 = Chair 手牌 + 底牌，出牌剧本续出按合并后手牌计算；\n' +
+  '4. 出牌剧本 = 场景规划步 + 牌权角色按牌库策略续出至手牌打完；\n' +
+  '5. 每轮依次跑完所有绑定场景后再进入下一轮并重新造牌；同一场景各轮组牌结果按轮次页分别记录。'
+
 const testGroupRuntimeLoading = ref(false)
-const testGroupRuntimeGroup = ref<TestGroup | null>(null)
 const testGroupRuntimeData = ref<TestGroupRuntime | null>(null)
 const testGroupRuntimePollTimer = ref<ReturnType<typeof setInterval> | null>(null)
 const testGroupSettingsVisible = ref(false)
@@ -1552,6 +1570,7 @@ const testGroupSettingsRoom = ref<TestGroupRoomSettings>({
   razz_value: undefined,
   banker: undefined,
   room_name: '',
+  rounds_per_scenario: 1,
 })
 const testGroupSettingsMembers = ref<Record<number, string>>({})
 const testGroupSettingsDevices = ref<ClientDevice[]>([])
@@ -1806,6 +1825,7 @@ async function openTestGroupSettings(group: TestGroup, focusMembers = false) {
     game_device_id: room.game_device_id || 'MOCK-DEVICE-001',
     razz_value: room.razz_value ?? defaults.razz_value,
     banker: room.banker ?? defaults.banker,
+    rounds_per_scenario: Math.max(1, Number(room.rounds_per_scenario) || 1),
   }
   const memberMap: Record<number, string> = {}
   for (const m of group.members || []) {
@@ -1848,6 +1868,7 @@ async function confirmTestGroupSettings() {
         game_device_id: testGroupSettingsRoom.value.game_device_id?.trim() || 'MOCK-DEVICE-001',
         razz_value: testGroupSettingsRoom.value.razz_value ?? undefined,
         banker: testGroupSettingsRoom.value.banker ?? undefined,
+        rounds_per_scenario: Math.max(1, Number(testGroupSettingsRoom.value.rounds_per_scenario) || 1),
       },
       members,
     })
@@ -2213,6 +2234,318 @@ function workerStatusLabel(status: string) {
   return WORKER_STATUS_LABELS[status] || status || '—'
 }
 
+function formatCardTypePlanLabel(type: string): string {
+  const labels: Record<string, string> = {
+    single: '单牌',
+    couple: '对子',
+    triple: '三张',
+    bomb: '炸弹',
+    rocket: '火箭',
+    single_series: '单顺',
+    couple_series: '连对',
+    triple_series: '飞机',
+    four: '四带二',
+  }
+  const key = (type || '').trim()
+  return labels[key] || key || '—'
+}
+
+function buildFullPlayTimeline(steps: Record<string, unknown>[]): ScenarioTimelineStep[] {
+  const items: ScenarioTimelineStep[] = []
+  if (!Array.isArray(steps)) return items
+  for (const row of steps) {
+    if (!row || typeof row !== 'object') continue
+    const r = row
+    items.push({
+      id: `fp-${r.step ?? items.length}`,
+      step: Number(r.step) || 0,
+      source: String(r.source || 'full_play'),
+      actor: r.actor != null ? String(r.actor) : undefined,
+      action: r.action != null ? String(r.action) : undefined,
+      command: r.command != null ? String(r.command) : undefined,
+      cards: r.cards,
+      card_type: r.card_type != null ? String(r.card_type) : undefined,
+      minor_size: typeof r.minor_size === 'number' ? r.minor_size : undefined,
+      purpose: r.purpose != null ? String(r.purpose) : undefined,
+      note: r.note != null ? String(r.note) : undefined,
+      raw: r,
+    })
+  }
+  return items.sort((a, b) => a.step - b.step)
+}
+
+function fullPlaySourceLabel(source: string): string {
+  if (source === 'scenario') return '规划'
+  if (source === 'extension' || source === 'library_followup') return '续出'
+  return source || '出牌'
+}
+
+function stepResultStatusLabel(status: string): string {
+  const labels: Record<string, string> = {
+    pending: '待执行',
+    current: '进行中',
+    done: '已完成',
+    failed: '失败',
+  }
+  return labels[status] || status || '—'
+}
+
+function isTestGroupStepCurrent(stepNo: number): boolean {
+  const sc = testGroupDetailDisplayScenario.value
+  if (!sc?.is_current || !sc.current_step) return false
+  return stepNo === sc.current_step
+}
+
+function isPlannedScriptSource(source: string): boolean {
+  return source === 'scenario' || source === 'play_sequence' || source === 'robot_script'
+}
+
+const testGroupDetailActiveScenario = computed(() => {
+  const plan = testGroupDetailPlan.value
+  if (!plan?.scenarios?.length) return null
+  const picked = testGroupDetailSelectedScenarioId.value
+  if (picked) {
+    const found = plan.scenarios.find((s) => s.test_scenario_id === picked)
+    if (found) return found
+  }
+  return plan.scenarios.find((s) => s.is_current) || plan.scenarios[0]
+})
+
+const testGroupDetailScenarioRoundPageCount = computed(() => {
+  const sc = testGroupDetailActiveScenario.value
+  return sc?.round_page_count || testGroupDetailPlan.value?.rounds_per_scenario || 1
+})
+
+const testGroupDetailActiveRoundPage = computed(() => {
+  const sc = testGroupDetailActiveScenario.value
+  if (!sc?.round_pages?.length) return null
+  const roundNo = testGroupDetailSelectedRoundPageNo.value
+  return (
+    sc.round_pages.find((p) => p.deal_round_no === roundNo) ||
+    sc.round_pages.find((p) => p.is_current) ||
+    sc.round_pages[0]
+  )
+})
+
+/** 当前场景 + 当前轮次页的发牌/剧本/结果 */
+const testGroupDetailDisplayScenario = computed(() => {
+  const sc = testGroupDetailActiveScenario.value
+  const page = testGroupDetailActiveRoundPage.value
+  if (!sc) return null
+  if (!page) return sc
+  return {
+    ...sc,
+    full_play_sequence: page.full_play_sequence || [],
+    init_hands: page.init_hands || {},
+    bottom_cards: page.bottom_cards || [],
+    banker: page.banker ?? sc.banker,
+    current_step: page.current_step || 0,
+    step_results: page.step_results || [],
+    is_current: page.is_current,
+    round_page_status: page.status,
+    deal_round_no: page.deal_round_no,
+  }
+})
+
+const testGroupDetailFullTimeline = computed(() => {
+  const scenario = testGroupDetailDisplayScenario.value
+  if (!scenario) return []
+  return buildFullPlayTimeline(scenario.full_play_sequence || [])
+})
+
+const testGroupDetailBankerRole = computed(() => {
+  const banker = testGroupDetailDisplayScenario.value?.banker
+  return banker != null && banker !== '' ? String(banker) : ''
+})
+
+const testGroupDetailBottomCards = computed(() =>
+  sortCardEnums(testGroupDetailDisplayScenario.value?.bottom_cards || []),
+)
+
+function testGroupDetailRoleBaseHand(role: string): string[] {
+  const sc = testGroupDetailDisplayScenario.value
+  if (!sc?.init_hands) return []
+  return sortCardEnums(sc.init_hands[role] || [])
+}
+
+const testGroupDetailResultSteps = computed(() => {
+  const scenario = testGroupDetailDisplayScenario.value
+  if (!scenario?.step_results?.length) return []
+  return scenario.step_results
+})
+
+const testGroupDetailRoleKeys = computed(() => {
+  const hands = testGroupDetailDisplayScenario.value?.init_hands || {}
+  const devices = testGroupDetailPlan.value?.role_devices || {}
+  const keys = new Set([...Object.keys(hands), ...Object.keys(devices)])
+  return Array.from(keys).sort((a, b) => Number(a) - Number(b))
+})
+
+const testGroupDetailRoleDevices = computed(() => testGroupDetailPlan.value?.role_devices || {})
+
+const testGroupDetailIsPlannedDealView = computed(() => {
+  const st = testGroupDetailDisplayScenario.value?.round_page_status
+  return st === 'planned' || st === 'pending'
+})
+
+const testGroupDetailSelectedStepResult = computed(() => {
+  const stepNo = testGroupDetailSelectedStepNo.value
+  if (!stepNo) return null
+  return testGroupDetailResultSteps.value.find((s) => s.step === stepNo) || null
+})
+
+const testGroupDetailSelectedTimelineStep = computed(() => {
+  const stepNo = testGroupDetailSelectedStepNo.value
+  if (!stepNo) return null
+  return testGroupDetailFullTimeline.value.find((s) => s.step === stepNo) || null
+})
+
+function extractStepPlayedCards(
+  result: TestGroupStepResult | null,
+  timeline: ScenarioTimelineStep | null,
+): string[] {
+  const fromList = (cards: unknown): string[] => {
+    if (!Array.isArray(cards)) return []
+    return sortCardEnums(cards.map((c) => String(c)).filter(Boolean))
+  }
+
+  if (result?.cards?.length) return fromList(result.cards)
+
+  const raw = result?.result
+  if (raw && typeof raw === 'object') {
+    const top = raw as Record<string, unknown>
+    const data = top.data
+    if (data && typeof data === 'object') {
+      const played = fromList((data as Record<string, unknown>).actual_cards)
+      if (played.length) return played
+    }
+    const robotRaw = top.robot_raw
+    if (robotRaw && typeof robotRaw === 'object') {
+      const rd = (robotRaw as Record<string, unknown>).data
+      if (rd && typeof rd === 'object') {
+        const played = fromList((rd as Record<string, unknown>).actual_cards)
+        if (played.length) return played
+      }
+    }
+    const after = result.after_snapshot
+    if (after && typeof after === 'object') {
+      const played = fromList((after as Record<string, unknown>).cards_played)
+      if (played.length) return played
+    }
+  }
+
+  return fromList(timeline?.cards)
+}
+
+const testGroupDetailSelectedPlayAction = computed(() => {
+  const result = testGroupDetailSelectedStepResult.value
+  const timeline = testGroupDetailSelectedTimelineStep.value
+  return String(
+    result?.action || result?.command || timeline?.action || timeline?.command || '',
+  )
+})
+
+const testGroupDetailSelectedPlayCards = computed(() =>
+  extractStepPlayedCards(
+    testGroupDetailSelectedStepResult.value,
+    testGroupDetailSelectedTimelineStep.value,
+  ),
+)
+
+const testGroupDetailSelectedPlayIsThrow = computed(() =>
+  testGroupDetailSelectedPlayAction.value === 'Btn_Throw',
+)
+
+function roleDeviceId(role: string): string {
+  return testGroupDetailRoleDevices.value[role]?.device_id || '—'
+}
+
+function resolveSnapshotImageUrl(url: string): string {
+  const raw = (url || '').trim()
+  if (!raw) return ''
+  if (/^https?:\/\//i.test(raw) || raw.startsWith('data:')) return raw
+  if (raw.startsWith('/')) return `${window.location.origin}${raw}`
+  return raw
+}
+
+function syncTestGroupDetailRoundPageForScenario(scenarioId: string) {
+  const sc = testGroupDetailPlan.value?.scenarios.find((s) => s.test_scenario_id === scenarioId)
+  if (!sc) {
+    testGroupDetailSelectedRoundPageNo.value = 1
+    return
+  }
+  if (sc.is_current && sc.current_round_page > 0) {
+    testGroupDetailSelectedRoundPageNo.value = sc.current_round_page
+    return
+  }
+  const completed = sc.round_pages?.filter((p) => p.is_completed).length || 0
+  if (completed > 0 && completed < (sc.round_page_count || 1)) {
+    testGroupDetailSelectedRoundPageNo.value = completed + 1
+    return
+  }
+  testGroupDetailSelectedRoundPageNo.value = 1
+}
+
+function selectTestGroupDetailScenario(scenarioId: string) {
+  testGroupDetailSelectedScenarioId.value = scenarioId
+  testGroupDetailSelectedStepNo.value = 0
+  syncTestGroupDetailRoundPageForScenario(scenarioId)
+}
+
+function onTestGroupScenarioRoundPageChange(roundPageNo: number) {
+  testGroupDetailSelectedRoundPageNo.value = roundPageNo
+  testGroupDetailSelectedStepNo.value = 0
+}
+
+function selectTestGroupPlayStep(stepNo: number) {
+  testGroupDetailSelectedStepNo.value =
+    testGroupDetailSelectedStepNo.value === stepNo ? 0 : stepNo
+}
+
+async function loadTestGroupDetailPlan(silent = false) {
+  const group = testGroupDetailGroup.value
+  if (!group) return
+  if (!silent) testGroupDetailPlanLoading.value = true
+  try {
+    const { data } = await fetchTestGroupPlan(group.id)
+    const prevId = testGroupDetailSelectedScenarioId.value
+    const prevRound = testGroupDetailSelectedRoundPageNo.value
+    testGroupDetailPlan.value = {
+      ...data,
+      role_devices: data.role_devices || {},
+    }
+    if (prevId && data.scenarios.some((s) => s.test_scenario_id === prevId)) {
+      testGroupDetailSelectedScenarioId.value = prevId
+    } else {
+      const current = data.scenarios.find((s) => s.is_current) || data.scenarios[0]
+      if (current) testGroupDetailSelectedScenarioId.value = current.test_scenario_id
+    }
+    const sc = data.scenarios.find((s) => s.test_scenario_id === testGroupDetailSelectedScenarioId.value)
+    const maxRound = sc?.round_page_count || data.rounds_per_scenario || 1
+    if (sc?.is_current && data.group_status === 'running' && sc.current_round_page > 0) {
+      testGroupDetailSelectedRoundPageNo.value = sc.current_round_page
+    } else if (prevRound >= 1 && prevRound <= maxRound) {
+      testGroupDetailSelectedRoundPageNo.value = prevRound
+    } else {
+      testGroupDetailSelectedRoundPageNo.value = 1
+    }
+  } catch (e: any) {
+    if (!silent) ElMessage.error(e?.response?.data?.detail || '加载测试计划失败')
+  } finally {
+    if (!silent) testGroupDetailPlanLoading.value = false
+  }
+}
+
+function startTestGroupRuntimePolling() {
+  stopTestGroupRuntimePolling()
+  testGroupRuntimePollTimer.value = setInterval(async () => {
+    await loadTestGroupRuntime(true)
+    if (testGroupDetailTab.value === 'plan') {
+      await loadTestGroupDetailPlan(true)
+    }
+  }, 3000)
+}
+
 function stopTestGroupRuntimePolling() {
   if (testGroupRuntimePollTimer.value) {
     clearInterval(testGroupRuntimePollTimer.value)
@@ -2221,13 +2554,13 @@ function stopTestGroupRuntimePolling() {
 }
 
 async function loadTestGroupRuntime(silent = false) {
-  const group = testGroupRuntimeGroup.value
+  const group = testGroupDetailGroup.value
   if (!group) return
   if (!silent) testGroupRuntimeLoading.value = true
   try {
     const { data } = await fetchTestGroupRuntime(group.id)
     testGroupRuntimeData.value = data
-    testGroupRuntimeGroup.value = data.group
+    testGroupDetailGroup.value = data.group
     const idx = testGroups.value.findIndex((g) => g.id === data.group.id)
     if (idx >= 0) testGroups.value[idx] = data.group
     if (data.group.status !== 'running') {
@@ -2240,20 +2573,49 @@ async function loadTestGroupRuntime(silent = false) {
   }
 }
 
-function openTestGroupRuntime(group: TestGroup) {
-  testGroupRuntimeGroup.value = group
+function openTestGroupDetail(group: TestGroup, tab: 'plan' | 'runtime' = 'plan') {
+  testGroupDetailGroup.value = group
+  testGroupDetailTab.value = tab
+  testGroupDetailVisible.value = true
+  testGroupDetailPlan.value = null
+  testGroupDetailSelectedScenarioId.value = ''
+  testGroupDetailSelectedStepNo.value = 0
+  testGroupDetailSelectedRoundPageNo.value = 1
   testGroupRuntimeData.value = null
-  testGroupRuntimeVisible.value = true
   stopTestGroupRuntimePolling()
-  loadTestGroupRuntime()
-  testGroupRuntimePollTimer.value = setInterval(() => loadTestGroupRuntime(true), 3000)
+  loadTestGroupDetailPlan()
+  if (group.status === 'running') {
+    if (tab === 'runtime') loadTestGroupRuntime()
+    startTestGroupRuntimePolling()
+  }
+}
+
+function openTestGroupRuntime(group: TestGroup) {
+  openTestGroupDetail(group, 'runtime')
+}
+
+function onTestGroupDetailTabChange(tab: string | number) {
+  const name = String(tab)
+  if (testGroupDetailGroup.value?.status === 'running') {
+    if (name === 'runtime') loadTestGroupRuntime()
+    startTestGroupRuntimePolling()
+  } else {
+    stopTestGroupRuntimePolling()
+  }
+}
+
+function closeTestGroupDetail() {
+  testGroupDetailVisible.value = false
+  stopTestGroupRuntimePolling()
+  testGroupDetailGroup.value = null
+  testGroupDetailPlan.value = null
+  testGroupRuntimeData.value = null
+  testGroupDetailSelectedScenarioId.value = ''
+  testGroupDetailSelectedStepNo.value = 0
 }
 
 function closeTestGroupRuntime() {
-  testGroupRuntimeVisible.value = false
-  stopTestGroupRuntimePolling()
-  testGroupRuntimeGroup.value = null
-  testGroupRuntimeData.value = null
+  closeTestGroupDetail()
 }
 
 async function handleStopTestGroup(group: TestGroup) {
@@ -2267,11 +2629,11 @@ async function handleStopTestGroup(group: TestGroup) {
     const { data } = await stopTestGroup(group.id)
     const idx = testGroups.value.findIndex((g) => g.id === group.id)
     if (idx >= 0) testGroups.value[idx] = data.group
-    if (testGroupRuntimeGroup.value?.id === group.id) {
+    if (testGroupDetailGroup.value?.id === group.id) {
       testGroupRuntimeData.value = testGroupRuntimeData.value
         ? { ...testGroupRuntimeData.value, group: data.group }
         : null
-      testGroupRuntimeGroup.value = data.group
+      testGroupDetailGroup.value = data.group
       stopTestGroupRuntimePolling()
     }
     ElMessage.success(data.message || '测试已中断')
@@ -2534,6 +2896,10 @@ function sortCardEnums(cards: string[]): string[] {
 
 function formatCardEnum(card: string) {
   return CARD_ENUM_LABEL[card] || card.replace('Card_', '')
+}
+
+function isRedCardEnum(card: string): boolean {
+  return card.startsWith('Card_R') || card === 'Card_RB'
 }
 
 function mockRobotHandCards() {
@@ -2965,6 +3331,10 @@ async function handleMockRobotRun() {
                   <p class="test-group-card-desc">
                     请从当前 App 场景库中选择要测试的场景。
                   </p>
+                  <details class="test-group-deal-rules-fold">
+                    <summary>组牌规则</summary>
+                    <pre class="test-group-make-deal-rules-text">{{ TEST_GROUP_MAKE_DEAL_RULES }}</pre>
+                  </details>
                   <ul class="test-group-bind-list">
                     <li v-for="m in msg.testGroup.members" :key="m.id">
                       <span class="bind-role">机器人 {{ m.role_id }}</span>
@@ -3161,14 +3531,21 @@ async function handleMockRobotRun() {
               :class="['test-group-row', { 'test-group-row--running': grp.status === 'running' }]"
             >
               <div
-                class="test-group-row-head"
-                :class="{ 'is-clickable': grp.status === 'running' }"
-                @click="grp.status === 'running' && openTestGroupRuntime(grp)"
+                class="test-group-row-head is-clickable"
+                @click="openTestGroupDetail(grp)"
               >
                 <strong>{{ grp.name }}</strong>
                 <div class="test-group-row-head-end" @click.stop>
                   <span :class="['test-group-status', grp.status]">{{ testGroupStatusLabel(grp.status) }}</span>
                   <span v-if="testGroupAssignmentLabel(grp)" class="test-group-assign-tag">{{ testGroupAssignmentLabel(grp) }}</span>
+                  <button
+                    type="button"
+                    class="test-group-view-btn"
+                    title="查看测试计划"
+                    @click="openTestGroupDetail(grp)"
+                  >
+                    详情
+                  </button>
                   <button
                     v-if="grp.status === 'running'"
                     type="button"
@@ -3176,7 +3553,7 @@ async function handleMockRobotRun() {
                     title="查看运行情况"
                     @click="openTestGroupRuntime(grp)"
                   >
-                    查看
+                    运行
                   </button>
                   <button
                     v-if="grp.status === 'running'"
@@ -4317,85 +4694,408 @@ async function handleMockRobotRun() {
       </template>
     </el-dialog>
 
-    <!-- 测试组：运行中状态 -->
+    <!-- 测试组：详情（测试计划 + 运行状态） -->
     <el-dialog
-      v-model="testGroupRuntimeVisible"
-      :title="testGroupRuntimeGroup ? `测试中 · ${testGroupRuntimeGroup.name}` : '测试运行情况'"
-      width="820px"
+      v-model="testGroupDetailVisible"
+      :title="testGroupDetailGroup ? `测试组 · ${testGroupDetailGroup.name}` : '测试组详情'"
+      width="1240px"
       :close-on-click-modal="false"
       destroy-on-close
-      class="test-group-runtime-dialog"
-      @close="closeTestGroupRuntime()"
+      class="test-group-detail-dialog"
+      @close="closeTestGroupDetail()"
     >
-      <div v-loading="testGroupRuntimeLoading && !testGroupRuntimeData" class="test-group-runtime-body">
-        <template v-if="testGroupRuntimeData">
-          <div class="test-group-runtime-summary">
-            <span v-if="testGroupRuntimeData.started_at">开始于 {{ testGroupRuntimeData.started_at }}</span>
-            <span v-if="testGroupRuntimeData.current_scenario_title">
-              · 当前场景：{{ testGroupRuntimeData.current_scenario_title }}
-            </span>
-            <span v-if="testGroupRuntimeData.bound_scenario_count > 1">
-              · 第 {{ testGroupRuntimeData.scenario_round_index + 1 }}/{{ testGroupRuntimeData.bound_scenario_count }} 局
-            </span>
-            <span
-              v-if="testGroupRuntimeData.group.status !== 'running'"
-              class="test-group-runtime-ended"
-            >
-              · 已结束（{{ testGroupStatusLabel(testGroupRuntimeData.group.status) }}）
-            </span>
+      <el-tabs v-model="testGroupDetailTab" class="test-group-detail-tabs" @tab-change="onTestGroupDetailTabChange">
+        <el-tab-pane label="测试计划" name="plan">
+          <div v-loading="testGroupDetailPlanLoading && !testGroupDetailPlan" class="test-group-plan-body">
+            <template v-if="testGroupDetailPlan">
+              <p v-if="!testGroupDetailPlan.scenarios.length" class="resource-empty">
+                尚未绑定测试场景，请先在测试组设置中绑定场景。
+              </p>
+              <div v-else class="test-group-plan-layout">
+                <aside class="test-group-plan-scenarios">
+                  <h4 class="test-group-plan-aside-title">场景列表</h4>
+                  <p v-if="testGroupDetailPlan.group_status === 'running'" class="test-group-plan-round-hint">
+                    第 {{ testGroupDetailPlan.deal_round_index + 1 }}/{{ testGroupDetailPlan.rounds_per_scenario }} 轮
+                    · 场景 {{ testGroupDetailPlan.scenario_round_index + 1 }}/{{ testGroupDetailPlan.scenarios.length }}
+                    · 每轮跑完全部场景后再进入下一轮
+                  </p>
+                  <ul class="test-group-plan-scenario-list">
+                    <li
+                      v-for="sc in testGroupDetailPlan.scenarios"
+                      :key="sc.test_scenario_id"
+                      :class="[
+                        'test-group-plan-scenario-item',
+                        {
+                          active: testGroupDetailActiveScenario?.test_scenario_id === sc.test_scenario_id,
+                          current: sc.is_current,
+                          completed: sc.is_completed,
+                        },
+                      ]"
+                      @click="selectTestGroupDetailScenario(sc.test_scenario_id)"
+                    >
+                      <div class="test-group-plan-scenario-head">
+                        <span class="test-group-plan-scenario-idx">{{ sc.order_index + 1 }}</span>
+                        <strong>{{ sc.title }}</strong>
+                        <span v-if="sc.is_current" class="test-group-plan-tag current">进行中</span>
+                        <span v-else-if="sc.is_completed" class="test-group-plan-tag done">已完成</span>
+                      </div>
+                      <p v-if="sc.test_case_title" class="test-group-plan-scenario-case">{{ sc.test_case_title }}</p>
+                      <p v-if="sc.summary" class="test-group-plan-scenario-summary">{{ sc.summary }}</p>
+                    </li>
+                  </ul>
+                </aside>
+                <div v-if="testGroupDetailDisplayScenario" class="test-group-plan-main">
+                  <div
+                    v-if="testGroupDetailScenarioRoundPageCount > 1"
+                    class="test-group-scenario-round-bar"
+                  >
+                    <span class="test-group-plan-page-label">
+                      本场景组牌轮次（每轮可能产生不同出牌剧本与结果）
+                    </span>
+                    <el-pagination
+                      :current-page="testGroupDetailSelectedRoundPageNo"
+                      :page-size="1"
+                      :total="testGroupDetailScenarioRoundPageCount"
+                      layout="prev, pager, next"
+                      small
+                      @current-change="onTestGroupScenarioRoundPageChange"
+                    />
+                  </div>
+                  <p v-if="testGroupDetailDisplayScenario.deal_round_no" class="test-group-round-page-hint">
+                    第 {{ testGroupDetailDisplayScenario.deal_round_no }}/{{ testGroupDetailScenarioRoundPageCount }} 次组牌
+                    <span v-if="testGroupDetailDisplayScenario.round_page_status === 'planned'" class="test-group-page-planned">
+                      （场景规划牌，尚未造牌执行）
+                    </span>
+                    <span v-else-if="testGroupDetailDisplayScenario.round_page_status === 'pending'" class="test-group-page-pending">
+                      （待造牌）
+                    </span>
+                    <span v-else-if="testGroupDetailDisplayScenario.round_page_status === 'preview'" class="test-group-page-pending">
+                      （预览）
+                    </span>
+                    <span v-else-if="testGroupDetailDisplayScenario.round_page_status === 'completed'" class="test-group-page-done">
+                      （已完成）
+                    </span>
+                    <span v-else-if="testGroupDetailDisplayScenario.is_current" class="test-group-page-running">
+                      （进行中）
+                    </span>
+                  </p>
+                  <section class="test-group-plan-card-type test-group-plan-card-type--compact">
+                    <h4 class="test-group-plan-section-title">测试牌型</h4>
+                    <dl class="test-group-plan-card-dl">
+                      <dt>牌型</dt>
+                      <dd>{{ formatCardTypePlanLabel(testGroupDetailActiveScenario.card_type_plan.type) }}</dd>
+                      <dt v-if="testGroupDetailActiveScenario.card_type_plan.minor_size">连牌长度</dt>
+                      <dd v-if="testGroupDetailActiveScenario.card_type_plan.minor_size">
+                        {{ testGroupDetailActiveScenario.card_type_plan.minor_size }}
+                      </dd>
+                    </dl>
+                  </section>
+
+                  <section
+                    v-if="testGroupDetailRoleKeys.length"
+                    class="test-group-deal-bar"
+                  >
+                    <div class="test-group-deal-bar-head">
+                      <h4 class="test-group-plan-section-title">
+                        {{ testGroupDetailIsPlannedDealView ? '场景规划牌（必要牌）' : '本局发牌（发给后端）' }}
+                      </h4>
+                      <span v-if="testGroupDetailBankerRole && !testGroupDetailIsPlannedDealView" class="test-group-deal-banker">
+                        地主：<strong>机器人 {{ testGroupDetailBankerRole }}</strong>
+                      </span>
+                      <span v-else-if="testGroupDetailBankerRole && testGroupDetailIsPlannedDealView" class="test-group-deal-banker test-group-deal-banker--muted">
+                        计划地主：机器人 {{ testGroupDetailBankerRole }}
+                      </span>
+                    </div>
+                    <div
+                      v-if="testGroupDetailBottomCards.length && !testGroupDetailIsPlannedDealView"
+                      class="test-group-bottom-row"
+                    >
+                      <span class="test-group-bottom-label">底牌</span>
+                      <div class="mock-robot-hand-chips">
+                        <span
+                          v-for="(card, idx) in testGroupDetailBottomCards"
+                          :key="`bottom-${card}-${idx}`"
+                          class="mock-robot-hand-chip card-chip card-chip--bottom"
+                          :class="isRedCardEnum(card) ? 'card-chip--red' : 'card-chip--black'"
+                          :title="card"
+                        >
+                          {{ formatCardEnum(card) }}
+                        </span>
+                      </div>
+                    </div>
+                    <div class="test-group-deal-hands-row">
+                      <div
+                        v-for="role in testGroupDetailRoleKeys"
+                        :key="role"
+                        class="mock-robot-hand-panel test-group-role-panel"
+                        :class="{ 'is-landlord': role === testGroupDetailBankerRole }"
+                      >
+                        <div class="test-group-deal-role">
+                          机器人 {{ role }}
+                          <code class="test-group-device-id">{{ roleDeviceId(role) }}</code>
+                          <span v-if="role === testGroupDetailBankerRole && !testGroupDetailIsPlannedDealView" class="test-group-landlord-tag">地主</span>
+                          <span class="test-group-hand-count">
+                            {{ testGroupDetailRoleBaseHand(role).length
+                            }}<template
+                              v-if="!testGroupDetailIsPlannedDealView && role === testGroupDetailBankerRole && testGroupDetailBottomCards.length"
+                            >
+                              +{{ testGroupDetailBottomCards.length }}
+                            </template>
+                            张<template v-if="testGroupDetailIsPlannedDealView">（规划）</template>
+                          </span>
+                        </div>
+                        <div class="mock-robot-hand-chips">
+                          <span
+                            v-for="(card, idx) in testGroupDetailRoleBaseHand(role)"
+                            :key="`${role}-base-${card}-${idx}`"
+                            class="mock-robot-hand-chip card-chip"
+                            :class="[
+                              isRedCardEnum(card) ? 'card-chip--red' : 'card-chip--black',
+                              { 'card-chip--planned': testGroupDetailIsPlannedDealView },
+                            ]"
+                            :title="card"
+                          >
+                            {{ formatCardEnum(card) }}
+                          </span>
+                          <template v-if="role === testGroupDetailBankerRole && !testGroupDetailIsPlannedDealView">
+                            <span
+                              v-for="(card, idx) in testGroupDetailBottomCards"
+                              :key="`${role}-bottom-${card}-${idx}`"
+                              class="mock-robot-hand-chip card-chip card-chip--bottom"
+                              :class="isRedCardEnum(card) ? 'card-chip--red' : 'card-chip--black'"
+                              :title="`${card}（底牌）`"
+                            >
+                              {{ formatCardEnum(card) }}
+                            </span>
+                          </template>
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  <p
+                    v-if="testGroupDetailDisplayScenario.is_current && testGroupDetailDisplayScenario.current_step"
+                    class="test-group-current-step-hint"
+                  >
+                    当前节点：第 {{ testGroupDetailDisplayScenario.current_step }} 步
+                  </p>
+
+                  <div class="test-group-script-layout">
+                    <section class="test-group-script-col test-group-script-col--play">
+                      <h4 class="test-group-script-col-title">
+                        {{ testGroupDetailIsPlannedDealView ? '规划出牌剧本' : '出牌剧本' }}
+                      </h4>
+                      <p class="test-group-script-legend">
+                        <span class="legend-planned">规划</span>
+                        <span class="legend-extension">续出</span>
+                      </p>
+                      <p v-if="!testGroupDetailFullTimeline.length" class="resource-empty">暂无完整剧本</p>
+                      <ol v-else class="test-group-script-list">
+                        <li
+                          v-for="step in testGroupDetailFullTimeline"
+                          :key="step.id"
+                          class="test-group-script-item"
+                          :class="{
+                            'test-group-script-item--planned': isPlannedScriptSource(step.source),
+                            'test-group-script-item--extension': !isPlannedScriptSource(step.source),
+                            current: isTestGroupStepCurrent(step.step),
+                            active: testGroupDetailSelectedStepNo === step.step,
+                          }"
+                          @click="selectTestGroupPlayStep(step.step)"
+                        >
+                          <span class="test-group-script-step">#{{ step.step }}</span>
+                          <span class="test-group-script-tag">{{ fullPlaySourceLabel(step.source) }}</span>
+                          <span class="test-group-script-label">{{ timelineStepLabel(step) }}</span>
+                        </li>
+                      </ol>
+                    </section>
+
+                    <section class="test-group-script-col test-group-script-col--result">
+                      <h4 class="test-group-script-col-title">结果对比</h4>
+                      <template v-if="testGroupDetailSelectedStepNo">
+                        <p class="test-group-result-head">
+                          第 {{ testGroupDetailSelectedStepNo }} 步
+                          <template v-if="testGroupDetailSelectedStepResult || testGroupDetailSelectedTimelineStep">
+                            · 机器人 {{ testGroupDetailSelectedStepResult?.actor || testGroupDetailSelectedTimelineStep?.actor }}
+                            · {{ formatAutomationBtn(testGroupDetailSelectedPlayAction) }}
+                            <template v-if="testGroupDetailSelectedStepResult?.device_id">
+                              · <code>{{ testGroupDetailSelectedStepResult.device_id }}</code>
+                            </template>
+                            <template v-else-if="testGroupDetailSelectedStepResult?.actor || testGroupDetailSelectedTimelineStep?.actor">
+                              · <code>{{ roleDeviceId(String(testGroupDetailSelectedStepResult?.actor || testGroupDetailSelectedTimelineStep?.actor)) }}</code>
+                            </template>
+                          </template>
+                        </p>
+
+                        <div class="test-group-compare-body">
+                          <template v-if="testGroupDetailSelectedStepResult?.status === 'done' || testGroupDetailSelectedStepResult?.status === 'current'">
+                            <div class="test-group-screenshot-row">
+                              <div class="test-group-screenshot-box">
+                                <span class="test-group-screenshot-label">执行前</span>
+                                <img
+                                  v-if="testGroupDetailSelectedStepResult.before_screenshot_url"
+                                  :src="resolveSnapshotImageUrl(testGroupDetailSelectedStepResult.before_screenshot_url)"
+                                  alt="执行前截图"
+                                  class="test-group-screenshot-img"
+                                >
+                                <div v-else class="test-group-screenshot-placeholder">暂无截图</div>
+                              </div>
+                              <div class="test-group-screenshot-box">
+                                <span class="test-group-screenshot-label">执行后</span>
+                                <img
+                                  v-if="testGroupDetailSelectedStepResult.after_screenshot_url"
+                                  :src="resolveSnapshotImageUrl(testGroupDetailSelectedStepResult.after_screenshot_url)"
+                                  alt="执行后截图"
+                                  class="test-group-screenshot-img"
+                                >
+                                <div v-else class="test-group-screenshot-placeholder">暂无截图</div>
+                              </div>
+                            </div>
+                            <div
+                              v-if="testGroupDetailSelectedStepResult.compare_result"
+                              class="test-group-result-compare-bar"
+                            >
+                              比对结果：{{ testGroupDetailSelectedStepResult.compare_result }}
+                            </div>
+                          </template>
+                          <p v-else class="resource-empty test-group-compare-pending">该步骤尚未执行，暂无对比截图</p>
+                        </div>
+
+                        <div class="test-group-play-drawer">
+                          <div class="test-group-play-drawer-head">
+                            <span class="test-group-play-drawer-title">出什么牌</span>
+                            <span
+                              v-if="testGroupDetailSelectedStepResult?.status === 'done'"
+                              class="test-group-play-drawer-tag done"
+                            >已执行</span>
+                            <span
+                              v-else-if="testGroupDetailSelectedStepResult?.status === 'current'"
+                              class="test-group-play-drawer-tag current"
+                            >执行中</span>
+                            <span v-else class="test-group-play-drawer-tag planned">剧本</span>
+                          </div>
+                          <div class="test-group-play-drawer-body">
+                            <template v-if="testGroupDetailSelectedPlayIsThrow && testGroupDetailSelectedPlayCards.length">
+                              <div class="mock-robot-hand-chips test-group-play-drawer-chips">
+                                <span
+                                  v-for="(card, idx) in testGroupDetailSelectedPlayCards"
+                                  :key="`play-${card}-${idx}`"
+                                  class="mock-robot-hand-chip card-chip card-chip--play"
+                                  :class="isRedCardEnum(card) ? 'card-chip--red' : 'card-chip--black'"
+                                  :title="card"
+                                >
+                                  {{ formatCardEnum(card) }}
+                                </span>
+                              </div>
+                              <p
+                                v-if="testGroupDetailSelectedTimelineStep?.card_type"
+                                class="test-group-play-drawer-meta"
+                              >
+                                牌型 {{ formatCardTypePlanLabel(testGroupDetailSelectedTimelineStep.card_type) }}
+                                <template v-if="testGroupDetailSelectedTimelineStep.minor_size != null">
+                                  · 长度 {{ testGroupDetailSelectedTimelineStep.minor_size }}
+                                </template>
+                              </p>
+                            </template>
+                            <p v-else-if="!testGroupDetailSelectedPlayIsThrow && testGroupDetailSelectedPlayAction" class="test-group-play-drawer-pass">
+                              {{ formatAutomationBtn(testGroupDetailSelectedPlayAction) }}
+                            </p>
+                            <p v-else class="resource-empty">本步无出牌</p>
+                          </div>
+                        </div>
+                      </template>
+                      <p v-else class="test-group-step-preview-hint">点击左侧出牌步骤查看对比与出牌</p>
+                    </section>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <p v-else-if="!testGroupDetailPlanLoading" class="resource-empty">暂无测试计划</p>
           </div>
-          <p v-if="testGroupStopHint(testGroupRuntimeData.group)" class="test-group-stop-hint">
-            {{ testGroupStopHint(testGroupRuntimeData.group) }}
-          </p>
-          <table class="test-group-runtime-table">
-            <thead>
-              <tr>
-                <th>角色</th>
-                <th>机器人</th>
-                <th>Worker</th>
-                <th>会话阶段</th>
-                <th>进度</th>
-                <th>会话 ID</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="m in testGroupRuntimeData.members" :key="m.role_id">
-                <td><code>{{ m.role_id }}</code></td>
-                <td>{{ m.device_name || m.device_id }}</td>
-                <td>
-                  <span :class="['runtime-worker', m.worker_status]">{{ workerStatusLabel(m.worker_status) }}</span>
-                  <span v-if="m.worker_pid" class="runtime-pid">pid {{ m.worker_pid }}</span>
-                </td>
-                <td>
-                  <span :class="['runtime-phase', m.session_phase]">{{ sessionPhaseLabel(m.session_phase) }}</span>
-                  <span v-if="m.last_error" class="runtime-error" :title="m.last_error">!</span>
-                </td>
-                <td>
-                  <template v-if="m.total_steps > 0">{{ m.current_step }}/{{ m.total_steps }}</template>
-                  <template v-else>—</template>
-                </td>
-                <td><code class="runtime-session-id">{{ m.session_id || '—' }}</code></td>
-              </tr>
-            </tbody>
-          </table>
-        </template>
-        <p v-else-if="!testGroupRuntimeLoading" class="resource-empty">暂无运行数据</p>
-      </div>
-      <template #footer>
-        <el-button @click="closeTestGroupRuntime()">关闭</el-button>
-        <el-button
-          v-if="testGroupRuntimeGroup?.status === 'running'"
-          type="danger"
-          :loading="testGroupStoppingId === testGroupRuntimeGroup?.id"
-          @click="testGroupRuntimeGroup && handleStopTestGroup(testGroupRuntimeGroup)"
+        </el-tab-pane>
+        <el-tab-pane
+          v-if="testGroupDetailGroup?.status === 'running'"
+          label="运行状态"
+          name="runtime"
         >
-          中断测试
+          <div v-loading="testGroupRuntimeLoading && !testGroupRuntimeData" class="test-group-runtime-body">
+            <template v-if="testGroupRuntimeData">
+              <div class="test-group-runtime-summary">
+                <span v-if="testGroupRuntimeData.started_at">开始于 {{ testGroupRuntimeData.started_at }}</span>
+                <span v-if="testGroupRuntimeData.current_scenario_title">
+                  · 当前场景：{{ testGroupRuntimeData.current_scenario_title }}
+                </span>
+                <span v-if="testGroupRuntimeData.bound_scenario_count > 1">
+                  · 第 {{ testGroupRuntimeData.scenario_round_index + 1 }}/{{ testGroupRuntimeData.bound_scenario_count }} 局
+                </span>
+                <span
+                  v-if="testGroupRuntimeData.group.status !== 'running'"
+                  class="test-group-runtime-ended"
+                >
+                  · 已结束（{{ testGroupStatusLabel(testGroupRuntimeData.group.status) }}）
+                </span>
+              </div>
+              <p v-if="testGroupStopHint(testGroupRuntimeData.group)" class="test-group-stop-hint">
+                {{ testGroupStopHint(testGroupRuntimeData.group) }}
+              </p>
+              <table class="test-group-runtime-table">
+                <thead>
+                  <tr>
+                    <th>角色</th>
+                    <th>机器人</th>
+                    <th>Worker</th>
+                    <th>会话阶段</th>
+                    <th>进度</th>
+                    <th>会话 ID</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="m in testGroupRuntimeData.members" :key="m.role_id">
+                    <td><code>{{ m.role_id }}</code></td>
+                    <td>{{ m.device_name || m.device_id }}</td>
+                    <td>
+                      <span :class="['runtime-worker', m.worker_status]">{{ workerStatusLabel(m.worker_status) }}</span>
+                      <span v-if="m.worker_pid" class="runtime-pid">pid {{ m.worker_pid }}</span>
+                    </td>
+                    <td>
+                      <span :class="['runtime-phase', m.session_phase]">{{ sessionPhaseLabel(m.session_phase) }}</span>
+                      <span v-if="m.last_error" class="runtime-error" :title="m.last_error">!</span>
+                    </td>
+                    <td>
+                      <template v-if="m.total_steps > 0">{{ m.current_step }}/{{ m.total_steps }}</template>
+                      <template v-else>—</template>
+                    </td>
+                    <td><code class="runtime-session-id">{{ m.session_id || '—' }}</code></td>
+                  </tr>
+                </tbody>
+              </table>
+            </template>
+            <p v-else-if="!testGroupRuntimeLoading" class="resource-empty">暂无运行数据</p>
+          </div>
+        </el-tab-pane>
+      </el-tabs>
+      <template #footer>
+        <el-button @click="closeTestGroupDetail()">关闭</el-button>
+        <el-button
+          v-if="testGroupDetailTab === 'plan'"
+          :loading="testGroupDetailPlanLoading"
+          @click="loadTestGroupDetailPlan()"
+        >
+          刷新计划
         </el-button>
         <el-button
-          v-if="testGroupRuntimeGroup?.status === 'running'"
+          v-if="testGroupDetailGroup?.status === 'running' && testGroupDetailTab === 'runtime'"
           @click="loadTestGroupRuntime()"
         >
           刷新
+        </el-button>
+        <el-button
+          v-if="testGroupDetailGroup?.status === 'running'"
+          type="danger"
+          :loading="testGroupStoppingId === testGroupDetailGroup?.id"
+          @click="testGroupDetailGroup && handleStopTestGroup(testGroupDetailGroup)"
+        >
+          中断测试
         </el-button>
       </template>
     </el-dialog>
@@ -4416,6 +5116,26 @@ async function handleMockRobotRun() {
             <label>测试组名称</label>
             <el-input v-model="testGroupSettingsName" placeholder="测试组名称" />
           </div>
+        </section>
+
+        <section class="test-group-settings-section">
+          <h4 class="test-group-settings-section-title">组牌与轮次</h4>
+          <el-alert type="info" :closable="false" show-icon title="组牌规则" class="test-group-settings-rules">
+            <pre class="test-group-make-deal-rules-text">{{ TEST_GROUP_MAKE_DEAL_RULES }}</pre>
+          </el-alert>
+          <div class="test-group-settings-field test-group-settings-field--rounds">
+            <label>测试轮数</label>
+            <el-input-number
+              v-model="testGroupSettingsRoom.rounds_per_scenario"
+              :min="1"
+              :max="99"
+              :step="1"
+              controls-position="right"
+            />
+          </div>
+          <p class="test-group-settings-hint">
+            默认 1 轮。多轮时先跑完全部场景再进入下一轮；同一场景内可翻页查看各次组牌的剧本与结果。
+          </p>
         </section>
 
         <section class="test-group-settings-section">
@@ -6557,12 +7277,827 @@ async function handleMockRobotRun() {
   border-color: #a5b4fc;
 }
 
-.test-group-row--running .test-group-row-head.is-clickable {
+.test-group-row-head.is-clickable {
   cursor: pointer;
 }
 
-.test-group-row--running .test-group-row-head.is-clickable:hover strong {
+.test-group-row-head.is-clickable:hover strong {
   color: #2563eb;
+}
+
+.test-group-plan-body {
+  min-height: 320px;
+}
+
+.test-group-plan-layout {
+  display: grid;
+  grid-template-columns: 240px 1fr;
+  gap: 16px;
+  align-items: start;
+}
+
+.test-group-plan-top-bar {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.test-group-make-deal-rules-text {
+  margin: 0;
+  white-space: pre-wrap;
+  font-size: 12px;
+  line-height: 1.55;
+  font-family: inherit;
+  color: #475569;
+}
+
+.test-group-plan-page-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.test-group-plan-page-label {
+  font-size: 12px;
+  color: #475569;
+}
+
+.test-group-round-page-hint {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.test-group-scenario-round-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.test-group-page-pending {
+  color: #94a3b8;
+}
+
+.test-group-page-planned {
+  color: #7c3aed;
+}
+
+.test-group-deal-banker--muted {
+  font-weight: 500;
+  color: #64748b;
+}
+
+.card-chip--planned {
+  border-style: dashed;
+  border-color: #c4b5fd;
+  background: #faf5ff;
+}
+
+.test-group-page-done {
+  color: #16a34a;
+}
+
+.test-group-page-running {
+  color: #2563eb;
+}
+
+.test-group-settings-rules {
+  margin-bottom: 12px;
+}
+
+.test-group-settings-field--rounds {
+  margin-top: 12px;
+}
+
+.test-group-deal-rules-fold {
+  margin: 0 0 10px;
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+  font-size: 12px;
+}
+
+.test-group-deal-rules-fold summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: #475569;
+  user-select: none;
+}
+
+.test-group-deal-rules-fold[open] summary {
+  margin-bottom: 8px;
+}
+
+.test-group-plan-aside-title,
+.test-group-plan-section-title {
+  margin: 0 0 10px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.test-group-plan-round-hint {
+  margin: 0 0 8px;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.test-group-plan-scenario-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.test-group-plan-scenario-item {
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.test-group-plan-scenario-item:hover {
+  border-color: #c7d2fe;
+  background: #f8fafc;
+}
+
+.test-group-plan-scenario-item.active {
+  border-color: #818cf8;
+  background: #eef2ff;
+}
+
+.test-group-plan-scenario-item.current {
+  border-left: 3px solid #4f46e5;
+}
+
+.test-group-plan-scenario-item.completed {
+  opacity: 0.75;
+}
+
+.test-group-plan-scenario-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.test-group-plan-scenario-idx {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.test-group-plan-scenario-item.active .test-group-plan-scenario-idx {
+  background: #4f46e5;
+  color: #fff;
+}
+
+.test-group-plan-scenario-case {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.test-group-plan-scenario-summary {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: #94a3b8;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.test-group-plan-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.test-group-plan-tag.current {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.test-group-plan-tag.done {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.test-group-plan-main {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.test-group-plan-card-type {
+  padding: 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.test-group-plan-card-dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.test-group-plan-card-dl dt {
+  color: #64748b;
+}
+
+.test-group-plan-card-dl dd {
+  margin: 0;
+  color: #1e293b;
+}
+
+.test-group-plan-verify {
+  margin: 10px 0 0;
+  padding-left: 18px;
+  font-size: 11px;
+  color: #475569;
+  line-height: 1.45;
+}
+
+.test-group-plan-script {
+  min-width: 0;
+}
+
+.test-group-plan-card-type--compact {
+  padding: 10px 12px;
+}
+
+.test-group-deal-bar {
+  padding: 12px;
+  border: 1px solid #dbeafe;
+  border-radius: 8px;
+  background: linear-gradient(180deg, #f8fbff 0%, #f1f5f9 100%);
+}
+
+.test-group-deal-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.test-group-deal-bar-head .test-group-plan-section-title {
+  margin: 0;
+}
+
+.test-group-deal-banker {
+  font-size: 12px;
+  color: #1d4ed8;
+}
+
+.test-group-deal-hands-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.test-group-role-panel {
+  margin: 0;
+  min-height: 88px;
+}
+
+.test-group-role-panel.is-landlord {
+  border-color: #fbbf24;
+  background: linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%);
+}
+
+.test-group-bottom-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #fff7ed;
+  border: 1px dashed #fdba74;
+}
+
+.test-group-bottom-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: #c2410c;
+  padding-top: 4px;
+}
+
+.card-chip {
+  min-width: 34px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 1.2;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.card-chip--red {
+  color: #dc2626 !important;
+  border-color: #fecaca !important;
+  background: #fff1f2 !important;
+}
+
+.card-chip--black {
+  color: #1e293b !important;
+  border-color: #cbd5e1 !important;
+  background: #f8fafc !important;
+}
+
+.card-chip--bottom {
+  border-style: dashed;
+  border-color: #f59e0b !important;
+  background: #fffbeb !important;
+}
+
+.card-chip--play {
+  min-width: 42px;
+  padding: 6px 10px;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.test-group-script-layout {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  min-width: 0;
+}
+
+.test-group-device-id {
+  font-size: 10px;
+  font-weight: 400;
+  color: #64748b;
+  background: #f1f5f9;
+  padding: 1px 5px;
+  border-radius: 4px;
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.test-group-result-head {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: #334155;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.test-group-result-head code {
+  font-size: 11px;
+  color: #0369a1;
+}
+
+.test-group-screenshot-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 10px;
+}
+
+.test-group-screenshot-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.test-group-screenshot-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.test-group-screenshot-img {
+  width: 100%;
+  max-height: 200px;
+  object-fit: contain;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.test-group-screenshot-placeholder {
+  height: 120px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  color: #94a3b8;
+  border: 1px dashed #cbd5e1;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.test-group-result-compare-bar {
+  margin: 0 10px 8px;
+  padding: 4px 8px;
+  font-size: 11px;
+  color: #059669;
+  background: #ecfdf5;
+  border-radius: 4px;
+}
+
+.test-group-result-json-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid #f1f5f9;
+}
+
+.test-group-result-json-title {
+  padding: 6px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.test-group-result-json {
+  margin: 0;
+  padding: 8px 10px 10px;
+  font-size: 10px;
+  line-height: 1.45;
+  max-height: 220px;
+  overflow: auto;
+  background: #0f172a;
+  color: #e2e8f0;
+  flex: 1;
+}
+
+.test-group-script-col--result {
+  max-height: 480px;
+  display: flex;
+  flex-direction: column;
+}
+
+.test-group-compare-body {
+  flex-shrink: 0;
+}
+
+.test-group-compare-pending {
+  padding: 12px 10px;
+  margin: 0;
+}
+
+.test-group-play-drawer {
+  margin-top: auto;
+  border-top: 2px solid #e2e8f0;
+  background: linear-gradient(180deg, #f8fafc 0%, #fff 100%);
+  flex-shrink: 0;
+}
+
+.test-group-play-drawer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.test-group-play-drawer-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.test-group-play-drawer-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.test-group-play-drawer-tag.done {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.test-group-play-drawer-tag.current {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.test-group-play-drawer-tag.planned {
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.test-group-play-drawer-body {
+  padding: 10px;
+  min-height: 72px;
+}
+
+.test-group-play-drawer-chips {
+  justify-content: center;
+}
+
+.test-group-play-drawer-meta {
+  margin: 8px 0 0;
+  text-align: center;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.test-group-play-drawer-pass {
+  margin: 0;
+  text-align: center;
+  font-size: 14px;
+  font-weight: 600;
+  color: #475569;
+  padding: 12px 0;
+}
+
+.test-group-script-col--result .resource-empty,
+.test-group-script-col--result .test-group-step-preview-hint {
+  padding: 24px 10px;
+  text-align: center;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.test-group-script-legend {
+  display: flex;
+  gap: 10px;
+  margin: 0 0 6px;
+  padding: 0 10px;
+  font-size: 10px;
+}
+
+.test-group-script-legend .legend-planned::before,
+.test-group-script-legend .legend-extension::before {
+  content: '';
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-right: 4px;
+  border-radius: 2px;
+  vertical-align: -1px;
+}
+
+.test-group-script-legend .legend-planned::before {
+  background: #dbeafe;
+  border: 1px solid #93c5fd;
+}
+
+.test-group-script-legend .legend-extension::before {
+  background: #fae8ff;
+  border: 1px solid #e9d5ff;
+}
+
+.test-group-script-item--planned {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+}
+
+.test-group-script-item--extension {
+  background: #faf5ff;
+  border-color: #e9d5ff;
+}
+
+.test-group-script-item {
+  cursor: pointer;
+}
+
+.test-group-script-item.active {
+  border-color: #6366f1;
+  box-shadow: inset 0 0 0 1px #6366f1;
+}
+
+.test-group-step-preview {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  max-height: 420px;
+  min-width: 0;
+}
+
+.test-group-step-preview .test-group-script-col-title {
+  flex-shrink: 0;
+}
+
+.test-group-step-preview-meta {
+  margin: 0;
+  padding: 0 10px 8px;
+  font-size: 12px;
+  color: #334155;
+  font-weight: 600;
+}
+
+.test-group-step-preview-type {
+  margin: 0;
+  padding: 0 10px 8px;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.test-group-step-preview-cards {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 10px 10px;
+  justify-content: center;
+}
+
+.test-group-step-preview-note {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 11px;
+  color: #475569;
+  line-height: 1.45;
+  border-top: 1px solid #f1f5f9;
+}
+
+.test-group-step-preview-hint {
+  margin: 0;
+  padding: 16px 10px;
+  font-size: 11px;
+  color: #94a3b8;
+  text-align: center;
+}
+
+.test-group-script-columns {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+.test-group-deal-role {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  margin-bottom: 6px;
+}
+
+.test-group-landlord-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #fef3c7;
+  color: #b45309;
+  font-weight: 500;
+}
+
+.test-group-hand-count {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 400;
+  color: #94a3b8;
+}
+
+.test-group-current-step-hint {
+  margin: 0;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: #1d4ed8;
+  background: #eff6ff;
+  border-radius: 6px;
+  border: 1px solid #bfdbfe;
+}
+
+.test-group-script-col {
+  min-width: 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #fff;
+  display: flex;
+  flex-direction: column;
+  max-height: 420px;
+}
+
+.test-group-script-col-title {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  border-bottom: 1px solid #f1f5f9;
+  background: #f8fafc;
+  border-radius: 8px 8px 0 0;
+}
+
+.test-group-script-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.test-group-script-item {
+  padding: 6px 8px;
+  margin-bottom: 4px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font-size: 11px;
+  cursor: default;
+}
+
+.test-group-script-item.current {
+  border-color: #60a5fa;
+  background: #eff6ff;
+  box-shadow: inset 3px 0 0 #2563eb;
+}
+
+.test-group-script-item.active {
+  border-color: #c7d2fe;
+  background: #eef2ff;
+}
+
+.test-group-script-item.status-done {
+  opacity: 0.92;
+}
+
+.test-group-script-item.status-pending {
+  opacity: 0.65;
+}
+
+.test-group-script-step {
+  display: inline-block;
+  min-width: 28px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+.test-group-script-tag {
+  display: inline-block;
+  margin: 0 4px;
+  padding: 0 4px;
+  font-size: 10px;
+  border-radius: 3px;
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.test-group-script-tag.current {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+.test-group-script-tag.done {
+  background: #dcfce7;
+  color: #15803d;
+}
+
+.test-group-script-tag.pending {
+  background: #f1f5f9;
+  color: #94a3b8;
+}
+
+.test-group-script-label {
+  color: #1e293b;
+}
+
+.test-group-script-cards {
+  margin: 4px 0 0;
+  color: #475569;
+  line-height: 1.35;
+}
+
+.test-group-result-compare {
+  margin: 2px 0 0;
+  color: #059669;
+  font-size: 10px;
 }
 
 .test-group-view-btn,

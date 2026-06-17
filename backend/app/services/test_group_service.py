@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.business.make_deal_service import build_play_script_preview_from_scenario
+from app.core.automation_enums import make_deal_id_to_card_enum
 from app.core.config import settings
 from app.models import ClientDeviceModel, TestCaseModel, TestGroupMemberModel, TestGroupModel, TestScenarioModel
+from app.schemas.deck_config import deck_config_from_app
+from app.services.app_id_service import AppIdService
+from app.services.card_type_played_service import CardTypePlayedService
 from app.services.device_service import DeviceService
 
 
@@ -39,6 +44,54 @@ def _bound_scenario_entries(group: TestGroupModel) -> list[dict]:
     return []
 
 
+MAKE_DEAL_RULES_TEXT = (
+    "组牌规则：\n"
+    "1. 按场景 card_type_plan 从牌库选取目标牌型，嵌入各角色 Chair 手牌；\n"
+    "2. 非必要牌位随机补满至 17 张，底牌 Bottom 单独生成 3 张；\n"
+    "3. 地主（Banker）手牌 = Chair 手牌 + 底牌，出牌剧本续出按合并后手牌计算；\n"
+    "4. 出牌剧本 = 场景规划步 + 牌权角色按牌库策略续出至手牌打完；\n"
+    "5. 每轮依次跑完所有绑定场景后再进入下一轮并重新造牌；同一场景各轮组牌结果按轮次页分别记录。"
+)
+
+
+def _rounds_per_scenario(settings: dict[str, Any]) -> int:
+    try:
+        return max(1, min(99, int(settings.get("rounds_per_scenario") or 1)))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _scenario_round_page_no(deal_round_index: int) -> int:
+    """同一场景内的页码（第几次组牌/出牌剧本，从 1 起）。"""
+    return int(deal_round_index) + 1
+
+
+def _pending_step_results(full_seq: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "step": int(step.get("step") or 0),
+            "actor": str(step.get("actor") or ""),
+            "action": str(step.get("action") or step.get("command") or ""),
+            "command": str(step.get("action") or step.get("command") or ""),
+            "cards": [str(c) for c in (step.get("cards") or [])],
+            "card_type": str(step.get("card_type") or ""),
+            "minor_size": step.get("minor_size"),
+            "source": str(step.get("source") or ""),
+            "purpose": str(step.get("purpose") or step.get("note") or ""),
+            "status": "pending",
+            "compare_result": "",
+            "device_id": "",
+            "before_snapshot": {},
+            "after_snapshot": {},
+            "before_screenshot_url": "",
+            "after_screenshot_url": "",
+            "result": {},
+        }
+        for step in full_seq
+        if isinstance(step, dict)
+    ]
+
+
 def _normalize_group_settings(raw: dict | None) -> dict:
     data = raw if isinstance(raw, dict) else {}
     return {
@@ -55,6 +108,12 @@ def _normalize_group_settings(raw: dict | None) -> dict:
         "last_completed_scenario_id": str(data.get("last_completed_scenario_id") or ""),
         "mock_session_id": str(data.get("mock_session_id") or ""),
         "make_deal_done": bool(data.get("make_deal_done")),
+        "rounds_per_scenario": max(1, min(99, int(data.get("rounds_per_scenario") or 1))),
+        "deal_round_index": max(0, int(data.get("deal_round_index") or 0)),
+        "run_records": data.get("run_records") if isinstance(data.get("run_records"), list) else [],
+        "active_round_deal": data.get("active_round_deal")
+        if isinstance(data.get("active_round_deal"), dict)
+        else None,
     }
 
 
@@ -333,7 +392,7 @@ class TestGroupService:
         group: TestGroupModel,
         current_scenario_id: str,
     ) -> Optional[tuple[str, str]]:
-        """当前场景完成后，返回 (下一场景 ID, 标题)；无下一场则标记测试组 completed。"""
+        """当前场景完成后返回下一场景；本轮场景跑完后进入下一轮（重新造牌）或结束测试。"""
         entries = _bound_scenario_entries(group)
         ids = [str(e.get("test_scenario_id") or "").strip() for e in entries]
         if not ids:
@@ -343,23 +402,197 @@ class TestGroupService:
             cur_idx = ids.index(cur)
         except ValueError:
             return None
+
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        rounds_per = _rounds_per_scenario(cfg)
+        deal_round_idx = int(cfg.get("deal_round_index") or 0)
+        scenario_count = len(ids)
+
         next_idx = cur_idx + 1
-        if next_idx >= len(ids):
-            group.status = "completed"
+        if next_idx < len(ids):
+            nxt = entries[next_idx]
+            cfg["scenario_round_index"] = next_idx
+            cfg["last_completed_scenario_id"] = cur
+            group.settings = cfg
             group.updated_at = _utcnow()
             await self.db.commit()
             await self.db.refresh(group)
-            return None
-        nxt = entries[next_idx]
-        settings = dict(group.settings if isinstance(group.settings, dict) else {})
-        settings["scenario_round_index"] = next_idx
-        settings["last_completed_scenario_id"] = cur
-        group.settings = settings
+            title = str(nxt.get("title") or nxt.get("test_case_title") or "")
+            return str(nxt.get("test_scenario_id") or "").strip(), title
+
+        if deal_round_idx + 1 < rounds_per:
+            nxt = entries[0]
+            cfg["scenario_round_index"] = 0
+            cfg["deal_round_index"] = deal_round_idx + 1
+            cfg["last_completed_scenario_id"] = cur
+            group.settings = cfg
+            group.updated_at = _utcnow()
+            await self.db.commit()
+            await self.db.refresh(group)
+            title = str(nxt.get("title") or nxt.get("test_case_title") or "")
+            return str(nxt.get("test_scenario_id") or "").strip(), title
+
+        group.status = "completed"
+        group.completed_at = _utcnow()
         group.updated_at = _utcnow()
+        cfg["last_completed_scenario_id"] = cur
+        group.settings = cfg
         await self.db.commit()
         await self.db.refresh(group)
-        title = str(nxt.get("title") or nxt.get("test_case_title") or "")
-        return str(nxt.get("test_scenario_id") or "").strip(), title
+        return None
+
+    def _deal_snapshot_from_preview(
+        self,
+        preview: dict[str, Any],
+        *,
+        scenario_index: int,
+        deal_round_index: int,
+        scenario_id: str,
+        role_count: int,
+    ) -> dict[str, Any]:
+        from app.business.card_library_deal import chair_enums_from_deal_payload
+
+        script = preview.get("play_script") if isinstance(preview.get("play_script"), dict) else {}
+        full_seq = list(script.get("full_play_sequence") or [])
+        payload = preview.get("payload") if isinstance(preview.get("payload"), dict) else {}
+        init_hands: dict[str, list[str]] = {}
+        for role in range(role_count):
+            key = str(role)
+            init_hands[key] = chair_enums_from_deal_payload(payload, key)
+        banker_raw = payload.get("Banker")
+        try:
+            banker_int = int(banker_raw) if banker_raw is not None else None
+        except (TypeError, ValueError):
+            banker_int = None
+        bottom_cards = self._bottom_cards_from_payload(payload)
+        page_no = _scenario_round_page_no(deal_round_index)
+        return {
+            "page_no": page_no,
+            "scenario_index": scenario_index,
+            "scenario_id": scenario_id,
+            "deal_round_index": deal_round_index,
+            "deal_round_no": deal_round_index + 1,
+            "banker": banker_int,
+            "init_hands": init_hands,
+            "bottom_cards": bottom_cards,
+            "full_play_sequence": full_seq,
+            "current_step": 0,
+            "step_results": _pending_step_results(full_seq),
+            "status": "running",
+        }
+
+    async def capture_active_round_deal(
+        self,
+        group_id: str,
+        scenario_id: str,
+        *,
+        payload: dict[str, Any],
+        fill_meta: dict[str, Any],
+        scenario_json: dict[str, Any],
+        role_count: int,
+        played_item_ids: set[tuple[str, int]] | None = None,
+    ) -> None:
+        """造牌成功后，将本轮牌组与剧本写入 settings.active_round_deal。"""
+        from app.business.make_deal_service import build_play_script_preview_from_payload
+
+        group = await self.get_by_id(group_id)
+        if not group:
+            return
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        scenario_idx = int(cfg.get("scenario_round_index") or 0)
+        deal_round_idx = int(cfg.get("deal_round_index") or 0)
+        preview = build_play_script_preview_from_payload(
+            scenario_json,
+            payload,
+            fill_meta,
+            role_count=role_count,
+            played_item_ids=played_item_ids or set(),
+        )
+        snapshot = self._deal_snapshot_from_preview(
+            preview,
+            scenario_index=scenario_idx,
+            deal_round_index=deal_round_idx,
+            scenario_id=scenario_id.strip(),
+            role_count=role_count,
+        )
+        cfg["active_round_deal"] = snapshot
+        group.settings = cfg
+        group.updated_at = _utcnow()
+        await self.db.commit()
+
+    async def archive_current_round(
+        self,
+        group_id: str,
+        *,
+        scenario_id: str,
+        full_seq: list[dict[str, Any]] | None = None,
+        step_results: list[dict[str, Any]] | None = None,
+        current_step: int = 0,
+        status: str = "completed",
+    ) -> None:
+        """将当前轮次测试结果写入 run_records。"""
+        group = await self.get_by_id(group_id)
+        if not group:
+            return
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        scenario_idx = int(cfg.get("scenario_round_index") or 0)
+        deal_round_idx = int(cfg.get("deal_round_index") or 0)
+        rounds_per = _rounds_per_scenario(cfg)
+        active = cfg.get("active_round_deal") if isinstance(cfg.get("active_round_deal"), dict) else {}
+        page_no = _scenario_round_page_no(deal_round_idx)
+
+        record = {
+            "page_no": page_no,
+            "scenario_index": scenario_idx,
+            "scenario_id": scenario_id.strip(),
+            "deal_round_index": deal_round_idx,
+            "deal_round_no": deal_round_idx + 1,
+            "rounds_per_scenario": rounds_per,
+            "status": status,
+            "archived_at": _fmt_dt(_utcnow()),
+            "banker": active.get("banker"),
+            "init_hands": active.get("init_hands") if isinstance(active.get("init_hands"), dict) else {},
+            "bottom_cards": list(active.get("bottom_cards") or []),
+            "full_play_sequence": list(full_seq or active.get("full_play_sequence") or []),
+            "step_results": list(step_results or active.get("step_results") or []),
+            "current_step": int(current_step or 0),
+        }
+        run_records = [
+            r
+            for r in (cfg.get("run_records") or [])
+            if isinstance(r, dict)
+            and not (
+                int(r.get("scenario_index") or -1) == scenario_idx
+                and int(r.get("deal_round_index") or -1) == deal_round_idx
+            )
+        ]
+        run_records.append(record)
+        run_records.sort(
+            key=lambda r: (
+                int(r.get("scenario_index") or 0),
+                int(r.get("deal_round_index") or 0),
+            )
+        )
+        cfg["run_records"] = run_records
+        cfg.pop("active_round_deal", None)
+        group.settings = cfg
+        group.updated_at = _utcnow()
+        await self.db.commit()
+
+    async def reset_test_run_state(self, group_id: str) -> None:
+        """开始新一轮测试前重置轮次与结果记录。"""
+        group = await self.get_by_id(group_id)
+        if not group:
+            return
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        cfg["scenario_round_index"] = 0
+        cfg["deal_round_index"] = 0
+        cfg["run_records"] = []
+        cfg.pop("active_round_deal", None)
+        cfg.pop("last_completed_scenario_id", None)
+        group.settings = cfg
+        group.updated_at = _utcnow()
+        await self.db.commit()
 
     async def start_test(self, group_id: str) -> Optional[TestGroupModel]:
         group = await self.get_by_id(group_id)
@@ -435,7 +668,7 @@ class TestGroupService:
 
         if room is not None:
             current = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
-            for key in ("room_id", "game_device_id", "razz_value", "banker", "room_name"):
+            for key in ("room_id", "game_device_id", "razz_value", "banker", "room_name", "rounds_per_scenario"):
                 if key in room:
                     current[key] = room[key]
             if current.get("room_id") is None:
@@ -526,3 +759,398 @@ class TestGroupService:
     @staticmethod
     def fmt_dt(dt: datetime | None) -> str:
         return _fmt_dt(dt)
+
+    @staticmethod
+    def _bottom_cards_from_payload(payload: dict[str, Any]) -> list[str]:
+        pipe = str(payload.get("Bottom") or "")
+        cards: list[str] = []
+        for part in pipe.split("|"):
+            part = part.strip()
+            if part.isdigit():
+                cards.append(make_deal_id_to_card_enum(int(part)))
+        return cards
+
+    @staticmethod
+    def _planned_hands_from_scenario_json(
+        sj: dict[str, Any],
+        role_count: int = 3,
+    ) -> dict[str, list[str]]:
+        """场景 JSON 中的规划必要牌（backend init_hands / table_state.hands）。"""
+        backend = sj.get("backend_payload") if isinstance(sj.get("backend_payload"), dict) else {}
+        table_state = sj.get("table_state") if isinstance(sj.get("table_state"), dict) else {}
+        raw = backend.get("init_hands") or table_state.get("hands") or {}
+        if not isinstance(raw, dict):
+            raw = {}
+
+        hands: dict[str, list[str]] = {}
+        rc = max(2, min(9, int(role_count or 3)))
+        for role in range(rc):
+            key = str(role)
+            cards = raw.get(key) or raw.get(f"Chair{key}") or raw.get(role) or []
+            if isinstance(cards, list):
+                hands[key] = [str(c) for c in cards if c is not None and str(c).strip()]
+        for k, v in raw.items():
+            ks = str(k)
+            if ks in hands or not isinstance(v, list):
+                continue
+            hands[ks] = [str(c) for c in v if c is not None and str(c).strip()]
+        return hands
+
+    @staticmethod
+    def _planned_play_sequence_from_scenario(sj: dict[str, Any]) -> list[dict[str, Any]]:
+        """场景规划出牌步骤（不含牌库续出）。"""
+        import copy
+
+        raw = sj.get("play_sequence")
+        if not isinstance(raw, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for i, step in enumerate(raw):
+            if not isinstance(step, dict):
+                continue
+            row = copy.deepcopy(step)
+            row.setdefault("step", i + 1)
+            row.setdefault("source", "scenario")
+            out.append(row)
+        return out
+
+    @staticmethod
+    def _apply_planned_scenario_page(
+        planned_hands: dict[str, list[str]],
+        planned_play_seq: list[dict[str, Any]],
+        *,
+        banker: int | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "init_hands": dict(planned_hands),
+            "bottom_cards": [],
+            "full_play_sequence": list(planned_play_seq),
+            "step_results": _pending_step_results(planned_play_seq),
+            "current_step": 0,
+            "banker": banker,
+            "status": "planned",
+        }
+
+    async def _build_scenario_deal_preview(
+        self,
+        group: TestGroupModel,
+        scenario: TestScenarioModel,
+        sj: dict[str, Any],
+    ) -> tuple[list[dict[str, Any]], dict[str, list[str]], int | None, list[str]]:
+        """生成完整出牌序列与造牌后各角色手牌。"""
+        group_settings = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        app = await AppIdService(self.db).get_by_id(scenario.app_id)
+        if app:
+            deck_cfg = deck_config_from_app(app)
+            role_count = int(app.role_count or 3)
+        else:
+            from app.schemas.deck_config import AppDeckConfig
+
+            deck_cfg = AppDeckConfig()
+            role_count = 3
+
+        played = await CardTypePlayedService(self.db).get_played_set(scenario.app_id)
+        razz_value = group_settings.get("razz_value")
+        if razz_value is None:
+            razz_value = settings.make_deal_razz_value
+        banker = group_settings.get("banker")
+        if banker is None:
+            banker = settings.make_deal_banker
+        room_id = group_settings.get("room_id")
+        if room_id is None:
+            room_id = settings.make_deal_room_id
+
+        try:
+            preview = build_play_script_preview_from_scenario(
+                sj,
+                app_id=scenario.app_id,
+                played_item_ids=played,
+                razz_value=int(razz_value),
+                banker=int(banker),
+                room_id=int(room_id),
+                deck_config=deck_cfg,
+                role_count=role_count,
+            )
+        except Exception:
+            return list(sj.get("play_sequence") or []), {}, banker, []
+
+        script = preview.get("play_script") if isinstance(preview.get("play_script"), dict) else {}
+        full_seq = list(script.get("full_play_sequence") or [])
+        payload = preview.get("payload") if isinstance(preview.get("payload"), dict) else {}
+
+        from app.business.card_library_deal import chair_enums_from_deal_payload
+
+        init_hands: dict[str, list[str]] = {}
+        for role in range(role_count):
+            key = str(role)
+            init_hands[key] = chair_enums_from_deal_payload(payload, key)
+
+        resolved_banker = payload.get("Banker", banker)
+        try:
+            banker_int = int(resolved_banker) if resolved_banker is not None else None
+        except (TypeError, ValueError):
+            banker_int = int(banker) if banker is not None else None
+
+        bottom_cards = self._bottom_cards_from_payload(payload)
+        return full_seq, init_hands, banker_int, bottom_cards
+
+    async def get_test_plan(self, group_id: str) -> Optional[dict]:
+        """返回测试组绑定的场景列表及每场景的牌型计划、出牌剧本（含多轮分页）。"""
+        group = await self.get_by_id(group_id)
+        if not group:
+            return None
+
+        entries = _bound_scenario_entries(group)
+        group_settings = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        round_idx = int(group_settings.get("scenario_round_index") or 0)
+        deal_round_idx = int(group_settings.get("deal_round_index") or 0)
+        rounds_per = _rounds_per_scenario(group_settings)
+        run_records = [
+            r for r in (group_settings.get("run_records") or []) if isinstance(r, dict)
+        ]
+        active_deal = (
+            group_settings.get("active_round_deal")
+            if isinstance(group_settings.get("active_round_deal"), dict)
+            else None
+        )
+        is_running = (group.status or "") == "running"
+        current_deal_round_no = deal_round_idx + 1 if is_running else 0
+
+        scenarios_out: list[dict] = []
+        role_devices: dict[str, dict] = {}
+        for member in sorted(list(group.members or []), key=lambda m: m.role_id):
+            did = str(member.device_id or "")
+            dev = await DeviceService(self.db).get_by_device_id(did) if did else None
+            role_devices[str(member.role_id)] = {
+                "device_id": did,
+                "device_name": (dev.device_name if dev else "") or did,
+            }
+
+        for i, entry in enumerate(entries):
+            sid = str(entry.get("test_scenario_id") or "").strip()
+            if not sid:
+                continue
+
+            scenario = await self.db.get(TestScenarioModel, sid)
+            sj: dict = {}
+            if scenario and isinstance(scenario.scenario_json, dict):
+                sj = scenario.scenario_json
+
+            raw_ctp = sj.get("card_type_plan")
+            ctp = raw_ctp if isinstance(raw_ctp, dict) else {}
+            verify_raw = sj.get("verify_points")
+            verify_points: list[str] = []
+            if isinstance(verify_raw, list):
+                verify_points = [str(v) for v in verify_raw if v is not None and str(v).strip()]
+
+            play_seq = sj.get("play_sequence")
+            robot_scr = sj.get("robot_script")
+
+            role_count = int(group.role_count or 3)
+            if scenario and scenario.app_id:
+                app = await AppIdService(self.db).get_by_id(scenario.app_id)
+                if app:
+                    role_count = int(app.role_count or role_count)
+
+            planned_hands = self._planned_hands_from_scenario_json(sj, role_count)
+            planned_play_seq = self._planned_play_sequence_from_scenario(sj)
+            planned_banker = group_settings.get("banker")
+
+            preview_full_seq: list[dict] = []
+            preview_init_hands: dict[str, list[str]] = {}
+            preview_banker: int | None = planned_banker
+            preview_bottom: list[str] = []
+            is_current_scenario = is_running and i == round_idx
+            if scenario and is_current_scenario:
+                preview_full_seq, preview_init_hands, preview_banker, preview_bottom = (
+                    await self._build_scenario_deal_preview(group, scenario, sj)
+                )
+
+            round_pages: list[dict] = []
+            scenario_current_step = 0
+            scenario_step_results: list[dict] = []
+            scenario_full_seq: list[dict] = []
+            scenario_init_hands: dict[str, list[str]] = {}
+            scenario_bottom: list[str] = []
+            scenario_banker: int | None = preview_banker
+
+            for deal_r in range(rounds_per):
+                page_no = _scenario_round_page_no(deal_r)
+                record = next(
+                    (
+                        r
+                        for r in run_records
+                        if int(r.get("scenario_index") or -1) == i
+                        and int(r.get("deal_round_index") or -1) == deal_r
+                    ),
+                    None,
+                )
+                is_current_round = is_running and i == round_idx and deal_r == deal_round_idx
+                is_round_completed = False
+                if record and str(record.get("status") or "") in ("completed", "failed"):
+                    is_round_completed = True
+                elif (group.status or "") == "completed":
+                    is_round_completed = True
+                elif is_running:
+                    if deal_r < deal_round_idx:
+                        is_round_completed = True
+                    elif deal_r == deal_round_idx and i < round_idx:
+                        is_round_completed = True
+
+                page_full_seq: list[dict] = []
+                page_init_hands: dict[str, list[str]] = {}
+                page_bottom: list[str] = []
+                page_banker: int | None = preview_banker
+                page_step_results: list[dict] = []
+                page_current_step = 0
+                page_status = "pending"
+
+                if record:
+                    page_full_seq = list(record.get("full_play_sequence") or [])
+                    page_init_hands = dict(record.get("init_hands") or {})
+                    page_bottom = list(record.get("bottom_cards") or [])
+                    page_banker = record.get("banker")
+                    page_step_results = list(record.get("step_results") or [])
+                    page_current_step = int(record.get("current_step") or 0)
+                    page_status = str(record.get("status") or "completed")
+                elif is_current_round:
+                    if (
+                        active_deal
+                        and int(active_deal.get("scenario_index") or -1) == i
+                        and int(active_deal.get("deal_round_index") or -1) == deal_r
+                    ):
+                        page_full_seq = list(active_deal.get("full_play_sequence") or [])
+                        page_init_hands = dict(active_deal.get("init_hands") or {})
+                        page_bottom = list(active_deal.get("bottom_cards") or [])
+                        page_banker = active_deal.get("banker")
+                    elif preview_full_seq:
+                        page_full_seq = list(preview_full_seq)
+                        page_init_hands = dict(preview_init_hands)
+                        page_bottom = list(preview_bottom)
+                        page_banker = preview_banker
+
+                    if page_full_seq:
+                        from app.services.robot_session_service import RobotSessionService
+
+                        snap = RobotSessionService.build_play_snapshot(group_id, page_full_seq)
+                        page_current_step = int(snap.get("current_step") or 0)
+                        page_step_results = list(snap.get("step_results") or [])
+                    page_status = "running"
+                else:
+                    planned = self._apply_planned_scenario_page(
+                        planned_hands,
+                        planned_play_seq,
+                        banker=planned_banker,
+                    )
+                    page_init_hands = planned["init_hands"]
+                    page_full_seq = planned["full_play_sequence"]
+                    page_step_results = planned["step_results"]
+                    page_bottom = planned["bottom_cards"]
+                    page_banker = planned["banker"]
+                    page_current_step = planned["current_step"]
+                    page_status = planned["status"]
+
+                round_pages.append(
+                    {
+                        "page_no": page_no,
+                        "deal_round_index": deal_r,
+                        "deal_round_no": deal_r + 1,
+                        "is_current": is_current_round,
+                        "is_completed": is_round_completed,
+                        "status": page_status,
+                        "banker": page_banker,
+                        "init_hands": page_init_hands,
+                        "bottom_cards": page_bottom,
+                        "full_play_sequence": page_full_seq,
+                        "current_step": page_current_step,
+                        "step_results": page_step_results,
+                    }
+                )
+
+                if is_current_round:
+                    scenario_current_step = page_current_step
+                    scenario_step_results = page_step_results
+                    scenario_full_seq = page_full_seq
+                    scenario_init_hands = page_init_hands
+                    scenario_bottom = page_bottom
+                    scenario_banker = page_banker
+
+            if not scenario_full_seq and round_pages:
+                pick = next((p for p in round_pages if p.get("is_current")), round_pages[0])
+                scenario_full_seq = list(pick.get("full_play_sequence") or [])
+                scenario_init_hands = dict(pick.get("init_hands") or {})
+                scenario_bottom = list(pick.get("bottom_cards") or [])
+                scenario_banker = pick.get("banker")
+                scenario_step_results = list(pick.get("step_results") or [])
+                scenario_current_step = int(pick.get("current_step") or 0)
+
+            if not scenario_init_hands and planned_hands:
+                scenario_init_hands = dict(planned_hands)
+            if not scenario_full_seq and planned_play_seq:
+                scenario_full_seq = list(planned_play_seq)
+                scenario_step_results = _pending_step_results(planned_play_seq)
+
+            scenario_completed = is_running and i < round_idx
+            if (group.status or "") == "completed":
+                scenario_completed = True
+
+            case_title = str(entry.get("test_case_title") or "")
+            case_id = str(entry.get("test_case_id") or "")
+            if scenario and not case_id:
+                case_id = scenario.test_case_id or ""
+            if not case_title and case_id:
+                case = await self.db.get(TestCaseModel, case_id)
+                if case:
+                    case_title = case.title or ""
+
+            title = str(entry.get("title") or "") or (scenario.title if scenario else "") or "测试场景"
+            summary = str(entry.get("summary") or "") or (scenario.summary if scenario else "") or str(
+                sj.get("scenario_summary") or ""
+            )
+            status = str(entry.get("status") or "") or (scenario.status if scenario else "") or "ready"
+
+            is_current_scenario = is_running and i == round_idx
+            scenarios_out.append(
+                {
+                    "test_scenario_id": sid,
+                    "test_case_id": case_id,
+                    "title": title,
+                    "test_case_title": case_title,
+                    "summary": summary,
+                    "status": status,
+                    "order_index": i,
+                    "is_current": is_current_scenario,
+                    "is_completed": scenario_completed,
+                    "rounds_per_scenario": rounds_per,
+                    "round_page_count": rounds_per,
+                    "current_round_page": (deal_round_idx + 1) if is_current_scenario else 0,
+                    "round_pages": round_pages,
+                    "card_type_plan": {
+                        "type": str(ctp.get("type") or ""),
+                        "minor_size": int(ctp.get("minor_size") or 0),
+                        "type_value_hint": str(ctp.get("type_value_hint") or ""),
+                    },
+                    "play_sequence": play_seq if isinstance(play_seq, list) else [],
+                    "robot_script": robot_scr if isinstance(robot_scr, list) else [],
+                    "verify_points": verify_points,
+                    "full_play_sequence": scenario_full_seq,
+                    "banker": scenario_banker,
+                    "init_hands": scenario_init_hands,
+                    "bottom_cards": scenario_bottom,
+                    "current_step": scenario_current_step,
+                    "step_results": scenario_step_results,
+                }
+            )
+
+        return {
+            "group_id": group.id,
+            "group_name": group.name or "测试组",
+            "group_status": group.status or "forming",
+            "scenario_round_index": round_idx if is_running else 0,
+            "deal_round_index": deal_round_idx if is_running else 0,
+            "rounds_per_scenario": rounds_per,
+            "current_deal_round_no": current_deal_round_no,
+            "make_deal_rules": MAKE_DEAL_RULES_TEXT,
+            "role_devices": role_devices,
+            "scenarios": scenarios_out,
+        }

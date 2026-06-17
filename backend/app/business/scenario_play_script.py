@@ -16,6 +16,8 @@ from app.business.card_library_deal import (
 
     combo_enums_for_library_item,
 
+    hand_enums_from_deal_payload,
+
     infer_card_type_for_role,
 
     pick_library_item_for_script,
@@ -27,9 +29,6 @@ from app.business.card_library_deal import (
 )
 
 from app.business.card_rank_match import assign_combo_enums_from_hand, assign_library_combo_from_hand
-
-from app.core.automation_enums import make_deal_id_to_card_enum
-
 
 
 RANK_ORDER = ["3", "4", "5", "6", "7", "8", "9", "X", "J", "Q", "K", "A", "2", "BL", "RB"]
@@ -254,17 +253,7 @@ def _resolve_lead_library_item(
 
 def _hand_enums_from_payload(payload: dict[str, Any], role: str) -> list[str]:
 
-    pipe = str(payload.get(f"Chair{role}") or "")
-
-    return [
-
-        make_deal_id_to_card_enum(int(x))
-
-        for x in pipe.split("|")
-
-        if str(x).strip().isdigit()
-
-    ]
+    return hand_enums_from_deal_payload(payload, role)
 
 
 

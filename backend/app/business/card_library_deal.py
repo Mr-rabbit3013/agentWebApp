@@ -65,6 +65,54 @@ def resolve_deal_params(
     cfg.validate_for_roles(rc)
     return DealBuildParams(deck_config=cfg, role_count=rc)
 
+
+def banker_from_deal_payload(payload: dict[str, Any], *, default: int = 1) -> int:
+    raw = payload.get("Banker")
+    if raw is None:
+        return int(default)
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+def bottom_enums_from_deal_payload(payload: dict[str, Any]) -> list[str]:
+    pipe = str(payload.get("Bottom") or "")
+    return [
+        make_deal_id_to_card_enum(int(x))
+        for x in pipe.split("|")
+        if str(x).strip().isdigit()
+    ]
+
+
+def chair_enums_from_deal_payload(payload: dict[str, Any], role: str) -> list[str]:
+    pipe = str(payload.get(f"Chair{role}") or "")
+    return [
+        make_deal_id_to_card_enum(int(x))
+        for x in pipe.split("|")
+        if str(x).strip().isdigit()
+    ]
+
+
+def hand_enums_from_deal_payload(
+    payload: dict[str, Any],
+    role: str,
+    *,
+    merge_bottom_for_banker: bool = True,
+    banker: int | None = None,
+) -> list[str]:
+    """角色有效手牌：地主需合并 Chair 手牌与 Bottom 底牌。"""
+    cards = chair_enums_from_deal_payload(payload, role)
+    if not merge_bottom_for_banker:
+        return cards
+    resolved_banker = banker if banker is not None else banker_from_deal_payload(payload)
+    if str(role) != str(resolved_banker):
+        return cards
+    bottom = bottom_enums_from_deal_payload(payload)
+    if not bottom:
+        return cards
+    return cards + bottom
+
 def _normalize_rank_token(token: str) -> str:
     from app.business.card_rank_match import normalize_rank_token
 

@@ -21,6 +21,10 @@ from app.schemas.test_groups import (
     TestGroupSettingsUpdateRequest,
     TestGroupStartResponse,
     TestGroupStartSessionBrief,
+    TestGroupPlanResponse,
+    TestGroupScenarioCardTypePlan,
+    TestGroupScenarioPlanItem,
+    TestGroupScenarioRoundPage,
     TestGroupStopRequest,
     TestGroupStopResponse,
 )
@@ -276,6 +280,77 @@ async def start_group_test(
     )
 
 
+@router.get("/{group_id}/plan", response_model=TestGroupPlanResponse)
+async def get_test_group_plan(
+    group_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> TestGroupPlanResponse:
+    """查看测试组绑定的场景列表、牌型计划与出牌剧本。"""
+    plan = await TestGroupService(db).get_test_plan(group_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    return TestGroupPlanResponse(
+        group_id=str(plan.get("group_id") or ""),
+        group_name=str(plan.get("group_name") or ""),
+        group_status=str(plan.get("group_status") or ""),
+        scenario_round_index=int(plan.get("scenario_round_index") or 0),
+        deal_round_index=int(plan.get("deal_round_index") or 0),
+        rounds_per_scenario=int(plan.get("rounds_per_scenario") or 1),
+        current_deal_round_no=int(plan.get("current_deal_round_no") or 0),
+        make_deal_rules=str(plan.get("make_deal_rules") or ""),
+        role_devices=plan.get("role_devices") if isinstance(plan.get("role_devices"), dict) else {},
+        scenarios=[
+            TestGroupScenarioPlanItem(
+                test_scenario_id=str(s.get("test_scenario_id") or ""),
+                test_case_id=str(s.get("test_case_id") or ""),
+                title=str(s.get("title") or ""),
+                test_case_title=str(s.get("test_case_title") or ""),
+                summary=str(s.get("summary") or ""),
+                status=str(s.get("status") or ""),
+                order_index=int(s.get("order_index") or 0),
+                is_current=bool(s.get("is_current")),
+                is_completed=bool(s.get("is_completed")),
+                rounds_per_scenario=int(s.get("rounds_per_scenario") or 1),
+                round_page_count=int(s.get("round_page_count") or s.get("rounds_per_scenario") or 1),
+                current_round_page=int(s.get("current_round_page") or 0),
+                round_pages=[
+                    TestGroupScenarioRoundPage(
+                        page_no=int(rp.get("page_no") or 0),
+                        deal_round_index=int(rp.get("deal_round_index") or 0),
+                        deal_round_no=int(rp.get("deal_round_no") or 1),
+                        is_current=bool(rp.get("is_current")),
+                        is_completed=bool(rp.get("is_completed")),
+                        status=str(rp.get("status") or "pending"),
+                        banker=rp.get("banker"),
+                        init_hands=rp.get("init_hands") if isinstance(rp.get("init_hands"), dict) else {},
+                        bottom_cards=rp.get("bottom_cards") if isinstance(rp.get("bottom_cards"), list) else [],
+                        full_play_sequence=rp.get("full_play_sequence")
+                        if isinstance(rp.get("full_play_sequence"), list)
+                        else [],
+                        current_step=int(rp.get("current_step") or 0),
+                        step_results=rp.get("step_results") if isinstance(rp.get("step_results"), list) else [],
+                    )
+                    for rp in (s.get("round_pages") or [])
+                    if isinstance(rp, dict)
+                ],
+                card_type_plan=TestGroupScenarioCardTypePlan(
+                    **(s.get("card_type_plan") if isinstance(s.get("card_type_plan"), dict) else {})
+                ),
+                play_sequence=s.get("play_sequence") if isinstance(s.get("play_sequence"), list) else [],
+                robot_script=s.get("robot_script") if isinstance(s.get("robot_script"), list) else [],
+                verify_points=s.get("verify_points") if isinstance(s.get("verify_points"), list) else [],
+                full_play_sequence=s.get("full_play_sequence") if isinstance(s.get("full_play_sequence"), list) else [],
+                banker=s.get("banker"),
+                init_hands=s.get("init_hands") if isinstance(s.get("init_hands"), dict) else {},
+                bottom_cards=s.get("bottom_cards") if isinstance(s.get("bottom_cards"), list) else [],
+                current_step=int(s.get("current_step") or 0),
+                step_results=s.get("step_results") if isinstance(s.get("step_results"), list) else [],
+            )
+            for s in (plan.get("scenarios") or [])
+        ],
+    )
+
+
 @router.get("/{group_id}/runtime", response_model=TestGroupRuntimeResponse)
 async def get_test_group_runtime(
     group_id: str,
@@ -292,6 +367,8 @@ async def get_test_group_runtime(
         group=await _to_out(db, group),
         started_at=str(payload.get("started_at") or ""),
         scenario_round_index=int(payload.get("scenario_round_index") or 0),
+        deal_round_index=int(payload.get("deal_round_index") or 0),
+        rounds_per_scenario=int(payload.get("rounds_per_scenario") or 1),
         current_scenario_id=str(payload.get("current_scenario_id") or ""),
         current_scenario_title=str(payload.get("current_scenario_title") or ""),
         bound_scenario_count=int(payload.get("bound_scenario_count") or 0),

@@ -157,13 +157,13 @@ def _try_enter_game(
 
 
 def _wait_for_into_room_turn(
-    client: RobotSessionClient,
-    *,
-    device_id: str,
-    robot_role_id: str,
-    session_id: str = "",
-    running: Callable[[], bool],
-    poll_sec: float = 0.5,
+        client: RobotSessionClient,
+        *,
+        device_id: str,
+        robot_role_id: str,
+        session_id: str = "",
+        running: Callable[[], bool],
+        poll_sec: float = 0.5,
 ) -> bool:
     """轮询服务端 into-room-turn，直到轮到本角色进房。"""
     while running():
@@ -189,12 +189,12 @@ def _invoke_into_room(device_id: str, room_id: int) -> dict[str, Any]:
 
 
 def _try_into_room_and_mark(
-    client: RobotSessionClient,
-    *,
-    device_id: str,
-    robot_role_id: str,
-    session_id: str,
-    room_id: int,
+        client: RobotSessionClient,
+        *,
+        device_id: str,
+        robot_role_id: str,
+        session_id: str,
+        room_id: int,
 ) -> bool:
     """invoke into_room 成功后标记 into-room-turn，放行下一顺位。"""
     env = _invoke_into_room(device_id, room_id)
@@ -244,22 +244,22 @@ def _resolve_room_id(client: RobotSessionClient, device_id: str) -> tuple[int | 
 
 
 def _try_into_room_flow(
-    client: RobotSessionClient,
-    *,
-    device_id: str,
-    robot_role_id: str,
-    session_id: str = "",
-    running: Callable[[], bool],
-    poll_sec: float = 0.5,
+        client: RobotSessionClient,
+        *,
+        device_id: str,
+        robot_role_id: str,
+        session_id: str = "",
+        running: Callable[[], bool],
+        poll_sec: float = 0.5,
 ) -> bool:
     """首局专用：等待进房顺位 → into_room → 标记放行下一角色。"""
     if not _wait_for_into_room_turn(
-        client,
-        device_id=device_id,
-        robot_role_id=robot_role_id,
-        session_id=session_id,
-        running=running,
-        poll_sec=poll_sec,
+            client,
+            device_id=device_id,
+            robot_role_id=robot_role_id,
+            session_id=session_id,
+            running=running,
+            poll_sec=poll_sec,
     ):
         return False
 
@@ -348,10 +348,10 @@ def _try_ready_game(
 
 
 def _try_start_next_round(
-    client: RobotSessionClient,
-    *,
-    device_id: str,
-    session_id: str,
+        client: RobotSessionClient,
+        *,
+        device_id: str,
+        session_id: str,
 ) -> bool:
     """POST /next-round 开启下一场景 → invoke_native_method(start_next_round) 通知 Robot。"""
     resp = client.start_next_round(session_id, device_id)
@@ -466,7 +466,7 @@ def main() -> int:
                     time.sleep(max(0.5, args.pending_poll_sec))
                     continue
 
-                cloud_rpa_context.RPC_TIMEOUT  = 30000.0
+                cloud_rpa_context.RPC_TIMEOUT = 30000.0
                 cloud_rpa_context.WAIT_TIMEOUT = 30000.0
                 cloud_rpa_context.FIND_TIMEOUT = 30000.0
 
@@ -477,35 +477,35 @@ def main() -> int:
                 need_enter = pending.phase == "enter_game"
                 if need_enter:
                     if not _try_enter_game(
-                        client,
-                        device_id=device_ctx.device_id,
+                            client,
+                            device_id=device_ctx.device_id,
                     ):
                         time.sleep(max(0.5, args.pending_poll_sec))
                         continue
                     if not _try_into_room_flow(
-                        client,
-                        device_id=device_ctx.device_id,
-                        robot_role_id=pending.robot_role_id,
-                        session_id=pending.session_id,
-                        running=lambda: running,
-                        poll_sec=args.pending_poll_sec,
+                            client,
+                            device_id=device_ctx.device_id,
+                            robot_role_id=pending.robot_role_id,
+                            session_id=pending.session_id,
+                            running=lambda: running,
+                            poll_sec=args.pending_poll_sec,
                     ):
                         time.sleep(max(0.5, args.pending_poll_sec))
                         continue
                     if not _try_ready_game(
-                        client,
-                        device_id=device_ctx.device_id,
-                        session_id=pending.session_id,
-                        include_room_id=False,
+                            client,
+                            device_id=device_ctx.device_id,
+                            session_id=pending.session_id,
+                            include_room_id=False,
                     ):
                         time.sleep(max(0.5, args.pending_poll_sec))
                         continue
                 elif pending.phase == "init_command":
                     if not _try_ready_game(
-                        client,
-                        device_id=device_ctx.device_id,
-                        session_id=pending.session_id,
-                        include_room_id=False,
+                            client,
+                            device_id=device_ctx.device_id,
+                            session_id=pending.session_id,
+                            include_room_id=False,
                     ):
                         time.sleep(max(0.5, args.pending_poll_sec))
                         continue

@@ -158,6 +158,8 @@ class TestGroupOrchestrator:
 
         bound = _bound_scenario_entries(group)
         round_idx = int(settings.get("scenario_round_index") or 0)
+        deal_round_idx = int(settings.get("deal_round_index") or 0)
+        rounds_per = max(1, int(settings.get("rounds_per_scenario") or 1))
         if round_idx < 0:
             round_idx = 0
         current_entry = bound[round_idx] if round_idx < len(bound) else (bound[0] if bound else {})
@@ -211,6 +213,8 @@ class TestGroupOrchestrator:
             "group": group,
             "started_at": TestGroupService.fmt_dt(group.started_at),
             "scenario_round_index": round_idx,
+            "deal_round_index": deal_round_idx,
+            "rounds_per_scenario": rounds_per,
             "current_scenario_id": current_scenario_id,
             "current_scenario_title": current_scenario_title,
             "bound_scenario_count": len(bound),
@@ -340,11 +344,13 @@ class TestGroupOrchestrator:
 
         make_deal_brief = RobotMockMakeDealBrief()
         if trigger_make_deal and not room_cfg.get("make_deal_done"):
+            await self.group_svc.reset_test_run_state(group_id)
             make_deal = await robot_svc.trigger_make_deal_for_scenario(
                 scenario,
                 room_id=room_cfg.get("room_id"),
                 razz_value=room_cfg.get("razz_value"),
                 banker=room_cfg.get("banker"),
+                test_group_id=group_id,
             )
             make_deal_brief = RobotMockMakeDealBrief(
                 success=make_deal.success,
@@ -384,6 +390,8 @@ class TestGroupOrchestrator:
                 group.settings if isinstance(group.settings, dict) else {}
             )
             settings["active_sessions"] = session_rows
+            settings["scenario_round_index"] = 0
+            settings["deal_round_index"] = 0
             group.settings = settings
             group.status = "running"
             group.updated_at = datetime.now(timezone.utc)
@@ -417,6 +425,8 @@ class TestGroupOrchestrator:
         )
         game_device_id = str(room_cfg.get("game_device_id") or "MOCK-DEVICE-001")
 
+        await self.group_svc.reset_test_run_state(group_id)
+
         robot_svc = RobotSessionService(self.db)
         scenario = await robot_svc._load_scenario(scenario_id)
 
@@ -425,6 +435,7 @@ class TestGroupOrchestrator:
             room_id=room_cfg.get("room_id"),
             razz_value=room_cfg.get("razz_value"),
             banker=room_cfg.get("banker"),
+            test_group_id=group_id,
         )
 
         session_rows: list[dict] = []
@@ -495,6 +506,7 @@ class TestGroupOrchestrator:
         )
         settings["active_sessions"] = session_rows
         settings["scenario_round_index"] = 0
+        settings["deal_round_index"] = 0
         settings.pop("stop_reason", None)
         settings.pop("stopped_by_device_id", None)
         updated.settings = settings
