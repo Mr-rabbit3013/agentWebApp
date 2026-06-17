@@ -25,6 +25,10 @@ export interface TestGroupRoomSettings {
   razz_value?: number | null
   banker?: number | null
   room_name?: string
+  mock_session_id?: string
+  members_locked?: boolean
+  stop_reason?: string
+  stopped_by_device_id?: string
 }
 
 export interface TestGroup {
@@ -56,13 +60,6 @@ export interface AppScenarioLibraryItem {
   created_at: string
 }
 
-export interface TestGroupAutoAssignResult {
-  assigned_count: number
-  virtual_created?: number
-  groups: TestGroup[]
-  message: string
-}
-
 export function fetchTestGroups(appId: string, includeCompleted = false) {
   return http.get<TestGroup[]>('/test-groups', {
     params: { app_id: appId, include_completed: includeCompleted },
@@ -73,10 +70,6 @@ export function fetchAppScenarioLibrary(appId: string) {
   return http.get<AppScenarioLibraryItem[]>('/test-groups/scenario-library', {
     params: { app_id: appId },
   })
-}
-
-export function autoAssignTestGroups(appId: string) {
-  return http.post<TestGroupAutoAssignResult>('/test-groups/auto-assign', { app_id: appId })
 }
 
 export function createTestGroupManually(data: {
@@ -102,8 +95,60 @@ export function bindTestGroupScenario(
   return bindTestGroupScenarios(groupId, [data])
 }
 
+export interface TestGroupStartSessionBrief {
+  device_id: string
+  role_id: number
+  session_id: string
+  worker_started: boolean
+}
+
+export interface TestGroupStartResult {
+  group: TestGroup
+  message: string
+  sessions?: TestGroupStartSessionBrief[]
+  workers_started?: number
+  make_deal_success?: boolean
+  make_deal_message?: string
+}
+
 export function startTestGroup(groupId: string) {
-  return http.post<{ group: TestGroup; message: string }>(`/test-groups/${groupId}/start`)
+  return http.post<TestGroupStartResult>(`/test-groups/${groupId}/start`)
+}
+
+export interface TestGroupRuntimeMember {
+  role_id: number
+  device_id: string
+  device_name: string
+  session_id: string
+  worker_status: string
+  worker_pid: number | null
+  session_phase: string
+  current_step: number
+  total_steps: number
+  last_error: string
+  scenario_id: string
+  scenario_title: string
+}
+
+export interface TestGroupRuntime {
+  group: TestGroup
+  started_at: string
+  scenario_round_index: number
+  current_scenario_id: string
+  current_scenario_title: string
+  bound_scenario_count: number
+  members: TestGroupRuntimeMember[]
+}
+
+export function fetchTestGroupRuntime(groupId: string) {
+  return http.get<TestGroupRuntime>(`/test-groups/${groupId}/runtime`)
+}
+
+export function stopTestGroup(groupId: string, reason = '') {
+  return http.post<{ group: TestGroup; message: string; workers_disconnected: number }>(
+    `/test-groups/${groupId}/stop`,
+    { reason: reason || '手动中断' },
+  )
 }
 
 export function cancelTestGroup(groupId: string) {

@@ -231,7 +231,7 @@ async def mock_enter_test_match(
     body: RobotMockEnterTestMatchRequest,
     db: AsyncSession = Depends(get_db),
 ) -> RobotRpcResponse[RobotMockEnterTestMatchData]:
-    """一键进入 mock 测试局：绑定场景、随机 session、造牌，并重启 worker 走 enter/ready RPC。"""
+    """一键进入 mock 测试局：按 sessionID 凑测试组，满桌后造牌并重启 worker。"""
     return await _svc(db).mock_enter_test_match(
         device_id=body.device_id.strip(),
         scenario_id=body.scenario_id.strip() if body.scenario_id else None,
@@ -239,6 +239,9 @@ async def mock_enter_test_match(
         game_device_id=body.game_device_id.strip(),
         trigger_make_deal=body.trigger_make_deal,
         reconnect_worker=body.reconnect_worker,
+        app_id=body.app_id.strip() if body.app_id else None,
+        mock_session_id=body.session_id.strip() if body.session_id else None,
+        auto_group=body.auto_group,
     )
 
 

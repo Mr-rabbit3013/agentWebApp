@@ -35,16 +35,19 @@ import {
 } from '@/api/cardTypes'
 import { formatAutomationBtn, formatAutomationCards } from '@/constants/automationEnums'
 import {
-  autoAssignTestGroups,
   bindTestGroupScenarios,
   cancelTestGroup,
   createTestGroupManually,
   deleteTestGroup,
   fetchAppScenarioLibrary,
+  fetchTestGroupRuntime,
+  fetchTestGroups,
   startTestGroup,
+  stopTestGroup,
   updateTestGroupSettings,
   type AppScenarioLibraryItem,
   type TestGroup,
+  type TestGroupRuntime,
   type TestGroupRoomSettings,
 } from '@/api/testGroups'
 import {
@@ -488,6 +491,7 @@ onMounted(() => {
 
 onUnmounted(() => {
   stopTestGroupPolling()
+  stopTestGroupRuntimePolling()
 })
 
 watch(selectedAppId, async (id) => {
@@ -519,7 +523,7 @@ interface ChatMessage {
   /** 测试组满桌卡片 */
   cardType?: 'test_group_ready'
   testGroup?: TestGroup
-  testGroupSource?: 'auto' | 'manual'
+  testGroupSource?: 'manual' | 'mock'
 }
 
 const messages = ref<ChatMessage[]>([])
@@ -1523,14 +1527,21 @@ const computedSpecialRows = computed(() => computedSpecialData.value.rows)
 
 const caseActiveTab = ref('active')
 
-// ---- 测试组自动凑桌 ----
+// ---- 测试组 ----
 const testGroups = ref<TestGroup[]>([])
 const testGroupsLoading = ref(false)
 const testGroupPollTimer = ref<ReturnType<typeof setInterval> | null>(null)
 const shownReadyGroupIds = ref<Set<string>>(new Set())
 const testGroupActionLoading = ref<string | null>(null)
 const testGroupDeletingId = ref<string | null>(null)
+const testGroupStoppingId = ref<string | null>(null)
+const testGroupRuntimeVisible = ref(false)
+const testGroupRuntimeLoading = ref(false)
+const testGroupRuntimeGroup = ref<TestGroup | null>(null)
+const testGroupRuntimeData = ref<TestGroupRuntime | null>(null)
+const testGroupRuntimePollTimer = ref<ReturnType<typeof setInterval> | null>(null)
 const testGroupSettingsVisible = ref(false)
+const testGroupSettingsFocusMembers = ref(false)
 const testGroupSettingsLoading = ref(false)
 const testGroupSettingsSaving = ref(false)
 const testGroupSettingsGroup = ref<TestGroup | null>(null)
@@ -1687,10 +1698,11 @@ async function confirmManualGroupCreate() {
     })
     manualGroupPickerVisible.value = false
     ElMessage.success(`测试组「${group.name}」已创建`)
-    await refreshTestGroups(true)
-    pushTestGroupReadyCard(group, 'manual')
+    await loadTestGroups(true)
+    pushTestGroupReadyCard(group)
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.detail || '创建测试组失败')
+    await loadTestGroups(true)
   } finally {
     manualGroupCreating.value = false
   }
@@ -1723,7 +1735,9 @@ function testGroupSettingsDeviceOptions(group: TestGroup, roleId: number) {
   const options = testGroupSettingsDevices.value.filter((d) => {
     if (d.device_id === currentId) return true
     const st = d.connection_status || d.status || 'offline'
-    if (!['connected', 'connecting'].includes(st)) return false
+    const simulated = Boolean(d.extra?.simulated)
+    if (!simulated && !['connected', 'connecting'].includes(st)) return false
+    if (simulated && st === 'offline') return false
     if (busy.has(d.device_id)) return false
     if (selectedElsewhere.has(d.device_id)) return false
     return true
@@ -1775,11 +1789,12 @@ async function ensureMakeDealDefaults() {
   }
 }
 
-async function openTestGroupSettings(group: TestGroup) {
+async function openTestGroupSettings(group: TestGroup, focusMembers = false) {
   if (group.status === 'running') {
     ElMessage.warning('测试组正在测试中，无法修改设置')
     return
   }
+  testGroupSettingsFocusMembers.value = focusMembers
   testGroupSettingsGroup.value = group
   testGroupSettingsName.value = group.name
   await ensureMakeDealDefaults()
@@ -1847,6 +1862,20 @@ async function confirmTestGroupSettings() {
     testGroupSettingsSaving.value = false
   }
 }
+
+function testGroupAssignmentLabel(group: TestGroup) {
+  const s = group.settings
+  if (s?.mock_session_id) return 'Mock'
+  if (s?.members_locked) return '手动编组'
+  return ''
+}
+
+const testGroupSettingsDialogTitle = computed(() => {
+  const g = testGroupSettingsGroup.value
+  if (!g) return '测试组设置'
+  const prefix = testGroupSettingsFocusMembers.value ? '调整编组' : '测试组设置'
+  return `${prefix} · ${g.name}`
+})
 
 function testGroupRoomLabel(group: TestGroup) {
   const s = group.settings
@@ -2040,9 +2069,10 @@ function boundScenarioLabel(group: TestGroup) {
   return `${list.length} 个场景`
 }
 
-function pushTestGroupReadyCard(group: TestGroup, source: 'auto' | 'manual' = 'auto') {
+function pushTestGroupReadyCard(group: TestGroup) {
   if (shownReadyGroupIds.value.has(group.id)) return
   shownReadyGroupIds.value.add(group.id)
+  const source = group.settings?.mock_session_id ? 'mock' : 'manual'
   messages.value.push({
     id: nextMsgId(),
     role: 'system',
@@ -2056,15 +2086,15 @@ function pushTestGroupReadyCard(group: TestGroup, source: 'auto' | 'manual' = 'a
   scrollToBottom()
 }
 
-async function refreshTestGroups(silent = false) {
+async function loadTestGroups(silent = false) {
   if (!selectedAppId.value) {
     testGroups.value = []
     return
   }
   if (!silent) testGroupsLoading.value = true
   try {
-    const { data } = await autoAssignTestGroups(selectedAppId.value)
-    testGroups.value = data.groups || []
+    const { data } = await fetchTestGroups(selectedAppId.value)
+    testGroups.value = data || []
     for (const g of testGroups.value) {
       if (groupNeedsScenarioBind(g)) {
         pushTestGroupReadyCard(g)
@@ -2077,11 +2107,15 @@ async function refreshTestGroups(silent = false) {
   }
 }
 
+async function refreshTestGroups(silent = false) {
+  await loadTestGroups(silent)
+}
+
 function startTestGroupPolling() {
   stopTestGroupPolling()
   if (!selectedAppId.value) return
-  refreshTestGroups(true)
-  testGroupPollTimer.value = setInterval(() => refreshTestGroups(true), 4000)
+  loadTestGroups(true)
+  testGroupPollTimer.value = setInterval(() => loadTestGroups(true), 4000)
 }
 
 function stopTestGroupPolling() {
@@ -2124,8 +2158,11 @@ async function handleDeleteTestGroup(group: TestGroup) {
     testGroupDeletingId.value = group.id
     await deleteTestGroup(group.id)
     removeTestGroupFromChat(group.id)
-    testGroups.value = testGroups.value.filter((g) => g.id !== group.id)
-    ElMessage.success('已删除测试组')
+    await loadTestGroups(true)
+    if (manualGroupPickerVisible.value) {
+      await loadManualGroupDevices()
+    }
+    ElMessage.success('已删除测试组，机器人已释放')
   } catch (e: any) {
     if (e === 'cancel') return
     ElMessage.error(e?.response?.data?.detail || '删除失败')
@@ -2145,6 +2182,108 @@ function testGroupStatusLabel(status: string) {
   return map[status] || status
 }
 
+function testGroupStopHint(group: TestGroup) {
+  const reason = group.settings?.stop_reason?.trim()
+  if (!reason) return ''
+  const dev = group.settings?.stopped_by_device_id?.trim()
+  return dev ? `${reason}（${dev}）` : reason
+}
+
+const SESSION_PHASE_LABELS: Record<string, string> = {
+  enter_game: '进入游戏',
+  init_command: '准备就绪',
+  perception_wait: '等待感知',
+  action_execute: '执行出牌',
+  completed: '已完成',
+  failed: '失败',
+}
+
+const WORKER_STATUS_LABELS: Record<string, string> = {
+  connected: '已连接',
+  connecting: '连接中',
+  disconnected: '未连接',
+  error: '异常',
+}
+
+function sessionPhaseLabel(phase: string) {
+  return SESSION_PHASE_LABELS[phase] || phase || '—'
+}
+
+function workerStatusLabel(status: string) {
+  return WORKER_STATUS_LABELS[status] || status || '—'
+}
+
+function stopTestGroupRuntimePolling() {
+  if (testGroupRuntimePollTimer.value) {
+    clearInterval(testGroupRuntimePollTimer.value)
+    testGroupRuntimePollTimer.value = null
+  }
+}
+
+async function loadTestGroupRuntime(silent = false) {
+  const group = testGroupRuntimeGroup.value
+  if (!group) return
+  if (!silent) testGroupRuntimeLoading.value = true
+  try {
+    const { data } = await fetchTestGroupRuntime(group.id)
+    testGroupRuntimeData.value = data
+    testGroupRuntimeGroup.value = data.group
+    const idx = testGroups.value.findIndex((g) => g.id === data.group.id)
+    if (idx >= 0) testGroups.value[idx] = data.group
+    if (data.group.status !== 'running') {
+      stopTestGroupRuntimePolling()
+    }
+  } catch (e: any) {
+    if (!silent) ElMessage.error(e?.response?.data?.detail || '加载运行状态失败')
+  } finally {
+    if (!silent) testGroupRuntimeLoading.value = false
+  }
+}
+
+function openTestGroupRuntime(group: TestGroup) {
+  testGroupRuntimeGroup.value = group
+  testGroupRuntimeData.value = null
+  testGroupRuntimeVisible.value = true
+  stopTestGroupRuntimePolling()
+  loadTestGroupRuntime()
+  testGroupRuntimePollTimer.value = setInterval(() => loadTestGroupRuntime(true), 3000)
+}
+
+function closeTestGroupRuntime() {
+  testGroupRuntimeVisible.value = false
+  stopTestGroupRuntimePolling()
+  testGroupRuntimeGroup.value = null
+  testGroupRuntimeData.value = null
+}
+
+async function handleStopTestGroup(group: TestGroup) {
+  try {
+    await ElMessageBox.confirm(
+      `确定中断测试组「${group.name}」？将断开 worker 并停止当前测试。`,
+      '中断测试',
+      { type: 'warning', confirmButtonText: '中断', cancelButtonText: '取消' },
+    )
+    testGroupStoppingId.value = group.id
+    const { data } = await stopTestGroup(group.id)
+    const idx = testGroups.value.findIndex((g) => g.id === group.id)
+    if (idx >= 0) testGroups.value[idx] = data.group
+    if (testGroupRuntimeGroup.value?.id === group.id) {
+      testGroupRuntimeData.value = testGroupRuntimeData.value
+        ? { ...testGroupRuntimeData.value, group: data.group }
+        : null
+      testGroupRuntimeGroup.value = data.group
+      stopTestGroupRuntimePolling()
+    }
+    ElMessage.success(data.message || '测试已中断')
+    await refreshTestGroups(true)
+  } catch (e: any) {
+    if (e === 'cancel') return
+    ElMessage.error(e?.response?.data?.detail || '中断失败')
+  } finally {
+    testGroupStoppingId.value = null
+  }
+}
+
 async function handleSimulateRobots(count = 1) {
   if (!selectedAppId.value) {
     ElMessage.warning('请先选择测试应用')
@@ -2152,10 +2291,7 @@ async function handleSimulateRobots(count = 1) {
   }
   simulateRobotLoading.value = true
   try {
-    const { data } = await simulateRobots({
-      count,
-      app_id: selectedAppId.value,
-    })
+    const { data } = await simulateRobots({ count })
     simulatedRobotCount.value += data.devices?.length ?? count
     ElMessage.success(data.message || `已模拟加入 ${count} 台机器人`)
     await refreshTestGroups(true)
@@ -2820,14 +2956,14 @@ async function handleMockRobotRun() {
               <div class="msg-col">
                 <div class="test-group-card">
                   <div class="test-group-card-head">
-                    <span class="test-group-card-badge">{{ msg.testGroupSource === 'manual' ? '手动编组' : '自动凑组' }}</span>
+                    <span v-if="msg.testGroup && testGroupAssignmentLabel(msg.testGroup)" class="test-group-card-badge">
+                      {{ testGroupAssignmentLabel(msg.testGroup) }}
+                    </span>
                     <strong>{{ msg.testGroup.name }}</strong>
                     <span class="test-group-card-status">已满 {{ msg.testGroup.role_count }} 台机器人</span>
                   </div>
                   <p class="test-group-card-desc">
-                    {{ msg.testGroupSource === 'manual'
-                      ? '已手动选定机器人并分配绑定编号，请从当前 App 场景库中选择要测试的场景。'
-                      : '机器人已按注册顺序分配绑定编号，请从当前 App 场景库中选择要测试的场景。' }}
+                    请从当前 App 场景库中选择要测试的场景。
                   </p>
                   <ul class="test-group-bind-list">
                     <li v-for="m in msg.testGroup.members" :key="m.id">
@@ -3006,9 +3142,9 @@ async function handleMockRobotRun() {
             <button
               type="button"
               class="resource-action-btn"
-              title="刷新并自动凑组"
+              title="刷新测试组列表"
               :disabled="!selectedAppId || testGroupsLoading"
-              @click="refreshTestGroups()"
+              @click="loadTestGroups()"
             >
               <el-icon><Refresh /></el-icon>
             </button>
@@ -3016,20 +3152,57 @@ async function handleMockRobotRun() {
         </header>
         <div v-loading="testGroupsLoading" class="resource-body">
           <p v-if="selectedApp && selectedApp.role_count" class="test-group-hint">
-            需要 {{ selectedApp.role_count }} 台机器人 · 真实机器人不足时自动用虚拟机器人凑满一桌
+            需要 {{ selectedApp.role_count }} 台机器人 · 点「+」手动编组；已创建的组可点「调整编组」修改机器人
           </p>
           <template v-if="testGroups.length">
-            <div v-for="grp in testGroups" :key="grp.id" class="test-group-row">
-              <div class="test-group-row-head">
+            <div
+              v-for="grp in testGroups"
+              :key="grp.id"
+              :class="['test-group-row', { 'test-group-row--running': grp.status === 'running' }]"
+            >
+              <div
+                class="test-group-row-head"
+                :class="{ 'is-clickable': grp.status === 'running' }"
+                @click="grp.status === 'running' && openTestGroupRuntime(grp)"
+              >
                 <strong>{{ grp.name }}</strong>
-                <div class="test-group-row-head-end">
+                <div class="test-group-row-head-end" @click.stop>
                   <span :class="['test-group-status', grp.status]">{{ testGroupStatusLabel(grp.status) }}</span>
+                  <span v-if="testGroupAssignmentLabel(grp)" class="test-group-assign-tag">{{ testGroupAssignmentLabel(grp) }}</span>
+                  <button
+                    v-if="grp.status === 'running'"
+                    type="button"
+                    class="test-group-view-btn"
+                    title="查看运行情况"
+                    @click="openTestGroupRuntime(grp)"
+                  >
+                    查看
+                  </button>
+                  <button
+                    v-if="grp.status === 'running'"
+                    type="button"
+                    class="test-group-stop-btn"
+                    title="中断测试"
+                    :disabled="testGroupStoppingId === grp.id"
+                    @click="handleStopTestGroup(grp)"
+                  >
+                    中断
+                  </button>
+                  <button
+                    v-if="grp.status !== 'running'"
+                    type="button"
+                    class="test-group-adjust-btn"
+                    title="调整编组"
+                    @click="openTestGroupSettings(grp, true)"
+                  >
+                    调整编组
+                  </button>
                   <button
                     type="button"
                     class="test-group-settings-btn"
-                    title="设置测试组"
+                    title="测试组设置"
                     :disabled="grp.status === 'running'"
-                    @click="openTestGroupSettings(grp)"
+                    @click="openTestGroupSettings(grp, false)"
                   >
                     <el-icon><Setting /></el-icon>
                   </button>
@@ -3052,15 +3225,22 @@ async function handleMockRobotRun() {
                 </span>
                 <span v-else-if="grp.test_scenario_title"> · {{ grp.test_scenario_title }}</span>
               </div>
+              <p v-if="testGroupStopHint(grp)" class="test-group-stop-hint">{{ testGroupStopHint(grp) }}</p>
               <ul v-if="grp.members.length" class="test-group-mini-members">
-                <li v-for="m in grp.members" :key="m.id">
+                <li
+                  v-for="m in grp.members"
+                  :key="m.id"
+                  :class="{ 'is-editable': grp.status !== 'running' }"
+                  :title="grp.status !== 'running' ? '点击调整编组' : ''"
+                  @click="grp.status !== 'running' && openTestGroupSettings(grp, true)"
+                >
                   <code>{{ m.role_id }}</code> {{ m.device_name || m.device_id }}
                 </li>
               </ul>
             </div>
           </template>
           <p v-else-if="!testGroupsLoading && selectedAppId" class="resource-empty">
-            等待机器人注册上线，将自动凑组
+            暂无测试组，请点击「+」手动编组
           </p>
           <p v-else-if="!selectedAppId" class="resource-empty">请先选择测试应用</p>
         </div>
@@ -4137,10 +4317,93 @@ async function handleMockRobotRun() {
       </template>
     </el-dialog>
 
+    <!-- 测试组：运行中状态 -->
+    <el-dialog
+      v-model="testGroupRuntimeVisible"
+      :title="testGroupRuntimeGroup ? `测试中 · ${testGroupRuntimeGroup.name}` : '测试运行情况'"
+      width="820px"
+      :close-on-click-modal="false"
+      destroy-on-close
+      class="test-group-runtime-dialog"
+      @close="closeTestGroupRuntime()"
+    >
+      <div v-loading="testGroupRuntimeLoading && !testGroupRuntimeData" class="test-group-runtime-body">
+        <template v-if="testGroupRuntimeData">
+          <div class="test-group-runtime-summary">
+            <span v-if="testGroupRuntimeData.started_at">开始于 {{ testGroupRuntimeData.started_at }}</span>
+            <span v-if="testGroupRuntimeData.current_scenario_title">
+              · 当前场景：{{ testGroupRuntimeData.current_scenario_title }}
+            </span>
+            <span v-if="testGroupRuntimeData.bound_scenario_count > 1">
+              · 第 {{ testGroupRuntimeData.scenario_round_index + 1 }}/{{ testGroupRuntimeData.bound_scenario_count }} 局
+            </span>
+            <span
+              v-if="testGroupRuntimeData.group.status !== 'running'"
+              class="test-group-runtime-ended"
+            >
+              · 已结束（{{ testGroupStatusLabel(testGroupRuntimeData.group.status) }}）
+            </span>
+          </div>
+          <p v-if="testGroupStopHint(testGroupRuntimeData.group)" class="test-group-stop-hint">
+            {{ testGroupStopHint(testGroupRuntimeData.group) }}
+          </p>
+          <table class="test-group-runtime-table">
+            <thead>
+              <tr>
+                <th>角色</th>
+                <th>机器人</th>
+                <th>Worker</th>
+                <th>会话阶段</th>
+                <th>进度</th>
+                <th>会话 ID</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="m in testGroupRuntimeData.members" :key="m.role_id">
+                <td><code>{{ m.role_id }}</code></td>
+                <td>{{ m.device_name || m.device_id }}</td>
+                <td>
+                  <span :class="['runtime-worker', m.worker_status]">{{ workerStatusLabel(m.worker_status) }}</span>
+                  <span v-if="m.worker_pid" class="runtime-pid">pid {{ m.worker_pid }}</span>
+                </td>
+                <td>
+                  <span :class="['runtime-phase', m.session_phase]">{{ sessionPhaseLabel(m.session_phase) }}</span>
+                  <span v-if="m.last_error" class="runtime-error" :title="m.last_error">!</span>
+                </td>
+                <td>
+                  <template v-if="m.total_steps > 0">{{ m.current_step }}/{{ m.total_steps }}</template>
+                  <template v-else>—</template>
+                </td>
+                <td><code class="runtime-session-id">{{ m.session_id || '—' }}</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
+        <p v-else-if="!testGroupRuntimeLoading" class="resource-empty">暂无运行数据</p>
+      </div>
+      <template #footer>
+        <el-button @click="closeTestGroupRuntime()">关闭</el-button>
+        <el-button
+          v-if="testGroupRuntimeGroup?.status === 'running'"
+          type="danger"
+          :loading="testGroupStoppingId === testGroupRuntimeGroup?.id"
+          @click="testGroupRuntimeGroup && handleStopTestGroup(testGroupRuntimeGroup)"
+        >
+          中断测试
+        </el-button>
+        <el-button
+          v-if="testGroupRuntimeGroup?.status === 'running'"
+          @click="loadTestGroupRuntime()"
+        >
+          刷新
+        </el-button>
+      </template>
+    </el-dialog>
+
     <!-- 测试组：设置（房间 + 机器人） -->
     <el-dialog
       v-model="testGroupSettingsVisible"
-      :title="testGroupSettingsGroup ? `测试组设置 · ${testGroupSettingsGroup.name}` : '测试组设置'"
+      :title="testGroupSettingsDialogTitle"
       width="720px"
       :close-on-click-modal="false"
       destroy-on-close
@@ -4181,10 +4444,14 @@ async function handleMockRobotRun() {
           </div>
         </section>
 
-        <section v-if="testGroupSettingsGroup" class="test-group-settings-section">
+        <section
+          v-if="testGroupSettingsGroup"
+          class="test-group-settings-section"
+          :class="{ 'test-group-settings-section--focus': testGroupSettingsFocusMembers }"
+        >
           <h4 class="test-group-settings-section-title">机器人绑定</h4>
           <p class="test-group-settings-hint">
-            为每个角色选择一台机器人，共 {{ testGroupSettingsGroup.role_count }} 台
+            为每个角色选择一台机器人，共 {{ testGroupSettingsGroup.role_count }} 台；保存后将锁定编组
           </p>
           <div class="test-group-settings-members">
             <div
@@ -6184,6 +6451,13 @@ async function handleMockRobotRun() {
   line-height: 1.4;
 }
 
+.test-group-stop-hint {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: #dc2626;
+  line-height: 1.35;
+}
+
 .test-group-row {
   padding: 10px 0;
   border-bottom: 1px solid #f1f5f9;
@@ -6254,6 +6528,144 @@ async function handleMockRobotRun() {
 .test-group-settings-btn:disabled {
   opacity: 0.35;
   cursor: not-allowed;
+}
+
+.test-group-assign-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #64748b;
+  white-space: nowrap;
+}
+
+.test-group-adjust-btn {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid #c7d2fe;
+  border-radius: 5px;
+  background: #eef2ff;
+  color: #4f46e5;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.test-group-adjust-btn:hover {
+  background: #e0e7ff;
+  border-color: #a5b4fc;
+}
+
+.test-group-row--running .test-group-row-head.is-clickable {
+  cursor: pointer;
+}
+
+.test-group-row--running .test-group-row-head.is-clickable:hover strong {
+  color: #2563eb;
+}
+
+.test-group-view-btn,
+.test-group-stop-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  border-radius: 5px;
+  border: 1px solid #e2e8f0;
+  background: #fff;
+  cursor: pointer;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.test-group-view-btn:hover {
+  color: #2563eb;
+  border-color: #93c5fd;
+}
+
+.test-group-stop-btn {
+  color: #dc2626;
+  border-color: #fecaca;
+}
+
+.test-group-stop-btn:hover:not(:disabled) {
+  background: #fef2f2;
+  border-color: #f87171;
+}
+
+.test-group-stop-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.test-group-runtime-summary {
+  font-size: 12px;
+  color: #64748b;
+  margin-bottom: 12px;
+  line-height: 1.5;
+}
+
+.test-group-runtime-ended {
+  color: #dc2626;
+}
+
+.test-group-runtime-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.test-group-runtime-table th,
+.test-group-runtime-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid #f1f5f9;
+  text-align: left;
+  vertical-align: top;
+}
+
+.test-group-runtime-table th {
+  color: #64748b;
+  font-weight: 600;
+  background: #f8fafc;
+}
+
+.runtime-worker.connected {
+  color: #16a34a;
+}
+
+.runtime-worker.connecting {
+  color: #ca8a04;
+}
+
+.runtime-worker.disconnected,
+.runtime-worker.error {
+  color: #dc2626;
+}
+
+.runtime-pid {
+  display: block;
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.runtime-phase.completed {
+  color: #16a34a;
+}
+
+.runtime-phase.failed {
+  color: #dc2626;
+}
+
+.runtime-error {
+  margin-left: 4px;
+  color: #dc2626;
+  font-weight: 700;
+  cursor: help;
+}
+
+.runtime-session-id {
+  font-size: 10px;
+  word-break: break-all;
 }
 
 .test-group-settings-body {
@@ -6353,6 +6765,26 @@ async function handleMockRobotRun() {
 
 .test-group-mini-members li {
   padding: 2px 0;
+}
+
+.test-group-mini-members li.is-editable {
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 2px 4px;
+  margin: 0 -4px;
+}
+
+.test-group-mini-members li.is-editable:hover {
+  background: #eef2ff;
+  color: #4338ca;
+}
+
+.test-group-settings-section--focus {
+  padding: 12px;
+  margin: -4px -4px 0;
+  border-radius: 10px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
 }
 
 .test-group-mini-members code {

@@ -60,13 +60,11 @@ class SimulateDeviceRequest(BaseModel):
 
     count: int = Field(1, ge=1, le=20, description="模拟加入数量")
     name_prefix: str = Field("mock-robot", description="device_id 前缀")
-    app_id: str = Field("", description="可选：模拟后立即为指定 App 自动凑组")
 
 
 class SimulateDeviceResponse(BaseModel):
     message: str
     devices: list[ClientDeviceOut] = Field(default_factory=list)
-    assigned_count: int = 0
 
 
 class ClearSimulatedDevicesResponse(BaseModel):

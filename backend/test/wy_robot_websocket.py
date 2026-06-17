@@ -128,6 +128,7 @@ class WyRobotWebSocketConfig(object):
     mock_enter_on_register = True
     mock_scenario_id = ""  # 空则使用 Backend 默认/最新测试场景
     mock_robot_role_id = "0"
+    mock_session_id = "mock-default"  # 相同 sessionID 的机器人归入同一 mock 测试组
     register_client_host = "127.0.0.1"  # 后端 worker 连接地址（监听 0.0.0.0 时用 127.0.0.1）
     device_id = ""  # 空则使用 robot_target_id
     device_name = ""  # 空则自动生成
@@ -229,15 +230,17 @@ def start_mock_test_match_after_register(config: WyRobotWebSocketConfig, device_
         "game_device_id": config.game_device_id or "MOCK-DEVICE-001",
         "trigger_make_deal": True,
         "reconnect_worker": False,
+        "sessionID": (config.mock_session_id or "mock-default").strip(),
     }
     if (config.mock_scenario_id or "").strip():
         payload["scenario_id"] = config.mock_scenario_id.strip()
 
     logger.info(
-        "启动 mock 测试局: url=%s device_id=%s scenario_id=%s",
+        "启动 mock 测试局: url=%s device_id=%s scenario_id=%s sessionID=%s",
         config.agent_webapp_mock_enter_url,
         device_id,
         payload.get("scenario_id") or "(default)",
+        payload.get("sessionID"),
     )
 
     req = urllib.request.Request(
@@ -265,6 +268,17 @@ def start_mock_test_match_after_register(config: WyRobotWebSocketConfig, device_
     if code != 0:
         logger.error("mock 测试局启动失败: code=%s message=%s", code, body.get("message"))
         return False
+
+    if data.get("grouped_only"):
+        test_group = data.get("test_group") or {}
+        logger.info(
+            "mock 测试局已入组，等待满桌: sessionID=%s role_id=%s member_count=%s/%s",
+            test_group.get("mock_session_id"),
+            test_group.get("role_id"),
+            test_group.get("member_count"),
+            test_group.get("role_count"),
+        )
+        return True
 
     logger.info(
         "mock 测试局已启动 session_id=%s scenario_id=%s phase=%s make_deal=%s worker_reconnected=%s",

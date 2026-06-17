@@ -29,6 +29,7 @@ from app.schemas.robot_sessions import (
     ROBOT_ERR_INVALID_PERCEPTION,
     ROBOT_ERR_NO_PENDING_ACTION,
     ROBOT_ERR_SESSION_NOT_FOUND,
+    ROBOT_ERR_GROUP_FULL,
     InitCommandPayload,
     ROBOT_ERR_NEXT_ROUND,
     RobotActionResultData,
@@ -37,6 +38,7 @@ from app.schemas.robot_sessions import (
     RobotReadyGameData,
     RobotMockEnterTestMatchData,
     RobotMockMakeDealBrief,
+    RobotMockTestGroupBrief,
     init_command_to_robot,
     RobotMockRunData,
     RobotMockTickData,
@@ -371,6 +373,7 @@ class RobotSessionState:
     pending_action_id: str | None = None
     current_hand: list[str] = field(default_factory=list)
     initial_hand_count: int = 0
+    test_group_id: str = ""
     updated_at: str = field(default_factory=_utcnow_str)
 
     def touch(self) -> None:
@@ -472,6 +475,7 @@ class RobotSessionService:
         game_device_id: str | None = None,
         mock_mode: bool = False,
         skip_connection_check: bool = False,
+        test_group_id: str = "",
     ) -> RobotRpcResponse[RobotSessionStartData]:
         device = await self._load_device(device_id)
         scenario = await self._load_scenario(scenario_id)
@@ -536,6 +540,7 @@ class RobotSessionService:
             init_command=init_cmd,
             current_hand=current_hand,
             initial_hand_count=len(current_hand),
+            test_group_id=test_group_id.strip(),
         )
         _SESSIONS[gid] = state
 
@@ -889,6 +894,7 @@ class RobotSessionService:
             game_device_id=state.game_device_id,
             mock_mode=state.mock_mode,
             skip_connection_check=True,
+            test_group_id=group.id,
         )
         if start_resp.code != 0 or not start_resp.data:
             return RobotRpcResponse(
@@ -1014,6 +1020,7 @@ class RobotSessionService:
         robot_role_id: str,
         device_id: str,
         game_device_id: str,
+        test_group_id: str = "",
     ) -> RobotRpcResponse[RobotSessionStartData]:
         if not device_id.strip():
             device_id = "mock-robot-1"
@@ -1032,6 +1039,7 @@ class RobotSessionService:
             game_device_id=game_device_id,
             mock_mode=True,
             skip_connection_check=True,
+            test_group_id=test_group_id,
         )
 
     async def _resolve_scenario_id(self, scenario_id: str | None) -> str:
@@ -1051,6 +1059,16 @@ class RobotSessionService:
         return str(row.id)
 
     async def _trigger_make_deal_for_scenario(self, scenario: TestScenarioModel) -> RobotMockMakeDealBrief:
+        return await self.trigger_make_deal_for_scenario(scenario)
+
+    async def trigger_make_deal_for_scenario(
+        self,
+        scenario: TestScenarioModel,
+        *,
+        room_id: int | None = None,
+        razz_value: int | None = None,
+        banker: int | None = None,
+    ) -> RobotMockMakeDealBrief:
         app = await AppIdService(self.db).get_by_id(scenario.app_id)
         deck_cfg = deck_config_from_app(app) if app else AppDeckConfig()
         role_count = int(app.role_count or 3) if app else 3
@@ -1061,9 +1079,9 @@ class RobotSessionService:
             sj,
             app_id=scenario.app_id,
             played_item_ids=played,
-            razz_value=settings.make_deal_razz_value,
-            banker=settings.make_deal_banker,
-            room_id=settings.make_deal_room_id,
+            razz_value=razz_value if razz_value is not None else settings.make_deal_razz_value,
+            banker=banker if banker is not None else settings.make_deal_banker,
+            room_id=room_id if room_id is not None else settings.make_deal_room_id,
             deck_config=deck_cfg,
             role_count=role_count,
         )
@@ -1081,6 +1099,8 @@ class RobotSessionService:
         )
 
     async def _reconnect_device_worker(self, device_id: str) -> bool:
+        from app.services.worker_status_handler import schedule_worker_status_callback
+
         device = await DeviceService(self.db).get_by_device_id(device_id)
         if not device or not device.ws_url:
             return False
@@ -1103,6 +1123,7 @@ class RobotSessionService:
             device.ws_url,
             target_id=device.target_id or "",
             game_device_id=game_device_id,
+            on_status_change=schedule_worker_status_callback,
         )
 
     async def mock_enter_test_match(
@@ -1114,8 +1135,17 @@ class RobotSessionService:
         game_device_id: str = "",
         trigger_make_deal: bool = True,
         reconnect_worker: bool = True,
+        app_id: str | None = None,
+        mock_session_id: str | None = None,
+        auto_group: bool = True,
     ) -> RobotRpcResponse[RobotMockEnterTestMatchData]:
-        """一键进入 mock 测试局：mock 启动会话 → 造牌 → 重启 worker 走 enter/ready RPC。"""
+        """一键进入 mock 测试局：可选按 sessionID 凑测试组 → 满桌后造牌 + mock 启动 + worker。"""
+        from app.business.test_group_orchestrator import (
+            DEFAULT_MOCK_GROUP_SESSION_ID,
+            MockGroupFullError,
+            TestGroupOrchestrator,
+        )
+
         try:
             resolved_scenario_id = await self._resolve_scenario_id(scenario_id)
         except ValueError as exc:
@@ -1130,6 +1160,101 @@ class RobotSessionService:
             device = await DeviceService(self.db).get_by_device_id(resolved_device_id)
             extra = device.extra if device and isinstance(device.extra, dict) else {}
             resolved_game_device_id = str(extra.get("game_device_id") or "MOCK-DEVICE-001")
+
+        scenario = await self._load_scenario(resolved_scenario_id)
+        resolved_app_id = (app_id or "").strip() or str(scenario.app_id or "")
+
+        def _group_brief(group, *, role_id: int, member_count: int, group_ready: bool) -> RobotMockTestGroupBrief:
+            cfg = group.settings if isinstance(group.settings, dict) else {}
+            return RobotMockTestGroupBrief(
+                test_group_id=group.id,
+                mock_session_id=str(cfg.get("mock_session_id") or ""),
+                role_id=role_id,
+                member_count=member_count,
+                role_count=group.role_count or 3,
+                group_ready=group_ready,
+                group_status=group.status or "",
+            )
+
+        if auto_group:
+            resolved_mock_sid = (mock_session_id or "").strip() or DEFAULT_MOCK_GROUP_SESSION_ID
+            orchestrator = TestGroupOrchestrator(self.db)
+            try:
+                join = await orchestrator.join_mock_session_group(
+                    device_id=resolved_device_id,
+                    mock_session_id=resolved_mock_sid,
+                    app_id=resolved_app_id,
+                    scenario_id=resolved_scenario_id,
+                    game_device_id=resolved_game_device_id,
+                )
+            except MockGroupFullError as exc:
+                return RobotRpcResponse(
+                    code=ROBOT_ERR_GROUP_FULL,
+                    message=str(exc),
+                    data=None,
+                )
+            except ValueError as exc:
+                return RobotRpcResponse(code=ROBOT_ERR_INVALID_BINDING, message=str(exc), data=None)
+
+            brief = _group_brief(
+                join.group,
+                role_id=join.role_id,
+                member_count=join.member_count,
+                group_ready=join.group_ready,
+            )
+
+            if not join.group_ready:
+                return RobotRpcResponse(
+                    data=RobotMockEnterTestMatchData(
+                        device_id=resolved_device_id,
+                        scenario_id=resolved_scenario_id,
+                        robot_role_id=str(join.role_id),
+                        game_device_id=resolved_game_device_id,
+                        test_group=brief,
+                        grouped_only=True,
+                    )
+                )
+
+            try:
+                session_rows, make_deal_brief = await orchestrator.ensure_mock_group_launched(
+                    join.group.id,
+                    scenario_id=resolved_scenario_id,
+                    trigger_make_deal=trigger_make_deal,
+                    reconnect_worker=reconnect_worker,
+                )
+            except ValueError as exc:
+                return RobotRpcResponse(code=ROBOT_ERR_INIT_FAILED, message=str(exc), data=None)
+
+            row = next(
+                (r for r in session_rows if r.get("device_id") == resolved_device_id),
+                None,
+            )
+            if not row:
+                return RobotRpcResponse(
+                    code=ROBOT_ERR_SESSION_NOT_FOUND,
+                    message="未找到本设备的 mock 会话",
+                    data=None,
+                )
+
+            session_id = str(row.get("session_id") or "")
+            state = self.require_session(session_id)
+            phase = state.phase if state else "enter_game"
+            worker_reconnected = bool(row.get("worker_reconnected"))
+            return RobotRpcResponse(
+                data=RobotMockEnterTestMatchData(
+                    session_id=session_id,
+                    game_id=state.game_id if state else session_id,
+                    device_id=resolved_device_id,
+                    scenario_id=resolved_scenario_id,
+                    robot_role_id=str(join.role_id),
+                    game_device_id=resolved_game_device_id,
+                    phase=phase,  # type: ignore[arg-type]
+                    make_deal=make_deal_brief,
+                    worker_reconnected=worker_reconnected,
+                    test_group=brief,
+                    grouped_only=False,
+                )
+            )
 
         start_resp = await self.mock_start(
             scenario_id=resolved_scenario_id,
@@ -1147,7 +1272,6 @@ class RobotSessionService:
         make_deal_brief = RobotMockMakeDealBrief()
         if trigger_make_deal:
             try:
-                scenario = await self._load_scenario(resolved_scenario_id)
                 make_deal_brief = await self._trigger_make_deal_for_scenario(scenario)
             except Exception as exc:
                 make_deal_brief = RobotMockMakeDealBrief(success=False, message=str(exc))
@@ -1324,6 +1448,24 @@ class RobotSessionService:
 
     def clear_session(self, session_id: str) -> bool:
         return _SESSIONS.pop(session_id, None) is not None
+
+    def clear_sessions_for_group(self, test_group_id: str) -> int:
+        gid = test_group_id.strip()
+        if not gid:
+            return 0
+        removed = [
+            sid for sid, state in _SESSIONS.items() if state.test_group_id == gid
+        ]
+        for sid in removed:
+            _SESSIONS.pop(sid, None)
+        return len(removed)
+
+    @staticmethod
+    def list_sessions_for_group(test_group_id: str) -> list[RobotSessionStatusData]:
+        gid = test_group_id.strip()
+        if not gid:
+            return []
+        return [s.to_status() for s in _SESSIONS.values() if s.test_group_id == gid]
 
     @staticmethod
     def list_all_sessions() -> list[RobotSessionStatusData]:

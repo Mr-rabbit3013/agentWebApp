@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Generic, List, Literal, Optional, TypeVar, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 T = TypeVar("T")
 
@@ -28,6 +28,7 @@ ROBOT_ERR_INVALID_PERCEPTION = 2003
 ROBOT_ERR_NO_PENDING_ACTION = 2004
 ROBOT_ERR_ACTION_FAILED = 2005
 ROBOT_ERR_NEXT_ROUND = 2006
+ROBOT_ERR_GROUP_FULL = 4001
 ROBOT_ERR_INTERNAL = 5000
 
 
@@ -322,24 +323,48 @@ class RobotMockStartRequest(BaseModel):
 class RobotMockEnterTestMatchRequest(BaseModel):
     """Robot 注册后一键进入 mock 测试局（造 session + 造牌 + 重连 worker）。"""
 
+    model_config = ConfigDict(populate_by_name=True)
+
     device_id: str = Field(..., description="已注册设备 ID")
     scenario_id: Optional[str] = Field(None, description="测试场景 ID，空则使用配置或库中最新场景")
     robot_role_id: str = "0"
     game_device_id: str = Field("", description="空则从设备 extra 读取")
     trigger_make_deal: bool = Field(True, description="是否调用造牌服务")
     reconnect_worker: bool = Field(True, description="是否重启 worker 以触发 enter_game/ready_game")
+    app_id: Optional[str] = Field(None, description="测试组所属 App，空则从场景推断")
+    session_id: Optional[str] = Field(
+        None,
+        validation_alias="sessionID",
+        description="Mock 凑桌会话 ID：相同 ID 的机器人归入同一测试组，满员后报错",
+    )
+    auto_group: bool = Field(
+        True,
+        description="是否按 session_id 自动凑测试组（默认 true，空 session_id 使用 mock-default）",
+    )
+
+
+class RobotMockTestGroupBrief(BaseModel):
+    test_group_id: str = ""
+    mock_session_id: str = ""
+    role_id: int = 0
+    member_count: int = 0
+    role_count: int = 0
+    group_ready: bool = False
+    group_status: str = ""
 
 
 class RobotMockEnterTestMatchData(BaseModel):
-    session_id: str
-    game_id: str
+    session_id: str = ""
+    game_id: str = ""
     device_id: str
-    scenario_id: str
-    robot_role_id: str
+    scenario_id: str = ""
+    robot_role_id: str = "0"
     game_device_id: str = ""
     phase: SessionPhase = "enter_game"
     make_deal: RobotMockMakeDealBrief = Field(default_factory=RobotMockMakeDealBrief)
     worker_reconnected: bool = False
+    test_group: RobotMockTestGroupBrief = Field(default_factory=RobotMockTestGroupBrief)
+    grouped_only: bool = Field(False, description="true 表示已入组但尚未满桌，未创建 robot 会话")
 
 
 class RobotMockTickData(BaseModel):

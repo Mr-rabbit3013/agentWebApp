@@ -1,4 +1,6 @@
-from typing import List
+from __future__ import annotations
+
+from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,15 +11,18 @@ from app.models import ClientDeviceModel, TestCaseModel, TestGroupModel, TestSce
 from app.schemas.test_groups import (
     AppScenarioLibraryItem,
     BoundScenarioOut,
-    TestGroupAutoAssignRequest,
-    TestGroupAutoAssignResponse,
     TestGroupBindScenarioRequest,
     TestGroupManualCreateRequest,
     TestGroupMemberOut,
     TestGroupOut,
     TestGroupRoomSettings,
+    TestGroupRuntimeMember,
+    TestGroupRuntimeResponse,
     TestGroupSettingsUpdateRequest,
     TestGroupStartResponse,
+    TestGroupStartSessionBrief,
+    TestGroupStopRequest,
+    TestGroupStopResponse,
 )
 from app.services.app_id_service import AppIdService
 from app.services.test_group_service import TestGroupService, _normalize_group_settings
@@ -169,34 +174,10 @@ async def manual_create_test_group(
         body.device_ids,
         name=body.name.strip(),
     )
-    return await _to_out(db, group)
-
-
-@router.post("/auto-assign", response_model=TestGroupAutoAssignResponse)
-async def auto_assign_test_groups(
-    body: TestGroupAutoAssignRequest,
-    db: AsyncSession = Depends(get_db),
-) -> TestGroupAutoAssignResponse:
-    """按设备注册顺序自动凑组，为每台机器人分配 0..role_count-1 绑定编号。"""
-    app = await AppIdService(db).get_by_id(body.app_id)
-    if not app:
-        raise HTTPException(status_code=404, detail="应用不存在")
-
-    orch = TestGroupOrchestrator(db)
-    assigned_count, virtual_created, groups = await orch.auto_assign(body.app_id)
-    out_groups = [await _to_out(db, g) for g in groups]
-    if assigned_count:
-        msg = f"已分配 {assigned_count} 台机器人"
-        if virtual_created:
-            msg += f"（含自动创建 {virtual_created} 台虚拟机器人）"
-    else:
-        msg = "暂无新机器人可分配"
-    return TestGroupAutoAssignResponse(
-        assigned_count=assigned_count,
-        virtual_created=virtual_created,
-        groups=out_groups,
-        message=msg,
-    )
+    refreshed = await TestGroupService(db).get_by_id(group.id)
+    if not refreshed:
+        raise HTTPException(status_code=500, detail="创建测试组失败")
+    return await _to_out(db, refreshed)
 
 
 @router.post("/{group_id}/bind-scenario", response_model=TestGroupOut)
@@ -261,13 +242,93 @@ async def start_group_test(
     if not group.test_scenario_id and not (group.bound_scenarios or []):
         raise HTTPException(status_code=400, detail="请先绑定测试场景")
 
-    updated = await TestGroupService(db).start_test(group_id)
+    try:
+        result = await TestGroupOrchestrator(db).launch_group_test(group_id)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    sessions = [
+        TestGroupStartSessionBrief(
+            device_id=str(row.get("device_id") or ""),
+            role_id=int(row.get("role_id") or 0),
+            session_id=str(row.get("session_id") or ""),
+            worker_started=bool(row.get("worker_started")),
+        )
+        for row in result.sessions
+    ]
+    msg_parts = ["测试已开始"]
+    if result.workers_started:
+        msg_parts.append(f"已启动 {result.workers_started} 个 worker")
+    if result.make_deal_success:
+        msg_parts.append("造牌成功")
+    elif result.make_deal_message:
+        msg_parts.append(f"造牌：{result.make_deal_message}")
+
+    return TestGroupStartResponse(
+        group=await _to_out(db, result.group),
+        message="，".join(msg_parts),
+        sessions=sessions,
+        workers_started=result.workers_started,
+        make_deal_success=result.make_deal_success,
+        make_deal_message=result.make_deal_message,
+    )
+
+
+@router.get("/{group_id}/runtime", response_model=TestGroupRuntimeResponse)
+async def get_test_group_runtime(
+    group_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> TestGroupRuntimeResponse:
+    """查看测试组当前运行情况（会话阶段、worker 连接等）。"""
+    orch = TestGroupOrchestrator(db)
+    try:
+        payload = await orch.get_runtime_status(group_id)
+    except HTTPException:
+        raise
+    group = payload["group"]
+    return TestGroupRuntimeResponse(
+        group=await _to_out(db, group),
+        started_at=str(payload.get("started_at") or ""),
+        scenario_round_index=int(payload.get("scenario_round_index") or 0),
+        current_scenario_id=str(payload.get("current_scenario_id") or ""),
+        current_scenario_title=str(payload.get("current_scenario_title") or ""),
+        bound_scenario_count=int(payload.get("bound_scenario_count") or 0),
+        members=[TestGroupRuntimeMember(**m) for m in (payload.get("members") or [])],
+    )
+
+
+@router.post("/{group_id}/stop", response_model=TestGroupStopResponse)
+async def stop_test_group(
+    group_id: str,
+    body: Optional[TestGroupStopRequest] = None,
+    db: AsyncSession = Depends(get_db),
+) -> TestGroupStopResponse:
+    """中断运行中的测试：断开 worker、清理会话并将测试组置为已取消。"""
+    group = await TestGroupService(db).get_by_id(group_id)
+    if not group:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    if group.status != "running":
+        raise HTTPException(status_code=400, detail="仅运行中的测试组可中断")
+
+    reason = (body.reason if body else "") or "手动中断"
+    updated, workers_disconnected = await TestGroupOrchestrator(db).stop_running_test(
+        group_id,
+        reason=reason,
+    )
     if not updated:
         raise HTTPException(status_code=404, detail="测试组不存在")
-    updated = await TestGroupService(db).get_by_id(group_id)
-    return TestGroupStartResponse(
-        group=await _to_out(db, updated),
-        message="测试已开始，机器人绑定关系已确认",
+    refreshed = await TestGroupService(db).get_by_id(group_id)
+    if not refreshed:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    msg = "测试已中断"
+    if workers_disconnected:
+        msg += f"，已断开 {workers_disconnected} 个 worker"
+    return TestGroupStopResponse(
+        group=await _to_out(db, refreshed),
+        message=msg,
+        workers_disconnected=workers_disconnected,
     )
 
 
@@ -302,4 +363,5 @@ async def delete_test_group(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not ok:
         raise HTTPException(status_code=404, detail="测试组不存在")
+    await svc.cleanup_orphan_members()
     return {"id": group_id, "deleted": True}

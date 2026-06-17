@@ -3,7 +3,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.business.test_group_orchestrator import TestGroupOrchestrator
 from app.core.config import settings
-from app.core.database import AsyncSessionLocal, get_db
+from app.core.database import get_db
 from app.models import ClientDeviceModel
 from app.schemas.devices import (
     ClearSimulatedDevicesResponse,
@@ -17,6 +17,7 @@ from app.schemas.devices import (
 )
 from app.services.device_service import DeviceService
 from app.services.device_ws_manager import device_ws_manager
+from app.services.worker_status_handler import schedule_worker_status_callback
 
 router = APIRouter(prefix="/devices", tags=["devices"])
 
@@ -47,16 +48,8 @@ def _to_out(obj: ClientDeviceModel) -> ClientDeviceOut:
     )
 
 
-async def _persist_status(device_id: str, status: str, error: str = "") -> None:
-    async with AsyncSessionLocal() as db:
-        svc = DeviceService(db)
-        await svc.update_status(device_id, status, error)
-
-
 def _status_callback(device_id: str, status: str, error: str) -> None:
-    import asyncio
-
-    asyncio.create_task(_persist_status(device_id, status, error))
+    schedule_worker_status_callback(device_id, status, error)
 
 
 @router.post("/register", response_model=ClientDeviceRegisterResponse)
@@ -99,9 +92,6 @@ async def register_client(
     await db.refresh(obj)
     conn = device_ws_manager.get_runtime_status(obj.device_id)
     ws_ok = ok and conn in ("connecting", "connected")
-
-    # 设备上线后由前端轮询触发 auto-assign（按当前选中 App）
-    # 不在此处为所有 App 批量分配，避免跨 App 争抢同一批设备
 
     return ClientDeviceRegisterResponse(
         message="设备注册成功，已启动独立子进程建立 robot WebSocket 长连接",
@@ -177,22 +167,15 @@ async def simulate_devices(
     """
     模拟机器人加入（开发/联调用）。
 
-    在 client_devices 写入 connected 状态记录，不启动 WebSocket 子进程；
-    可选传入 app_id 后立即触发该 App 的自动凑组。
+    在 client_devices 写入 connected 状态记录，不启动 WebSocket 子进程。
     """
     svc = DeviceService(db)
     created = await svc.simulate_register(count=body.count, name_prefix=body.name_prefix)
     devices_out = [_to_out(obj) for obj in created]
 
-    assigned_count = 0
-    if (body.app_id or "").strip():
-        orch = TestGroupOrchestrator(db)
-        assigned_count, _, _ = await orch.auto_assign(body.app_id.strip())
-
     return SimulateDeviceResponse(
         message=f"已模拟加入 {len(created)} 台机器人",
         devices=devices_out,
-        assigned_count=assigned_count,
     )
 
 

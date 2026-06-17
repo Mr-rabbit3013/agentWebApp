@@ -9,6 +9,7 @@ from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
 from app.models import ClientDeviceModel, TestCaseModel, TestGroupMemberModel, TestGroupModel, TestScenarioModel
+from app.services.device_service import DeviceService
 
 
 def _utcnow() -> datetime:
@@ -46,7 +47,20 @@ def _normalize_group_settings(raw: dict | None) -> dict:
         "razz_value": data.get("razz_value"),
         "banker": data.get("banker"),
         "room_name": str(data.get("room_name") or ""),
+        "members_locked": bool(data.get("members_locked")),
+        "stop_reason": str(data.get("stop_reason") or ""),
+        "stopped_by_device_id": str(data.get("stopped_by_device_id") or ""),
+        "active_sessions": data.get("active_sessions") if isinstance(data.get("active_sessions"), list) else [],
+        "scenario_round_index": data.get("scenario_round_index"),
+        "last_completed_scenario_id": str(data.get("last_completed_scenario_id") or ""),
+        "mock_session_id": str(data.get("mock_session_id") or ""),
+        "make_deal_done": bool(data.get("make_deal_done")),
     }
+
+
+def _group_members_locked(group: TestGroupModel) -> bool:
+    settings = group.settings if isinstance(group.settings, dict) else {}
+    return bool(settings.get("members_locked"))
 
 
 class TestGroupService:
@@ -80,6 +94,63 @@ class TestGroupService:
             .options(selectinload(TestGroupModel.members))
         )
         return result.scalar_one_or_none()
+
+    async def find_forming_group_by_mock_session_id(
+        self,
+        mock_session_id: str,
+    ) -> Optional[TestGroupModel]:
+        """查找 forming/ready/running 且 settings.mock_session_id 匹配的测试组。"""
+        key = mock_session_id.strip()
+        if not key:
+            return None
+        result = await self.db.execute(
+            select(TestGroupModel)
+            .where(TestGroupModel.status.in_(("forming", "ready", "running")))
+            .options(selectinload(TestGroupModel.members))
+        )
+        for group in result.scalars().unique().all():
+            cfg = group.settings if isinstance(group.settings, dict) else {}
+            if str(cfg.get("mock_session_id") or "").strip() == key:
+                return group
+        return None
+
+    async def create_mock_session_group(
+        self,
+        app_id: str,
+        role_count: int,
+        *,
+        mock_session_id: str,
+        game_device_id: str = "",
+    ) -> TestGroupModel:
+        label = mock_session_id.strip()[:16] or "default"
+        obj = TestGroupModel(
+            app_id=app_id,
+            role_count=role_count,
+            name=f"Mock · {label}",
+            status="forming",
+            settings=_normalize_group_settings({
+                "room_id": settings.make_deal_room_id,
+                "game_device_id": game_device_id or "MOCK-DEVICE-001",
+                "razz_value": settings.make_deal_razz_value,
+                "banker": settings.make_deal_banker,
+                "mock_session_id": mock_session_id.strip(),
+                "members_locked": True,
+            }),
+        )
+        self.db.add(obj)
+        await self.db.commit()
+        await self.db.refresh(obj)
+        return obj
+
+    async def mark_make_deal_done(self, group_id: str) -> None:
+        group = await self.get_by_id(group_id)
+        if not group:
+            return
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        cfg["make_deal_done"] = True
+        group.settings = cfg
+        group.updated_at = _utcnow()
+        await self.db.commit()
 
     async def create_group(self, app_id: str, role_count: int, name: str = "") -> TestGroupModel:
         count_result = await self.db.execute(
@@ -188,8 +259,7 @@ class TestGroupService:
 
         group.updated_at = _utcnow()
         await self.db.commit()
-        await self.db.refresh(group)
-        return group
+        return await self.get_by_id(group_id)
 
     async def bind_scenario(
         self,
@@ -318,9 +388,31 @@ class TestGroupService:
             return False
         if group.status == "running":
             raise ValueError("测试组正在测试中，无法删除")
+        # 显式删除成员，避免 sqlite 未开 FK 时残留占用记录
+        for member in list(group.members or []):
+            await self.db.delete(member)
+        await self.db.flush()
         await self.db.delete(group)
         await self.db.commit()
         return True
+
+    async def cleanup_orphan_members(self) -> int:
+        """清理已无对应测试组的成员记录（历史残留）。"""
+        from sqlalchemy import delete, select
+
+        active_group_ids = select(TestGroupModel.id)
+        result = await self.db.execute(
+            select(TestGroupMemberModel).where(
+                TestGroupMemberModel.group_id.not_in(active_group_ids)
+            )
+        )
+        orphans = list(result.scalars().all())
+        if not orphans:
+            return 0
+        for m in orphans:
+            await self.db.delete(m)
+        await self.db.commit()
+        return len(orphans)
 
     async def update_settings(
         self,
@@ -377,6 +469,13 @@ class TestGroupService:
 
             all_devices = await self.get_connected_devices_ordered()
             device_map = {d.device_id: d for d in all_devices}
+            device_svc = DeviceService(self.db)
+            for did in device_ids:
+                if did in device_map:
+                    continue
+                device = await device_svc.get_by_device_id(did)
+                if device and device.status in ("connected", "connecting"):
+                    device_map[did] = device
             missing = [did for did in device_ids if did not in device_map]
             if missing:
                 raise ValueError(f"机器人不可用或未在线：{', '.join(missing)}")
@@ -399,11 +498,30 @@ class TestGroupService:
                 )
                 self.db.add(member)
 
+            locked_settings = _normalize_group_settings(
+                group.settings if isinstance(group.settings, dict) else {}
+            )
+            locked_settings["members_locked"] = True
+            group.settings = locked_settings
+
         group.updated_at = _utcnow()
         await self.db.commit()
         await self.db.refresh(group)
         recalculated = await self.recalculate_group_status(group.id)
         return recalculated or group
+
+    async def lock_members_assignment(self, group_id: str) -> Optional[TestGroupModel]:
+        group = await self.get_by_id(group_id)
+        if not group:
+            return None
+        locked_settings = _normalize_group_settings(
+            group.settings if isinstance(group.settings, dict) else {}
+        )
+        locked_settings["members_locked"] = True
+        group.settings = locked_settings
+        group.updated_at = _utcnow()
+        await self.db.commit()
+        return await self.get_by_id(group_id)
 
     @staticmethod
     def fmt_dt(dt: datetime | None) -> str:

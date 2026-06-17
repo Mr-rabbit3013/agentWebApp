@@ -34,7 +34,6 @@ export function unregisterDevice(deviceId: string) {
 export interface SimulateRobotsResult {
   message: string
   devices: ClientDevice[]
-  assigned_count: number
 }
 
 export interface ClearSimulatedResult {
@@ -46,12 +45,10 @@ export interface ClearSimulatedResult {
 export function simulateRobots(data: {
   count?: number
   name_prefix?: string
-  app_id?: string
 }) {
   return http.post<SimulateRobotsResult>('/devices/simulate', {
     count: data.count ?? 1,
     name_prefix: data.name_prefix ?? 'mock-robot',
-    app_id: data.app_id ?? '',
   })
 }
 

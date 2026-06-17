@@ -70,14 +70,7 @@ async def lifespan(app: FastAPI):
 
     # 可选：启动时重连（默认关闭；worker 由 POST /devices/register 按需拉起）
     if settings.device_reconnect_on_startup:
-        import asyncio
-
-        async def _on_status(device_id: str, status: str, error: str = "") -> None:
-            async with AsyncSessionLocal() as session:
-                await DeviceService(session).update_status(device_id, status, error)
-
-        def _status_cb(device_id: str, status: str, error: str) -> None:
-            asyncio.create_task(_on_status(device_id, status, error))
+        from app.services.worker_status_handler import schedule_worker_status_callback
 
         async with AsyncSessionLocal() as db:
             svc = DeviceService(db)
@@ -90,7 +83,7 @@ async def lifespan(app: FastAPI):
                     ws_url=dev.ws_url,
                     target_id=dev.target_id or "",
                     game_device_id=str(extra.get("game_device_id") or ""),
-                    on_status_change=_status_cb,
+                    on_status_change=schedule_worker_status_callback,
                 )
 
     yield

@@ -30,6 +30,14 @@ class TestGroupRoomSettings(BaseModel):
     razz_value: Optional[int] = None
     banker: Optional[int] = None
     room_name: str = ""
+    members_locked: bool = False
+    mock_session_id: str = ""
+    make_deal_done: bool = False
+    stop_reason: str = ""
+    stopped_by_device_id: str = ""
+    active_sessions: List[dict] = Field(default_factory=list)
+    scenario_round_index: Optional[int] = None
+    last_completed_scenario_id: str = ""
 
 
 class TestGroupMemberInput(BaseModel):
@@ -76,17 +84,6 @@ class TestGroupManualCreateRequest(BaseModel):
         return self
 
 
-class TestGroupAutoAssignRequest(BaseModel):
-    app_id: str = Field(..., description="应用内部 ID（app_ids.id）")
-
-
-class TestGroupAutoAssignResponse(BaseModel):
-    assigned_count: int = 0
-    virtual_created: int = 0
-    groups: List[TestGroupOut] = Field(default_factory=list)
-    message: str = ""
-
-
 class BoundScenarioInput(BaseModel):
     test_scenario_id: str
     test_case_id: str = ""
@@ -126,6 +123,52 @@ class TestGroupStartRequest(BaseModel):
     pass
 
 
+class TestGroupStartSessionBrief(BaseModel):
+    device_id: str
+    role_id: int
+    session_id: str
+    worker_started: bool = False
+
+
 class TestGroupStartResponse(BaseModel):
     group: TestGroupOut
     message: str = ""
+    sessions: List[TestGroupStartSessionBrief] = Field(default_factory=list)
+    workers_started: int = 0
+    make_deal_success: bool = False
+    make_deal_message: str = ""
+
+
+class TestGroupRuntimeMember(BaseModel):
+    role_id: int
+    device_id: str
+    device_name: str = ""
+    session_id: str = ""
+    worker_status: str = ""
+    worker_pid: Optional[int] = None
+    session_phase: str = ""
+    current_step: int = 0
+    total_steps: int = 0
+    last_error: str = ""
+    scenario_id: str = ""
+    scenario_title: str = ""
+
+
+class TestGroupRuntimeResponse(BaseModel):
+    group: TestGroupOut
+    started_at: str = ""
+    scenario_round_index: int = 0
+    current_scenario_id: str = ""
+    current_scenario_title: str = ""
+    bound_scenario_count: int = 0
+    members: List[TestGroupRuntimeMember] = Field(default_factory=list)
+
+
+class TestGroupStopRequest(BaseModel):
+    reason: str = Field("", description="中断原因，默认「手动中断」")
+
+
+class TestGroupStopResponse(BaseModel):
+    group: TestGroupOut
+    message: str = ""
+    workers_disconnected: int = 0
