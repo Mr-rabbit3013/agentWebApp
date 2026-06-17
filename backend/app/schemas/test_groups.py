@@ -82,6 +82,7 @@ class TestGroupAutoAssignRequest(BaseModel):
 
 class TestGroupAutoAssignResponse(BaseModel):
     assigned_count: int = 0
+    virtual_created: int = 0
     groups: List[TestGroupOut] = Field(default_factory=list)
     message: str = ""
 

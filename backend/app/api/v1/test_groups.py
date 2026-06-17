@@ -183,10 +183,20 @@ async def auto_assign_test_groups(
         raise HTTPException(status_code=404, detail="应用不存在")
 
     orch = TestGroupOrchestrator(db)
-    assigned_count, groups = await orch.auto_assign(body.app_id)
+    assigned_count, virtual_created, groups = await orch.auto_assign(body.app_id)
     out_groups = [await _to_out(db, g) for g in groups]
-    msg = f"已分配 {assigned_count} 台机器人" if assigned_count else "暂无新机器人可分配"
-    return TestGroupAutoAssignResponse(assigned_count=assigned_count, groups=out_groups, message=msg)
+    if assigned_count:
+        msg = f"已分配 {assigned_count} 台机器人"
+        if virtual_created:
+            msg += f"（含自动创建 {virtual_created} 台虚拟机器人）"
+    else:
+        msg = "暂无新机器人可分配"
+    return TestGroupAutoAssignResponse(
+        assigned_count=assigned_count,
+        virtual_created=virtual_created,
+        groups=out_groups,
+        message=msg,
+    )
 
 
 @router.post("/{group_id}/bind-scenario", response_model=TestGroupOut)

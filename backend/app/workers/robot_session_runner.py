@@ -279,6 +279,46 @@ class RobotSessionRunner:
         )
         return envelope_ok(resp)
 
+    def _cancel_event_wait(self, session_id: str) -> bool:
+        """
+        感知事件处理完成后通知 Robot：取消心跳 wait，进入下一轮 detect_game_perception。
+
+        RPC: game_hall.game_entry_module.cancel_event_wait
+        参数: JSON 字符串 {"device_id": "<本机注册 device_id>"}
+        """
+        device_id = self._self_device_id()
+        payload = {"device_id": device_id}
+        payload_json = json.dumps(payload, ensure_ascii=False)
+
+        self.emit(
+            "rpc",
+            method="cancel_event_wait",
+            session_id=session_id,
+            cloud_params=payload,
+        )
+        env = self._invoke_rpc(
+            class_name="game_hall.game_entry_module",
+            method_name="cancel_event_wait",
+            parameter_types=["str"],
+            params=[payload_json],
+            emit_method="cancel_event_wait",
+        )
+        code = int(env.get("code") or 0)
+        if code != 0:
+            self.emit(
+                "reversal",
+                session_id=session_id,
+                action_type="cancel_event_wait",
+                code=code,
+                message=str(env.get("message") or "cancel_event_wait failed"),
+            )
+            return False
+        return True
+
+    def _notify_reversal_handled(self, session_id: str) -> None:
+        """reversal 事件业务处理结束后，唤醒心跳线程进入下一轮感知。"""
+        self._cancel_event_wait(session_id)
+
     def run_session(self, pending: PendingSession, *, running: Callable[[], bool]) -> None:
         """阶段 3~5：阻塞等待 reversal 事件，轮到我出牌则取动作并 execute_scene_action。"""
         session_id = pending.session_id
@@ -319,10 +359,12 @@ class RobotSessionRunner:
                     robot_role_id,
                     event,
                 )
+                self._notify_reversal_handled(session_id)
 
             elif res_id == EVENT_GAME_OVER:
                 keep_running = self._handle_game_over(session_id, robot_role_id, event)
-
+                self._notify_reversal_handled(session_id)
+                break
             elif res_id == EVENT_GAME_HOSTED:
                 data = _load_reversal_data(text)
                 status = data.get("hosted_status", "")

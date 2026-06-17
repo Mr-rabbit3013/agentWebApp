@@ -125,9 +125,10 @@ class DeviceService:
                 device_id = f"{prefix}-{int(now.timestamp())}-{seq:03d}"
 
             registered_at = now + timedelta(milliseconds=i * 10)
+            label = "虚拟机器人" if prefix.startswith("virtual") else "模拟机器人"
             obj = ClientDeviceModel(
                 device_id=device_id,
-                device_name=f"模拟机器人 #{seq}",
+                device_name=f"{label} #{seq}",
                 ip="127.0.0.1",
                 port=9000 + seq,
                 ws_url=f"ws://127.0.0.1:{9000 + seq}/mock",

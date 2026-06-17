@@ -24,6 +24,20 @@ def _fmt_dt(dt: datetime | None) -> str:
 ACTIVE_GROUP_STATUSES = ("forming", "ready", "running")
 
 
+def _bound_scenario_entries(group: TestGroupModel) -> list[dict]:
+    raw = group.bound_scenarios if isinstance(group.bound_scenarios, list) else []
+    entries = [
+        x
+        for x in raw
+        if isinstance(x, dict) and str(x.get("test_scenario_id") or "").strip()
+    ]
+    if entries:
+        return entries
+    if group.test_scenario_id:
+        return [{"test_scenario_id": str(group.test_scenario_id), "title": group.name or ""}]
+    return []
+
+
 def _normalize_group_settings(raw: dict | None) -> dict:
     data = raw if isinstance(raw, dict) else {}
     return {
@@ -229,6 +243,53 @@ class TestGroupService:
         await self.db.commit()
         await self.db.refresh(group)
         return group
+
+    async def find_running_group_for_device(self, device_id: str) -> Optional[TestGroupModel]:
+        """查找设备所在且状态为 running 的测试组。"""
+        result = await self.db.execute(
+            select(TestGroupModel)
+            .join(TestGroupMemberModel, TestGroupMemberModel.group_id == TestGroupModel.id)
+            .where(
+                TestGroupMemberModel.device_id == device_id.strip(),
+                TestGroupModel.status == "running",
+            )
+            .options(selectinload(TestGroupModel.members))
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
+    async def resolve_next_scenario(
+        self,
+        group: TestGroupModel,
+        current_scenario_id: str,
+    ) -> Optional[tuple[str, str]]:
+        """当前场景完成后，返回 (下一场景 ID, 标题)；无下一场则标记测试组 completed。"""
+        entries = _bound_scenario_entries(group)
+        ids = [str(e.get("test_scenario_id") or "").strip() for e in entries]
+        if not ids:
+            return None
+        cur = current_scenario_id.strip()
+        try:
+            cur_idx = ids.index(cur)
+        except ValueError:
+            return None
+        next_idx = cur_idx + 1
+        if next_idx >= len(ids):
+            group.status = "completed"
+            group.updated_at = _utcnow()
+            await self.db.commit()
+            await self.db.refresh(group)
+            return None
+        nxt = entries[next_idx]
+        settings = dict(group.settings if isinstance(group.settings, dict) else {})
+        settings["scenario_round_index"] = next_idx
+        settings["last_completed_scenario_id"] = cur
+        group.settings = settings
+        group.updated_at = _utcnow()
+        await self.db.commit()
+        await self.db.refresh(group)
+        title = str(nxt.get("title") or nxt.get("test_case_title") or "")
+        return str(nxt.get("test_scenario_id") or "").strip(), title
 
     async def start_test(self, group_id: str) -> Optional[TestGroupModel]:
         group = await self.get_by_id(group_id)

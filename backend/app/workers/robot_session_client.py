@@ -41,8 +41,19 @@ class RobotSessionClient:
     def get_enter_game(self, device_id: str) -> dict[str, Any]:
         return self._request("GET", "/robot-sessions/enter-game", params={"device_id": device_id})
 
-    def get_ready_game(self, device_id: str) -> dict[str, Any]:
-        return self._request("GET", "/robot-sessions/ready-game", params={"device_id": device_id})
+    def get_ready_game(self, device_id: str, *, include_room_id: bool = False) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            "/robot-sessions/ready-game",
+            params={"device_id": device_id, "include_room_id": include_room_id},
+        )
+
+    def start_next_round(self, session_id: str, device_id: str, *, trigger_make_deal: bool = True) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/robot-sessions/{session_id}/next-round",
+            json_body={"device_id": device_id, "trigger_make_deal": trigger_make_deal},
+        )
 
     def get_status(self, session_id: str) -> dict[str, Any]:
         return self._request("GET", f"/robot-sessions/{session_id}")

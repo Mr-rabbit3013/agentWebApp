@@ -58,6 +58,7 @@ export interface AppScenarioLibraryItem {
 
 export interface TestGroupAutoAssignResult {
   assigned_count: number
+  virtual_created?: number
   groups: TestGroup[]
   message: string
 }

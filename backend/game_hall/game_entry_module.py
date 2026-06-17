@@ -278,3 +278,50 @@ def execute_scene_action(action_payload_json: str) -> dict[str, Any]:
             "duration_ms": 120,
         }
     )
+
+
+def start_next_round(device_id: str, match_id: str = "") -> dict[str, Any]:
+    """
+    开始下一局：按优先级匹配 UI — 1) 继续游戏 2) 快速开始 3) 准备。
+
+    match_id: 可选对局 ID（上一局 session_id）。
+    """
+    _log_cloud_params(
+        "start_next_round",
+        {"device_id": device_id, "match_id": match_id or ""},
+    )
+    # Mock 默认命中最高优先级按钮
+    action = "继续游戏"
+    return _ok(
+        {
+            "action": action,
+            "device_id": str(device_id or ""),
+            "match_id": str(match_id or ""),
+        }
+    )
+
+
+def cancel_event_wait(data: str) -> dict[str, Any]:
+    """
+    取消心跳线程阻塞，强制进入下一轮 detect_game_perception。
+
+    data: JSON 字符串，如 {"device_id": "<device_id>"}；device_id 不传则取消当前全局心跳等待。
+    """
+    payload: dict[str, Any] = {}
+    if isinstance(data, str) and data.strip():
+        try:
+            parsed = json.loads(data)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except json.JSONDecodeError:
+            _log_cloud_params("cancel_event_wait", {"error": "invalid json", "raw": data})
+            return _fail(9001, "invalid cancel_event_wait payload")
+    elif isinstance(data, dict):
+        payload = data
+
+    device_id = str(payload.get("device_id") or "").strip()
+    _log_cloud_params("cancel_event_wait", payload or {"device_id": device_id})
+
+    # Mock / 本地无心跳发布者时直接成功，便于联调
+    robot_id = device_id or "mock-device"
+    return _ok({"robot_id": robot_id}, message="已取消心跳等待")

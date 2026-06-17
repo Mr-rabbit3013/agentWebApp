@@ -3016,7 +3016,7 @@ async function handleMockRobotRun() {
         </header>
         <div v-loading="testGroupsLoading" class="resource-body">
           <p v-if="selectedApp && selectedApp.role_count" class="test-group-hint">
-            需要 {{ selectedApp.role_count }} 台机器人 · 按注册顺序分配 0~{{ selectedApp.role_count - 1 }}
+            需要 {{ selectedApp.role_count }} 台机器人 · 真实机器人不足时自动用虚拟机器人凑满一桌
           </p>
           <template v-if="testGroups.length">
             <div v-for="grp in testGroups" :key="grp.id" class="test-group-row">

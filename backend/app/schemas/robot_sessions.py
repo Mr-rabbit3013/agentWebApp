@@ -27,6 +27,7 @@ ROBOT_ERR_INIT_FAILED = 2002
 ROBOT_ERR_INVALID_PERCEPTION = 2003
 ROBOT_ERR_NO_PENDING_ACTION = 2004
 ROBOT_ERR_ACTION_FAILED = 2005
+ROBOT_ERR_NEXT_ROUND = 2006
 ROBOT_ERR_INTERNAL = 5000
 
 
@@ -123,15 +124,23 @@ class RobotReadyGameData(RobotInitCommandPayload):
     """阶段 2 ready_game RPC 入参（Worker 按 device_id 拉取；session_id 仅用于上报）。"""
 
     session_id: str = Field(..., description="Worker 上报事件用，不下发 Robot")
+    RoomID: Optional[int] = Field(None, description="首局准备时下发 Robot 的房间 ID")
 
 
-def ready_game_payload_for_robot(data: RobotReadyGameData | dict[str, Any]) -> dict[str, Any]:
+def ready_game_payload_for_robot(
+    data: RobotReadyGameData | dict[str, Any],
+    *,
+    include_room_id: bool = True,
+) -> dict[str, Any]:
     """转为 invoke_native_method ready_game 的 dict 参数（不含 session_id）。"""
     if isinstance(data, RobotReadyGameData):
         payload = data.model_dump()
     else:
         payload = dict(data)
     payload.pop("session_id", None)
+    if not include_room_id:
+        payload.pop("RoomID", None)
+        payload.pop("room_id", None)
     return payload
 
 
@@ -276,6 +285,30 @@ class RobotPendingSessionData(BaseModel):
     phase: SessionPhase = "enter_game"
 
 
+class RobotNextRoundRequest(BaseModel):
+    """Worker 一局结束后请求开启下一场景测试。"""
+
+    device_id: str = Field("", description="Worker 设备 ID，空则使用会话绑定设备")
+    trigger_make_deal: bool = Field(True, description="是否为下一场景调用造牌")
+
+
+class RobotMockMakeDealBrief(BaseModel):
+    success: bool = False
+    message: str = ""
+
+
+class RobotNextRoundData(BaseModel):
+    has_next: bool = False
+    previous_session_id: str = ""
+    next_session_id: str = ""
+    next_scenario_id: str = ""
+    scenario_title: str = ""
+    completed_scenario_id: str = ""
+    test_group_id: str = ""
+    test_group_completed: bool = False
+    make_deal: RobotMockMakeDealBrief = Field(default_factory=RobotMockMakeDealBrief)
+
+
 # ---- Mock 测试 ----
 
 
@@ -295,11 +328,6 @@ class RobotMockEnterTestMatchRequest(BaseModel):
     game_device_id: str = Field("", description="空则从设备 extra 读取")
     trigger_make_deal: bool = Field(True, description="是否调用造牌服务")
     reconnect_worker: bool = Field(True, description="是否重启 worker 以触发 enter_game/ready_game")
-
-
-class RobotMockMakeDealBrief(BaseModel):
-    success: bool = False
-    message: str = ""
 
 
 class RobotMockEnterTestMatchData(BaseModel):

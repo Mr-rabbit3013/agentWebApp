@@ -30,6 +30,7 @@ from app.schemas.robot_sessions import (
     ROBOT_ERR_NO_PENDING_ACTION,
     ROBOT_ERR_SESSION_NOT_FOUND,
     InitCommandPayload,
+    ROBOT_ERR_NEXT_ROUND,
     RobotActionResultData,
     RobotEnterGameData,
     RobotInitCommandData,
@@ -40,6 +41,7 @@ from app.schemas.robot_sessions import (
     RobotMockRunData,
     RobotMockTickData,
     RobotNextActionData,
+    RobotNextRoundData,
     RobotPerceptionData,
     RobotRpcResponse,
     RobotSessionStartData,
@@ -53,6 +55,7 @@ from app.services.card_type_played_service import CardTypePlayedService
 from app.services.card_type_service import card_type_service
 from app.services.device_service import DeviceService
 from app.services.device_ws_manager import device_ws_manager
+from app.services.test_group_service import TestGroupService
 
 logger = logging.getLogger(__name__)
 
@@ -826,6 +829,105 @@ class RobotSessionService:
             if s.device_id == device_id and s.phase not in ("completed", "failed")
         ]
 
+    async def prepare_next_round(
+        self,
+        session_id: str,
+        *,
+        device_id: str = "",
+        trigger_make_deal: bool = True,
+    ) -> RobotRpcResponse[RobotNextRoundData]:
+        """一局结束后：推进测试组到下一场景并创建新的 enter_game 会话。"""
+        state = self.require_session(session_id)
+        if not state:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_SESSION_NOT_FOUND,
+                message="session not found",
+                data=None,
+            )
+
+        resolved_device_id = device_id.strip() or state.device_id
+        if resolved_device_id != state.device_id:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_INVALID_BINDING,
+                message="device_id mismatch",
+                data=None,
+            )
+
+        if state.phase not in ("completed", "failed"):
+            state.phase = "completed"
+            state.touch()
+
+        completed_scenario_id = state.scenario_id
+        tg_svc = TestGroupService(self.db)
+        group = await tg_svc.find_running_group_for_device(resolved_device_id)
+        if not group:
+            return RobotRpcResponse(
+                data=RobotNextRoundData(
+                    has_next=False,
+                    previous_session_id=session_id,
+                    completed_scenario_id=completed_scenario_id,
+                )
+            )
+
+        next_info = await tg_svc.resolve_next_scenario(group, completed_scenario_id)
+        if not next_info:
+            return RobotRpcResponse(
+                data=RobotNextRoundData(
+                    has_next=False,
+                    previous_session_id=session_id,
+                    completed_scenario_id=completed_scenario_id,
+                    test_group_id=group.id,
+                    test_group_completed=group.status == "completed",
+                )
+            )
+
+        next_scenario_id, scenario_title = next_info
+        start_resp = await self.start_session(
+            device_id=resolved_device_id,
+            scenario_id=next_scenario_id,
+            robot_role_id=state.robot_role_id,
+            game_device_id=state.game_device_id,
+            mock_mode=state.mock_mode,
+            skip_connection_check=True,
+        )
+        if start_resp.code != 0 or not start_resp.data:
+            return RobotRpcResponse(
+                code=start_resp.code or ROBOT_ERR_NEXT_ROUND,
+                message=start_resp.message or "start next session failed",
+                data=None,
+            )
+
+        make_deal_brief = RobotMockMakeDealBrief()
+        if trigger_make_deal:
+            try:
+                scenario = await self._load_scenario(next_scenario_id)
+                make_deal_brief = await self._trigger_make_deal_for_scenario(scenario)
+            except Exception as exc:
+                make_deal_brief = RobotMockMakeDealBrief(success=False, message=str(exc))
+
+        # 续局：Robot 已在桌内，跳过 enter_game/ready_game，直接进入出牌感知阶段
+        new_state = self.require_session(start_resp.data.session_id)
+        if new_state:
+            init_cmd = await self._rebuild_init_command(new_state)
+            if init_cmd:
+                new_state.init_command = init_cmd
+                new_state.scene_role_id = init_cmd.scene_role_id or new_state.scene_role_id
+            new_state.phase = "perception_wait"
+            new_state.touch()
+
+        return RobotRpcResponse(
+            data=RobotNextRoundData(
+                has_next=True,
+                previous_session_id=session_id,
+                next_session_id=start_resp.data.session_id,
+                next_scenario_id=next_scenario_id,
+                scenario_title=scenario_title,
+                completed_scenario_id=completed_scenario_id,
+                test_group_id=group.id,
+                make_deal=make_deal_brief,
+            )
+        )
+
     def _pick_enter_game_session(self, device_id: str) -> RobotSessionState | None:
         items = [s for s in self.list_pending_for_device(device_id) if s.phase == "enter_game"]
         if not items:
@@ -857,7 +959,12 @@ class RobotSessionService:
         items.sort(key=lambda s: s.updated_at or "")
         return items[0]
 
-    async def get_ready_game_for_device(self, device_id: str) -> RobotRpcResponse[RobotReadyGameData]:
+    async def get_ready_game_for_device(
+        self,
+        device_id: str,
+        *,
+        include_room_id: bool = False,
+    ) -> RobotRpcResponse[RobotReadyGameData]:
         """Worker 阶段 2：按 device_id 获取 ready_game 所需初始化命令 dict。"""
         state = self._pick_ready_game_session(device_id.strip())
         if not state:
@@ -879,12 +986,26 @@ class RobotSessionService:
         state.scene_role_id = init_cmd.scene_role_id or state.scene_role_id
         state.touch()
         robot_cmd = init_command_to_robot(init_cmd)
+        room_id: int | None = None
+        if include_room_id:
+            room_id = await self._resolve_room_id_for_device(device_id.strip())
         return RobotRpcResponse(
             data=RobotReadyGameData(
                 session_id=state.session_id,
+                RoomID=room_id,
                 **robot_cmd.model_dump(),
             )
         )
+
+    async def _resolve_room_id_for_device(self, device_id: str) -> int:
+        """首局 ready_game：优先测试组 settings.room_id，否则全局默认。"""
+        group = await TestGroupService(self.db).find_running_group_for_device(device_id)
+        if group:
+            cfg = group.settings if isinstance(group.settings, dict) else {}
+            rid = cfg.get("room_id")
+            if rid is not None:
+                return int(rid)
+        return int(settings.make_deal_room_id)
 
     async def mock_start(
         self,

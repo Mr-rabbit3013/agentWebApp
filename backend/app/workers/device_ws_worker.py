@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from engine_core import cloud_rpa_context
+from engine_api.remote.remote_controller import invoke_native_method
 
 # 使 invoke_native_method 能解析 backend/game_hall.game_entry_module
 _BACKEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -98,7 +99,6 @@ def _pick_pending_session(client: RobotSessionClient, device_id: str) -> Pending
 
 def _try_enter_game(
         client: RobotSessionClient,
-        invoke: Any,
         *,
         device_id: str,
 ) -> bool:
@@ -123,7 +123,7 @@ def _try_enter_game(
         return False
 
     _emit("rpc", method="enter_game_hall", cloud_params=data)
-    raw = invoke(
+    raw = invoke_native_method(
         className="game_hall.game_entry_module",
         methodName="enter_game_hall",
         parameterTypes=["str"],
@@ -158,12 +158,12 @@ def _try_enter_game(
 
 def _try_ready_game(
         client: RobotSessionClient,
-        invoke: Any,
         *,
         device_id: str,
+        include_room_id: bool = False,
 ) -> bool:
     """GET /ready-game → invoke_native_method(ready_game, dict) → 上报 perception_wait。"""
-    resp = client.get_ready_game(device_id)
+    resp = client.get_ready_game(device_id, include_room_id=include_room_id)
     if not envelope_ok(resp):
         _emit(
             "invoke",
@@ -182,9 +182,9 @@ def _try_ready_game(
     if not sid:
         return False
 
-    rpc_payload = ready_game_payload_for_robot(data)
+    rpc_payload = ready_game_payload_for_robot(data, include_room_id=include_room_id)
     _emit("rpc", method="ready_game", cloud_params=rpc_payload)
-    raw = invoke(
+    raw = invoke_native_method(
         className="game_hall.game_entry_module",
         methodName="ready_game",
         parameterTypes=["str"],
@@ -215,6 +215,66 @@ def _try_ready_game(
         message=report.get("message", ""),
     )
     return envelope_ok(report)
+
+
+def _try_start_next_round(
+    client: RobotSessionClient,
+    *,
+    device_id: str,
+    session_id: str,
+) -> bool:
+    """POST /next-round 开启下一场景 → invoke_native_method(start_next_round) 通知 Robot。"""
+    resp = client.start_next_round(session_id, device_id)
+    data = envelope_data(resp) if envelope_ok(resp) else {}
+    if not isinstance(data, dict):
+        data = {}
+    has_next = bool(data.get("has_next"))
+    next_session_id = str(data.get("next_session_id") or "")
+
+    if not envelope_ok(resp):
+        _emit(
+            "invoke",
+            method="start_next_round",
+            code=int(resp.get("code") or 2006),
+            message=str(resp.get("message") or "prepare next round failed"),
+            has_next=has_next,
+            next_session_id=next_session_id,
+        )
+
+    match_id = session_id
+    _emit("rpc", method="start_next_round", cloud_params={"device_id": device_id, "match_id": match_id})
+    raw = invoke_native_method(
+        className="game_hall.game_entry_module",
+        methodName="start_next_round",
+        parameterTypes=["str", "str"],
+        params=[device_id, match_id],
+    )
+    env = normalize_robot_rpc(raw)
+    robot_action = ""
+    env_data = env.get("data")
+    if isinstance(env_data, dict):
+        robot_action = str(env_data.get("action") or "")
+
+    _emit(
+        "invoke",
+        method="start_next_round",
+        code=env.get("code", 0),
+        message=env.get("message", ""),
+        action=robot_action,
+        has_next=has_next,
+        next_session_id=next_session_id,
+        previous_session_id=session_id,
+    )
+    if env.get("code") != 0:
+        if has_next and next_session_id:
+            client.report_event(
+                next_session_id,
+                phase="failed",
+                code=2006,
+                message=str(env.get("message") or "start_next_round failed"),
+            )
+        return False
+    return True
 
 
 def main() -> int:
@@ -250,7 +310,6 @@ def main() -> int:
 
     try:
         from engine_core.app import async_main_with_websocket
-        from engine_api.remote.remote_controller import invoke_native_method
 
         async_main_with_websocket(
             targetId=args.target_id,
@@ -277,24 +336,37 @@ def main() -> int:
                     time.sleep(max(0.5, args.pending_poll_sec))
                     continue
 
+                cloud_rpa_context.RPC_TIMEOUT  = 30000.0
+                cloud_rpa_context.WAIT_TIMEOUT = 30000.0
+                cloud_rpa_context.FIND_TIMEOUT = 30000.0
+
                 if not pending.game_device_id:
                     pending.game_device_id = device_ctx.extra.get("game_device_id", "")
 
-                cloud_rpa_context.RPC_TIMEOUT  = 3000.0
-                cloud_rpa_context.WAIT_TIMEOUT = 3000.0
-                cloud_rpa_context.FIND_TIMEOUT = 3000.0
-
-                # 建连后立即：enter_game → ready_game
-                _try_enter_game(
-                    client,
-                    invoke_native_method,
-                    device_id=device_ctx.device_id,
-                )
-                _try_ready_game(
-                    client,
-                    invoke_native_method,
-                    device_id=device_ctx.device_id,
-                )
+                # 首局 enter_game：进厅 → 准备（带 RoomID）；续局 perception_wait 跳过
+                need_enter = pending.phase == "enter_game"
+                if need_enter:
+                    if not _try_enter_game(
+                        client,
+                        device_id=device_ctx.device_id,
+                    ):
+                        time.sleep(max(0.5, args.pending_poll_sec))
+                        continue
+                    if not _try_ready_game(
+                        client,
+                        device_id=device_ctx.device_id,
+                        include_room_id=True,
+                    ):
+                        time.sleep(max(0.5, args.pending_poll_sec))
+                        continue
+                elif pending.phase == "init_command":
+                    if not _try_ready_game(
+                        client,
+                        device_id=device_ctx.device_id,
+                        include_room_id=False,
+                    ):
+                        time.sleep(max(0.5, args.pending_poll_sec))
+                        continue
 
                 _emit("status", "connected")
                 _emit(
@@ -317,6 +389,12 @@ def main() -> int:
                     robot_role_id=pending.robot_role_id,
                 )
                 runner.run_session(pending, running=lambda: running)
+                # 牌局结束：通知 Robot 开下一局场景（后端同时创建 perception_wait 续局会话）
+                _try_start_next_round(
+                    client,
+                    device_id=device_ctx.device_id,
+                    session_id=pending.session_id,
+                )
                 active_session_id = None
                 continue
 

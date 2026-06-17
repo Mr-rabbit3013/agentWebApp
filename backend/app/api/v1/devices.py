@@ -187,7 +187,7 @@ async def simulate_devices(
     assigned_count = 0
     if (body.app_id or "").strip():
         orch = TestGroupOrchestrator(db)
-        assigned_count, _ = await orch.auto_assign(body.app_id.strip())
+        assigned_count, _, _ = await orch.auto_assign(body.app_id.strip())
 
     return SimulateDeviceResponse(
         message=f"已模拟加入 {len(created)} 台机器人",

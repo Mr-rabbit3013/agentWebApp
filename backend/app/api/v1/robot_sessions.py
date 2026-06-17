@@ -17,6 +17,8 @@ from app.schemas.robot_sessions import (
     RobotMockEnterTestMatchRequest,
     RobotMockTickData,
     RobotNextActionData,
+    RobotNextRoundData,
+    RobotNextRoundRequest,
     RobotPendingSessionData,
     RobotPerceptionData,
     RobotPerceptionRequest,
@@ -101,10 +103,31 @@ async def get_enter_game_by_device(
 @router.get("/ready-game", response_model=RobotRpcResponse[RobotReadyGameData])
 async def get_ready_game_by_device(
     device_id: str = Query(..., description="Worker 阶段 2：按设备拉取 ready_game 初始化命令"),
+    include_room_id: bool = Query(
+        False,
+        description="首局进桌准备为 true，下发 RoomID；续局/重试准备为 false",
+    ),
     db: AsyncSession = Depends(get_db),
 ) -> RobotRpcResponse[RobotReadyGameData]:
     """Worker 准备游戏：返回 init_command 结构 dict，供 invoke_native_method ready_game 下发 Robot。"""
-    return await _svc(db).get_ready_game_for_device(device_id.strip())
+    return await _svc(db).get_ready_game_for_device(
+        device_id.strip(),
+        include_room_id=include_room_id,
+    )
+
+
+@router.post("/{session_id}/next-round", response_model=RobotRpcResponse[RobotNextRoundData])
+async def prepare_next_round(
+    session_id: str,
+    body: RobotNextRoundRequest,
+    db: AsyncSession = Depends(get_db),
+) -> RobotRpcResponse[RobotNextRoundData]:
+    """Worker 一局结束后：推进测试组下一场景并创建新 enter_game 会话。"""
+    return await _svc(db).prepare_next_round(
+        session_id,
+        device_id=body.device_id.strip(),
+        trigger_make_deal=body.trigger_make_deal,
+    )
 
 
 @router.get("/{session_id}", response_model=RobotRpcResponse[RobotSessionStatusData])

@@ -16,16 +16,16 @@ langchain-core>=0.3.0
 langchain-community>=0.3.0
 langchain-openai>=0.2.0
 
-# 向量存储
+# Vector store
 faiss-cpu>=1.9.0
 
 # DashScope embeddings
 dashscope>=1.20.0
 
-# WebSocket（engine_core 未安装时的备用长连接）
-websockets>=13.0
+# WebSocket (fallback when engine_core is not installed)
+websockets>=13.0,<16
 
-# engine_core / engine_api / enginebridge 由 backend/libs/*.whl 在启动时自动安装（需 Python 3.9）
+# engine_core / engine_api / enginebridge: installed from backend/libs/*.whl at startup (Python 3.9)
 aliyun-python-sdk-core==2.16.0
 aliyun-python-sdk-kms==2.16.5
 annotated-types==0.7.0
@@ -122,10 +122,7 @@ typing_extensions==4.15.0
 tzdata==2025.2
 urllib3==2.5.0
 websocket-client==1.9.0
-websockets==14.1
 websockify==0.13.0
 Werkzeug==2.3.7
 zipp==3.23.0
 zstandard==0.25.0
-oss2
-websockets~=15.0.1
