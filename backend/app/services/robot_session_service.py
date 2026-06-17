@@ -36,6 +36,8 @@ from app.schemas.robot_sessions import (
     RobotEnterGameData,
     RobotInitCommandData,
     RobotReadyGameData,
+    RobotIntoRoomTurnMarkData,
+    RobotIntoRoomTurnQueryData,
     RobotMockEnterTestMatchData,
     RobotMockMakeDealBrief,
     RobotMockTestGroupBrief,
@@ -63,6 +65,22 @@ logger = logging.getLogger(__name__)
 
 # 进程内会话缓存（文档 §9；生产可换 Redis）
 _SESSIONS: dict[str, "RobotSessionState"] = {}
+
+
+@dataclass
+class ReadyRoomGateState:
+    """测试组进房 ready_game 顺序闸门（按 role_id 0→1→2… 串行）。"""
+
+    gate_key: str
+    role_count: int
+    current_turn: int = 0
+
+
+_READY_GATES: dict[str, ReadyRoomGateState] = {}
+
+
+def _ready_gate_key_for_group(test_group_id: str) -> str:
+    return f"tg:{test_group_id.strip()}:entry"
 
 
 def _utcnow_str() -> str:
@@ -1003,6 +1021,191 @@ class RobotSessionService:
             )
         )
 
+    def _pick_into_room_session(self, device_id: str) -> RobotSessionState | None:
+        """进房排队：enter_game 或 init_command 阶段均可查询。"""
+        items = [
+            s
+            for s in self.list_pending_for_device(device_id)
+            if s.phase in ("enter_game", "init_command")
+        ]
+        if not items:
+            return None
+        phase_rank = {"enter_game": 0, "init_command": 1}
+        items.sort(key=lambda s: (phase_rank.get(s.phase, 9), s.updated_at or ""))
+        return items[0]
+
+    @staticmethod
+    def init_ready_room_gate(test_group_id: str, role_count: int) -> None:
+        """测试组开局时重置进房顺序闸门。"""
+        gid = test_group_id.strip()
+        if not gid:
+            return
+        key = _ready_gate_key_for_group(gid)
+        rc = max(1, int(role_count or 1))
+        _READY_GATES[key] = ReadyRoomGateState(gate_key=key, role_count=rc, current_turn=0)
+        logger.info("ready room gate init: %s role_count=%s", key, rc)
+
+    @staticmethod
+    def clear_ready_room_gate_for_group(test_group_id: str) -> None:
+        gid = test_group_id.strip()
+        if not gid:
+            return
+        key = _ready_gate_key_for_group(gid)
+        _READY_GATES.pop(key, None)
+
+    def _ensure_ready_gate(self, state: RobotSessionState) -> ReadyRoomGateState | None:
+        gid = (state.test_group_id or "").strip()
+        if not gid:
+            return None
+        key = _ready_gate_key_for_group(gid)
+        gate = _READY_GATES.get(key)
+        if gate is None:
+            gate = ReadyRoomGateState(
+                gate_key=key,
+                role_count=max(1, int(state.role_count or 1)),
+                current_turn=0,
+            )
+            _READY_GATES[key] = gate
+        return gate
+
+    def query_into_room_turn(
+        self,
+        device_id: str,
+        robot_role_id: str,
+    ) -> RobotRpcResponse[RobotIntoRoomTurnQueryData]:
+        """Worker 轮询：当前角色是否可执行 into_room。"""
+        state = self._pick_into_room_session(device_id.strip())
+        if not state:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_SESSION_NOT_FOUND,
+                message="no pending session for ready gate",
+                data=None,
+            )
+
+        try:
+            role_int = int(str(robot_role_id).strip())
+        except ValueError:
+            return RobotRpcResponse(code=ROBOT_ERR_INVALID_BINDING, message="invalid robot_role_id", data=None)
+
+        if str(role_int) != str(state.robot_role_id):
+            return RobotRpcResponse(
+                code=ROBOT_ERR_INVALID_BINDING,
+                message=f"robot_role_id mismatch, session expects {state.robot_role_id}",
+                data=None,
+            )
+
+        gate = self._ensure_ready_gate(state)
+        if gate is None:
+            return RobotRpcResponse(
+                data=RobotIntoRoomTurnQueryData(
+                    can_proceed=True,
+                    current_turn_role=role_int,
+                    robot_role_id=str(role_int),
+                    role_count=1,
+                    gate_id="",
+                    message="solo session, no gate",
+                )
+            )
+
+        can_proceed = role_int == gate.current_turn
+        waiting = max(0, role_int - gate.current_turn) if role_int > gate.current_turn else 0
+        msg = "可以进房" if can_proceed else f"等待角色 {gate.current_turn} 先进房"
+        return RobotRpcResponse(
+            data=RobotIntoRoomTurnQueryData(
+                can_proceed=can_proceed,
+                current_turn_role=gate.current_turn,
+                robot_role_id=str(role_int),
+                role_count=gate.role_count,
+                gate_id=gate.gate_key,
+                message=msg,
+                waiting_ahead=waiting,
+            )
+        )
+
+    def mark_into_room_turn_done(
+        self,
+        device_id: str,
+        robot_role_id: str,
+        session_id: str = "",
+    ) -> RobotRpcResponse[RobotIntoRoomTurnMarkData]:
+        """Worker into_room 成功后上报，放行下一顺位角色。"""
+        state: RobotSessionState | None = None
+        sid = session_id.strip()
+        if sid:
+            state = self.require_session(sid)
+        if not state:
+            state = self._pick_into_room_session(device_id.strip())
+        if not state:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_SESSION_NOT_FOUND,
+                message="no pending session for ready gate mark",
+                data=None,
+            )
+
+        if sid and sid != state.session_id:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_INVALID_BINDING,
+                message="session_id mismatch",
+                data=None,
+            )
+
+        try:
+            role_int = int(str(robot_role_id).strip())
+        except ValueError:
+            return RobotRpcResponse(code=ROBOT_ERR_INVALID_BINDING, message="invalid robot_role_id", data=None)
+
+        if str(role_int) != str(state.robot_role_id):
+            return RobotRpcResponse(
+                code=ROBOT_ERR_INVALID_BINDING,
+                message=f"robot_role_id mismatch, session expects {state.robot_role_id}",
+                data=None,
+            )
+
+        gate = self._ensure_ready_gate(state)
+        if gate is None:
+            return RobotRpcResponse(
+                data=RobotIntoRoomTurnMarkData(
+                    marked=True,
+                    next_turn_role=-1,
+                    role_count=1,
+                    message="solo session, no gate",
+                )
+            )
+
+        if role_int < gate.current_turn:
+            return RobotRpcResponse(
+                data=RobotIntoRoomTurnMarkData(
+                    marked=True,
+                    next_turn_role=gate.current_turn,
+                    role_count=gate.role_count,
+                    message="already marked",
+                )
+            )
+
+        if role_int != gate.current_turn:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_INVALID_BINDING,
+                message=f"not your turn, waiting for role {gate.current_turn}",
+                data=None,
+            )
+
+        gate.current_turn += 1
+        next_turn = gate.current_turn if gate.current_turn < gate.role_count else -1
+        logger.info(
+            "ready room gate mark: %s role=%s next_turn=%s",
+            gate.gate_key,
+            role_int,
+            next_turn,
+        )
+        return RobotRpcResponse(
+            data=RobotIntoRoomTurnMarkData(
+                marked=True,
+                next_turn_role=next_turn,
+                role_count=gate.role_count,
+                message="ok" if next_turn >= 0 else "all roles entered",
+            )
+        )
+
     async def _resolve_room_id_for_device(self, device_id: str) -> int:
         """首局 ready_game：优先测试组 settings.room_id，否则全局默认。"""
         group = await TestGroupService(self.db).find_running_group_for_device(device_id)
@@ -1458,6 +1661,7 @@ class RobotSessionService:
         ]
         for sid in removed:
             _SESSIONS.pop(sid, None)
+        RobotSessionService.clear_ready_room_gate_for_group(gid)
         return len(removed)
 
     @staticmethod

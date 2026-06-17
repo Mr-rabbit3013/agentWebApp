@@ -389,6 +389,8 @@ class TestGroupOrchestrator:
             group.updated_at = datetime.now(timezone.utc)
             await self.db.commit()
 
+        RobotSessionService.init_ready_room_gate(group_id, group.role_count if group else len(session_rows))
+
         return session_rows, make_deal_brief
 
     async def launch_group_test(self, group_id: str) -> TestGroupLaunchResult:
@@ -499,6 +501,8 @@ class TestGroupOrchestrator:
         updated.updated_at = updated.updated_at
         await self.db.commit()
         await self.db.refresh(updated)
+
+        RobotSessionService.init_ready_room_gate(group_id, updated.role_count or len(members))
 
         refreshed = await self.group_svc.get_by_id(group_id)
         if not refreshed:

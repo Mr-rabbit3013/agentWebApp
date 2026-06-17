@@ -23,6 +23,9 @@ from app.schemas.robot_sessions import (
     RobotPerceptionData,
     RobotPerceptionRequest,
     RobotReadyGameData,
+    RobotIntoRoomTurnMarkData,
+    RobotIntoRoomTurnMarkRequest,
+    RobotIntoRoomTurnQueryData,
     RobotRpcResponse,
     RobotSessionEventRequest,
     RobotSessionStartData,
@@ -113,6 +116,29 @@ async def get_ready_game_by_device(
     return await _svc(db).get_ready_game_for_device(
         device_id.strip(),
         include_room_id=include_room_id,
+    )
+
+
+@router.get("/into-room-turn", response_model=RobotRpcResponse[RobotIntoRoomTurnQueryData])
+async def query_into_room_turn(
+    device_id: str = Query(..., description="机器人设备 ID"),
+    robot_role_id: str = Query(..., description="本机绑定角色编号 0..N-1"),
+    db: AsyncSession = Depends(get_db),
+) -> RobotRpcResponse[RobotIntoRoomTurnQueryData]:
+    """Worker 查询是否轮到本角色执行 into_room（测试组内按 0→1→2 串行）。"""
+    return _svc(db).query_into_room_turn(device_id.strip(), robot_role_id.strip())
+
+
+@router.post("/into-room-turn/done", response_model=RobotRpcResponse[RobotIntoRoomTurnMarkData])
+async def mark_into_room_turn_done(
+    body: RobotIntoRoomTurnMarkRequest,
+    db: AsyncSession = Depends(get_db),
+) -> RobotRpcResponse[RobotIntoRoomTurnMarkData]:
+    """Worker into_room 成功后上报，放行下一顺位机器人进房。"""
+    return _svc(db).mark_into_room_turn_done(
+        body.device_id.strip(),
+        body.robot_role_id.strip(),
+        body.session_id.strip(),
     )
 
 

@@ -85,6 +85,35 @@ def enter_game_hall(context: Any) -> dict[str, Any]:
     )
 
 
+def into_room(context: Any) -> dict[str, Any]:
+    """Worker 按顺位进入游戏房间；context 为 {"device_id": "...", "RoomID": 123}。"""
+    if not isinstance(context, dict):
+        _log_cloud_params("into_room", {"error": "invalid context type", "raw": context})
+        return _fail(2001, "into_room expects dict context")
+
+    _log_cloud_params("into_room", context)
+    device_id = str(context.get("device_id") or "")
+    room_id = context.get("RoomID")
+    if room_id is None:
+        room_id = context.get("room_id")
+    try:
+        room_id_int = int(room_id) if room_id is not None else 0
+    except (TypeError, ValueError):
+        return _fail(2001, "into_room requires valid RoomID")
+
+    if not device_id.strip():
+        return _fail(2001, "into_room requires device_id")
+
+    return _ok(
+        {
+            "device_id": device_id,
+            "RoomID": room_id_int,
+            "entered": True,
+            "room_state": "in_room",
+        }
+    )
+
+
 def ready_game(context: Any) -> dict[str, Any]:
     """Worker GET /ready-game 下发的 dict，执行准备游戏。"""
     if not isinstance(context, dict):

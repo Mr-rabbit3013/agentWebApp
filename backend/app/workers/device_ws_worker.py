@@ -13,7 +13,7 @@ import os
 import signal
 import sys
 import time
-from typing import Any
+from typing import Any, Callable
 
 from engine_core import cloud_rpa_context
 from engine_api.remote.remote_controller import invoke_native_method
@@ -156,13 +156,143 @@ def _try_enter_game(
     return envelope_ok(report)
 
 
+def _wait_for_into_room_turn(
+    client: RobotSessionClient,
+    *,
+    device_id: str,
+    robot_role_id: str,
+    session_id: str = "",
+    running: Callable[[], bool],
+    poll_sec: float = 0.5,
+) -> bool:
+    """轮询服务端 into-room-turn，直到轮到本角色进房。"""
+    while running():
+        resp = client.query_into_room_turn(device_id, robot_role_id)
+        if envelope_ok(resp):
+            data = envelope_data(resp) or {}
+            if isinstance(data, dict) and data.get("can_proceed"):
+                return True
+        time.sleep(max(0.3, poll_sec))
+    return False
+
+
+def _invoke_into_room(device_id: str, room_id: int) -> dict[str, Any]:
+    payload = {"device_id": device_id, "RoomID": int(room_id)}
+    _emit("rpc", method="into_room", cloud_params=payload)
+    raw = invoke_native_method(
+        className="game_hall.game_entry_module",
+        methodName="into_room",
+        parameterTypes=["str"],
+        params=[json.dumps(payload, ensure_ascii=False)],
+    )
+    return normalize_robot_rpc(raw)
+
+
+def _try_into_room_and_mark(
+    client: RobotSessionClient,
+    *,
+    device_id: str,
+    robot_role_id: str,
+    session_id: str,
+    room_id: int,
+) -> bool:
+    """invoke into_room 成功后标记 into-room-turn，放行下一顺位。"""
+    env = _invoke_into_room(device_id, room_id)
+    _emit(
+        "invoke",
+        method="into_room",
+        code=env.get("code", 0),
+        message=env.get("message", ""),
+    )
+    if env.get("code") != 0:
+        if session_id:
+            client.report_event(
+                session_id,
+                phase="failed",
+                code=2001,
+                message=str(env.get("message") or "into_room failed"),
+            )
+        return False
+
+    mark_resp = client.mark_into_room_turn_done(device_id, robot_role_id, session_id)
+    _emit(
+        "into_room_turn",
+        device_id=device_id,
+        robot_role_id=robot_role_id,
+        code=mark_resp.get("code", 0),
+        message=mark_resp.get("message", ""),
+        data=envelope_data(mark_resp),
+    )
+    return envelope_ok(mark_resp)
+
+
+def _resolve_room_id(client: RobotSessionClient, device_id: str) -> tuple[int | None, str]:
+    """从 ready-game 拉取 RoomID 与 session_id（首局 into_room 用）。"""
+    resp = client.get_ready_game(device_id, include_room_id=True)
+    if not envelope_ok(resp):
+        return None, ""
+    data = envelope_data(resp) or {}
+    if not isinstance(data, dict):
+        return None, ""
+    sid = str(data.get("session_id") or "")
+    room_id = data.get("RoomID")
+    try:
+        rid = int(room_id) if room_id is not None else None
+    except (TypeError, ValueError):
+        rid = None
+    return rid, sid
+
+
+def _try_into_room_flow(
+    client: RobotSessionClient,
+    *,
+    device_id: str,
+    robot_role_id: str,
+    session_id: str = "",
+    running: Callable[[], bool],
+    poll_sec: float = 0.5,
+) -> bool:
+    """首局专用：等待进房顺位 → into_room → 标记放行下一角色。"""
+    if not _wait_for_into_room_turn(
+        client,
+        device_id=device_id,
+        robot_role_id=robot_role_id,
+        session_id=session_id,
+        running=running,
+        poll_sec=poll_sec,
+    ):
+        return False
+
+    room_id, resolved_sid = _resolve_room_id(client, device_id)
+    sid = session_id or resolved_sid
+    if room_id is None:
+        _emit("invoke", method="into_room", code=2001, message="RoomID not available")
+        if sid:
+            client.report_event(
+                sid,
+                phase="failed",
+                code=2001,
+                message="RoomID not available for into_room",
+            )
+        return False
+
+    return _try_into_room_and_mark(
+        client,
+        device_id=device_id,
+        robot_role_id=robot_role_id,
+        session_id=sid,
+        room_id=room_id,
+    )
+
+
 def _try_ready_game(
         client: RobotSessionClient,
         *,
         device_id: str,
+        session_id: str = "",
         include_room_id: bool = False,
 ) -> bool:
-    """GET /ready-game → invoke_native_method(ready_game, dict) → 上报 perception_wait。"""
+    """GET /ready-game → invoke ready_game → 上报 perception_wait。"""
     resp = client.get_ready_game(device_id, include_room_id=include_room_id)
     if not envelope_ok(resp):
         _emit(
@@ -178,7 +308,7 @@ def _try_ready_game(
         _emit("invoke", method="ready_game", code=2002, message="ready-game payload missing")
         return False
 
-    sid = str(data.get("session_id") or "")
+    sid = str(data.get("session_id") or session_id or "")
     if not sid:
         return False
 
@@ -343,7 +473,7 @@ def main() -> int:
                 if not pending.game_device_id:
                     pending.game_device_id = device_ctx.extra.get("game_device_id", "")
 
-                # 首局 enter_game：进厅 → 准备（带 RoomID）；续局 perception_wait 跳过
+                # 首局 enter_game：进厅 → 按顺位 into_room → ready_game
                 need_enter = pending.phase == "enter_game"
                 if need_enter:
                     if not _try_enter_game(
@@ -352,10 +482,21 @@ def main() -> int:
                     ):
                         time.sleep(max(0.5, args.pending_poll_sec))
                         continue
+                    if not _try_into_room_flow(
+                        client,
+                        device_id=device_ctx.device_id,
+                        robot_role_id=pending.robot_role_id,
+                        session_id=pending.session_id,
+                        running=lambda: running,
+                        poll_sec=args.pending_poll_sec,
+                    ):
+                        time.sleep(max(0.5, args.pending_poll_sec))
+                        continue
                     if not _try_ready_game(
                         client,
                         device_id=device_ctx.device_id,
-                        include_room_id=True,
+                        session_id=pending.session_id,
+                        include_room_id=False,
                     ):
                         time.sleep(max(0.5, args.pending_poll_sec))
                         continue
@@ -363,6 +504,7 @@ def main() -> int:
                     if not _try_ready_game(
                         client,
                         device_id=device_ctx.device_id,
+                        session_id=pending.session_id,
                         include_room_id=False,
                     ):
                         time.sleep(max(0.5, args.pending_poll_sec))

@@ -48,6 +48,33 @@ class RobotSessionClient:
             params={"device_id": device_id, "include_room_id": include_room_id},
         )
 
+    def query_into_room_turn(
+        self,
+        device_id: str,
+        robot_role_id: str,
+    ) -> dict[str, Any]:
+        return self._request(
+            "GET",
+            "/robot-sessions/into-room-turn",
+            params={"device_id": device_id, "robot_role_id": robot_role_id},
+        )
+
+    def mark_into_room_turn_done(
+        self,
+        device_id: str,
+        robot_role_id: str,
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/robot-sessions/into-room-turn/done",
+            json_body={
+                "device_id": device_id,
+                "robot_role_id": robot_role_id,
+                "session_id": session_id,
+            },
+        )
+
     def start_next_round(self, session_id: str, device_id: str, *, trigger_make_deal: bool = True) -> dict[str, Any]:
         return self._request(
             "POST",

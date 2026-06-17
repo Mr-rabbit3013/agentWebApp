@@ -168,6 +168,31 @@ class RobotInitCommandData(BaseModel):
     init_command: RobotInitCommandPayload
 
 
+class RobotIntoRoomTurnQueryData(BaseModel):
+    """Worker 查询是否轮到本角色执行 into_room 进房。"""
+
+    can_proceed: bool = False
+    current_turn_role: int = 0
+    robot_role_id: str = ""
+    role_count: int = 0
+    gate_id: str = ""
+    message: str = ""
+    waiting_ahead: int = 0
+
+
+class RobotIntoRoomTurnMarkRequest(BaseModel):
+    device_id: str = Field(..., description="机器人设备 ID")
+    robot_role_id: str = Field(..., description="本机绑定角色编号 0..N-1")
+    session_id: str = Field("", description="可选，用于校验会话")
+
+
+class RobotIntoRoomTurnMarkData(BaseModel):
+    marked: bool = False
+    next_turn_role: int = Field(-1, description="下一顺位角色；-1 表示全员已完成")
+    role_count: int = 0
+    message: str = ""
+
+
 class ReversalRaw(BaseModel):
     viewId: str = ""
     resId: str = ""
