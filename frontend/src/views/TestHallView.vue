@@ -1606,6 +1606,56 @@ const testGroupDetailPlanLoading = ref(false)
 const testGroupDetailSelectedScenarioId = ref('')
 const testGroupDetailSelectedStepNo = ref(0)
 const testGroupDetailSelectedRoundPageNo = ref(1)
+const testGroupDetailActiveCaseId = ref('')
+
+const testGroupPlanCases = computed(() => {
+  const plan = testGroupDetailPlan.value
+  if (!plan) return []
+  const map = new Map<string, { id: string; title: string; count: number }>()
+  for (const sc of plan.scenarios) {
+    const cid = sc.test_case_id || ''
+    const cur = map.get(cid)
+    if (cur) {
+      cur.count += 1
+    } else {
+      map.set(cid, { id: cid, title: sc.test_case_title || '用例', count: 1 })
+    }
+  }
+  return Array.from(map.values())
+})
+
+const testGroupPlanCaseScenarios = computed(() => {
+  const plan = testGroupDetailPlan.value
+  if (!plan || !testGroupDetailActiveCaseId.value) return []
+  return plan.scenarios.filter((s) => s.test_case_id === testGroupDetailActiveCaseId.value)
+})
+
+function syncTestGroupPlanActiveCase() {
+  const plan = testGroupDetailPlan.value
+  if (!plan?.scenarios.length) {
+    testGroupDetailActiveCaseId.value = ''
+    return
+  }
+  const selected = plan.scenarios.find((s) => s.test_scenario_id === testGroupDetailSelectedScenarioId.value)
+  if (selected?.test_case_id) {
+    testGroupDetailActiveCaseId.value = selected.test_case_id
+    return
+  }
+  testGroupDetailActiveCaseId.value =
+    plan.scenarios[0].test_case_id || testGroupPlanCases.value[0]?.id || ''
+}
+
+function selectTestGroupPlanCase(caseId: string) {
+  testGroupDetailActiveCaseId.value = caseId
+  const list =
+    testGroupDetailPlan.value?.scenarios.filter((s) => s.test_case_id === caseId) || []
+  if (
+    list.length &&
+    !list.some((s) => s.test_scenario_id === testGroupDetailSelectedScenarioId.value)
+  ) {
+    selectTestGroupDetailScenario(list[0].test_scenario_id)
+  }
+}
 
 const TEST_GROUP_MAKE_DEAL_RULES =
   '组牌规则：\n' +
@@ -2005,6 +2055,7 @@ const scenarioKeyword = ref('')
 const scenarioFilterStatus = ref('')
 const scenarioPickerActiveCaseId = ref('')
 const scenarioSelectedIds = ref<string[]>([])
+const scenarioPickerPreviewId = ref('')
 
 const scenarioPickerCases = computed(() => {
   const map = new Map<string, { id: string; title: string; count: number }>()
@@ -2055,6 +2106,39 @@ const isActiveCaseIndeterminate = computed(() => {
   return hit > 0 && hit < ids.length
 })
 
+const scenarioPickerPreviewItem = computed(() => {
+  if (!scenarioPickerPreviewId.value) return null
+  return scenarioLibrary.value.find((s) => s.id === scenarioPickerPreviewId.value) || null
+})
+
+const scenarioPickerPreviewJson = computed(() => {
+  const json = scenarioPickerPreviewItem.value?.scenario_json
+  return json && typeof json === 'object' ? (json as Record<string, unknown>) : null
+})
+
+const scenarioPickerPreviewTimeline = computed(() => {
+  if (!scenarioPickerPreviewJson.value) return []
+  return savedScenarioPlaySteps(scenarioPickerPreviewJson.value)
+})
+
+const scenarioPickerPreviewCardType = computed(() => {
+  const plan = scenarioPickerPreviewJson.value?.card_type_plan
+  if (!plan || typeof plan !== 'object') return ''
+  const type = String((plan as Record<string, unknown>).type || '')
+  const minor = (plan as Record<string, unknown>).minor_size
+  const label = formatCardTypePlanLabel(type)
+  if (minor != null && minor !== '') return `${label} · 连牌 ${minor}`
+  return label
+})
+
+const scenarioPickerPreviewInitHands = computed(() => {
+  const hands = scenarioPickerPreviewJson.value?.init_hands
+  if (!hands || typeof hands !== 'object') return [] as [string, string[]][]
+  return Object.entries(hands as Record<string, unknown>)
+    .map(([role, cards]) => [role, Array.isArray(cards) ? cards.map(String) : []] as [string, string[]])
+    .sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }))
+})
+
 function pickerCaseSelectedCount(caseId: string): number {
   return scenarioLibrary.value.filter(
     (s) => s.test_case_id === caseId && scenarioSelectedIds.value.includes(s.id),
@@ -2065,11 +2149,13 @@ function initScenarioPickerAfterLoad() {
   const cases = scenarioPickerCases.value
   if (!cases.length) {
     scenarioPickerActiveCaseId.value = ''
+    scenarioPickerPreviewId.value = ''
     return
   }
   if (scenarioSelectedIds.value.length) {
     const firstBound = scenarioLibrary.value.find((s) => s.id === scenarioSelectedIds.value[0])
     scenarioPickerActiveCaseId.value = firstBound?.test_case_id || cases[0].id
+    scenarioPickerPreviewId.value = firstBound?.id || ''
     return
   }
   selectPickerCase(cases[0].id, { autoSelectAll: true })
@@ -2086,6 +2172,8 @@ function selectPickerCase(caseId: string, opts?: { autoSelectAll?: boolean }) {
     const merged = new Set([...scenarioSelectedIds.value, ...ids])
     scenarioSelectedIds.value = Array.from(merged)
   }
+  const firstInCase = scenarioLibrary.value.find((s) => s.test_case_id === caseId)
+  if (firstInCase) scenarioPickerPreviewId.value = firstInCase.id
 }
 
 function toggleSelectAllActiveCase(val: boolean) {
@@ -2109,7 +2197,7 @@ function toggleScenarioSelect(id: string, checked: boolean) {
 }
 
 function onScenarioRowClick(id: string) {
-  toggleScenarioSelect(id, !scenarioSelectedIds.value.includes(id))
+  scenarioPickerPreviewId.value = id
 }
 
 async function loadScenarioLibrary() {
@@ -2631,6 +2719,8 @@ function selectTestGroupDetailScenario(scenarioId: string) {
   testGroupDetailSelectedScenarioId.value = scenarioId
   testGroupDetailSelectedStepNo.value = 0
   syncTestGroupDetailRoundPageForScenario(scenarioId)
+  const sc = testGroupDetailPlan.value?.scenarios.find((s) => s.test_scenario_id === scenarioId)
+  if (sc?.test_case_id) testGroupDetailActiveCaseId.value = sc.test_case_id
 }
 
 function onTestGroupScenarioRoundPageChange(roundPageNo: number) {
@@ -2661,6 +2751,7 @@ async function loadTestGroupDetailPlan(silent = false) {
       const current = data.scenarios.find((s) => s.is_current) || data.scenarios[0]
       if (current) testGroupDetailSelectedScenarioId.value = current.test_scenario_id
     }
+    syncTestGroupPlanActiveCase()
     const sc = data.scenarios.find((s) => s.test_scenario_id === testGroupDetailSelectedScenarioId.value)
     const maxRound = sc?.round_page_count || data.rounds_per_scenario || 1
     if (sc?.is_current && data.group_status === 'running' && sc.current_round_page > 0) {
@@ -2753,6 +2844,7 @@ function closeTestGroupDetail() {
   testGroupRuntimeData.value = null
   testGroupDetailSelectedScenarioId.value = ''
   testGroupDetailSelectedStepNo.value = 0
+  testGroupDetailActiveCaseId.value = ''
 }
 
 function closeTestGroupRuntime() {
@@ -4924,8 +5016,26 @@ async function handleMockRobotRun() {
                 尚未绑定测试场景，请先在测试组设置中绑定场景。
               </p>
               <div v-else class="test-group-plan-layout">
+                <aside class="test-group-plan-cases">
+                  <h4 class="test-group-plan-aside-title">测试用例</h4>
+                  <ul class="test-group-plan-case-list">
+                    <li
+                      v-for="tc in testGroupPlanCases"
+                      :key="tc.id"
+                      :class="[
+                        'test-group-plan-case-item',
+                        { active: testGroupDetailActiveCaseId === tc.id },
+                      ]"
+                      @click="selectTestGroupPlanCase(tc.id)"
+                    >
+                      <span class="test-group-plan-case-name">{{ tc.title }}</span>
+                      <span class="test-group-plan-case-meta">{{ tc.count }} 场景</span>
+                    </li>
+                  </ul>
+                </aside>
+
                 <aside class="test-group-plan-scenarios">
-                  <h4 class="test-group-plan-aside-title">场景列表</h4>
+                  <h4 class="test-group-plan-aside-title">测试场景</h4>
                   <p v-if="testGroupDetailPlan.group_status === 'running'" class="test-group-plan-round-hint">
                     第 {{ testGroupDetailPlan.deal_round_index + 1 }}/{{ testGroupDetailPlan.rounds_per_scenario }} 轮
                     · 场景 {{ testGroupDetailPlan.scenario_round_index + 1 }}/{{ testGroupDetailPlan.scenarios.length }}
@@ -4933,7 +5043,7 @@ async function handleMockRobotRun() {
                   </p>
                   <ul class="test-group-plan-scenario-list">
                     <li
-                      v-for="sc in testGroupDetailPlan.scenarios"
+                      v-for="sc in testGroupPlanCaseScenarios"
                       :key="sc.test_scenario_id"
                       :class="[
                         'test-group-plan-scenario-item',
@@ -4951,10 +5061,10 @@ async function handleMockRobotRun() {
                         <span v-if="sc.is_current" class="test-group-plan-tag current">进行中</span>
                         <span v-else-if="sc.is_completed" class="test-group-plan-tag done">已完成</span>
                       </div>
-                      <p v-if="sc.test_case_title" class="test-group-plan-scenario-case">{{ sc.test_case_title }}</p>
                       <p v-if="sc.summary" class="test-group-plan-scenario-summary">{{ sc.summary }}</p>
                     </li>
                   </ul>
+                  <p v-if="!testGroupPlanCaseScenarios.length" class="resource-empty">该用例暂无场景</p>
                 </aside>
                 <div v-if="testGroupDetailDisplayScenario" class="test-group-plan-main">
                   <div
@@ -5422,7 +5532,7 @@ async function handleMockRobotRun() {
     <el-dialog
       v-model="scenarioPickerVisible"
       :title="scenarioPickerGroup ? `选择测试场景 · ${scenarioPickerGroup.name}` : '选择测试场景'"
-      width="920px"
+      width="1180px"
       :close-on-click-modal="false"
       destroy-on-close
       class="scenario-picker-dialog"
@@ -5438,7 +5548,7 @@ async function handleMockRobotRun() {
                 type="button"
                 class="scenario-picker-case-item"
                 :class="{ active: scenarioPickerActiveCaseId === tc.id }"
-                @click="selectPickerCase(tc.id)"
+                @click="selectPickerCase(tc.id, { autoSelectAll: false })"
               >
                 <span class="scenario-picker-case-name">{{ tc.title }}</span>
                 <span class="scenario-picker-case-meta">
@@ -5449,6 +5559,7 @@ async function handleMockRobotRun() {
           </aside>
 
           <section class="scenario-picker-scenarios">
+            <h4 class="scenario-picker-scenarios-title">测试场景</h4>
             <div class="scenario-picker-toolbar">
               <el-input
                 v-model="scenarioKeyword"
@@ -5478,7 +5589,7 @@ async function handleMockRobotRun() {
                 :disabled="!activeCaseScenarios.length"
                 @update:model-value="toggleSelectAllActiveCase"
               >
-                全选当前用例场景（{{ activeCaseScenarios.length }}）
+                全选当前用例（{{ activeCaseScenarios.length }}）
               </el-checkbox>
               <span class="scenario-picker-selected-count">已选 {{ scenarioSelectedIds.length }} 个</span>
             </div>
@@ -5488,7 +5599,10 @@ async function handleMockRobotRun() {
                 v-for="item in activeCaseScenarios"
                 :key="item.id"
                 class="scenario-picker-row"
-                :class="{ selected: scenarioSelectedIds.includes(item.id) }"
+                :class="{
+                  selected: scenarioSelectedIds.includes(item.id),
+                  preview: scenarioPickerPreviewId === item.id,
+                }"
                 @click="onScenarioRowClick(item.id)"
               >
                 <el-checkbox
@@ -5502,7 +5616,6 @@ async function handleMockRobotRun() {
                     <span class="scenario-picker-status">{{ item.status }}</span>
                   </div>
                   <p v-if="item.summary" class="scenario-picker-summary">{{ item.summary }}</p>
-                  <span v-if="item.created_at" class="scenario-picker-time">{{ item.created_at }}</span>
                 </div>
               </label>
             </div>
@@ -5510,6 +5623,52 @@ async function handleMockRobotRun() {
               {{ scenarioKeyword.trim() || scenarioFilterStatus ? '无匹配场景，请调整筛选条件' : '该用例暂无场景' }}
             </p>
           </section>
+
+          <aside class="scenario-picker-preview">
+            <h4 class="scenario-picker-preview-title">牌局预览</h4>
+            <template v-if="scenarioPickerPreviewItem && scenarioPickerPreviewJson">
+              <div class="scenario-picker-preview-head">
+                <strong>{{ scenarioPickerPreviewItem.title }}</strong>
+                <span class="scenario-picker-preview-case">{{ scenarioPickerPreviewItem.test_case_title }}</span>
+              </div>
+              <p v-if="scenarioPickerPreviewItem.summary" class="scenario-picker-preview-summary">
+                {{ scenarioPickerPreviewItem.summary }}
+              </p>
+              <dl v-if="scenarioPickerPreviewCardType" class="scenario-picker-preview-dl">
+                <dt>目标牌型</dt>
+                <dd>{{ scenarioPickerPreviewCardType }}</dd>
+              </dl>
+              <div v-if="scenarioPickerPreviewInitHands.length" class="scenario-picker-preview-hands">
+                <h5 class="scenario-picker-preview-subtitle">初始手牌</h5>
+                <div
+                  v-for="[role, cards] in scenarioPickerPreviewInitHands"
+                  :key="role"
+                  class="scenario-picker-preview-hand-row"
+                >
+                  <code>机器人 {{ role }}</code>
+                  <span>{{ cards.length ? cards.join(', ') : '（空）' }}</span>
+                </div>
+              </div>
+              <div v-if="scenarioPickerPreviewTimeline.length" class="scenario-picker-preview-script">
+                <h5 class="scenario-picker-preview-subtitle">出牌剧本</h5>
+                <ol class="scenario-picker-preview-timeline">
+                  <li
+                    v-for="step in scenarioPickerPreviewTimeline"
+                    :key="step.id"
+                    class="scenario-picker-preview-step"
+                  >
+                    <span class="scenario-picker-preview-step-no">第 {{ step.step }} 步</span>
+                    <span class="scenario-picker-preview-step-who">{{ timelineStepLabel(step) }}</span>
+                    <span v-if="hasStepCards(step.cards)" class="scenario-picker-preview-step-cards">
+                      {{ formatStepCards(step.cards) }}
+                    </span>
+                  </li>
+                </ol>
+              </div>
+              <p v-else class="scenario-picker-preview-empty">暂无出牌剧本</p>
+            </template>
+            <p v-else class="scenario-picker-preview-empty">点击中间列场景查看牌局详情</p>
+          </aside>
         </div>
         <p v-else-if="!scenarioLibraryLoading" class="scenario-picker-empty scenario-picker-empty--full">
           当前 App 暂无已保存场景，请先用「场景生成」创建
@@ -6629,9 +6788,9 @@ async function handleMockRobotRun() {
 
 .scenario-picker-layout {
   display: grid;
-  grid-template-columns: 220px minmax(0, 1fr);
+  grid-template-columns: 200px minmax(200px, 260px) minmax(0, 1fr);
   gap: 14px;
-  min-height: 360px;
+  min-height: 400px;
 }
 
 .scenario-picker-cases {
@@ -6706,7 +6865,21 @@ async function handleMockRobotRun() {
 .scenario-picker-scenarios {
   display: flex;
   flex-direction: column;
-  min-width: 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #fff;
+  overflow: hidden;
+  min-height: 0;
+}
+
+.scenario-picker-scenarios-title {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #0f766e;
+  background: #f0fdfa;
+  border-bottom: 1px solid #ccfbf1;
 }
 
 .scenario-picker-toolbar {
@@ -6714,6 +6887,7 @@ async function handleMockRobotRun() {
   flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 12px;
+  padding: 10px 12px 0;
 }
 
 .scenario-picker-search {
@@ -6735,7 +6909,7 @@ async function handleMockRobotRun() {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 8px;
-  padding: 0 4px;
+  padding: 0 12px;
   font-size: 12px;
 }
 
@@ -6750,10 +6924,12 @@ async function handleMockRobotRun() {
 }
 
 .scenario-picker-list {
-  max-height: 420px;
+  flex: 1;
   overflow-y: auto;
+  max-height: 320px;
+  margin: 0 12px 12px;
   border: 1px solid #e2e8f0;
-  border-radius: 10px;
+  border-radius: 8px;
 }
 
 .scenario-picker-row {
@@ -6771,12 +6947,17 @@ async function handleMockRobotRun() {
 }
 
 .scenario-picker-row:hover,
-.scenario-picker-row.selected {
+.scenario-picker-row.selected,
+.scenario-picker-row.preview {
   background: #f8fafc;
 }
 
 .scenario-picker-row.selected {
   background: #eef2ff;
+}
+
+.scenario-picker-row.preview {
+  box-shadow: inset 3px 0 0 #6366f1;
 }
 
 .scenario-picker-row-main {
@@ -6837,6 +7018,135 @@ async function handleMockRobotRun() {
 
 .scenario-picker-empty--full {
   padding: 80px 16px;
+}
+
+.scenario-picker-preview {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #fff;
+  overflow: hidden;
+  min-height: 0;
+}
+
+.scenario-picker-preview-title {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #b45309;
+  background: #fffbeb;
+  border-bottom: 1px solid #fde68a;
+}
+
+.scenario-picker-preview-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 12px 0;
+}
+
+.scenario-picker-preview-head strong {
+  font-size: 14px;
+  color: #1e293b;
+}
+
+.scenario-picker-preview-case {
+  font-size: 12px;
+  color: #64748b;
+}
+
+.scenario-picker-preview-summary {
+  margin: 8px 12px 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #475569;
+}
+
+.scenario-picker-preview-dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 10px;
+  margin: 10px 12px 0;
+  font-size: 12px;
+}
+
+.scenario-picker-preview-dl dt {
+  color: #64748b;
+}
+
+.scenario-picker-preview-dl dd {
+  margin: 0;
+  color: #334155;
+  font-weight: 500;
+}
+
+.scenario-picker-preview-hands,
+.scenario-picker-preview-script {
+  padding: 0 12px;
+  margin-top: 10px;
+}
+
+.scenario-picker-preview-subtitle {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #475569;
+}
+
+.scenario-picker-preview-hand-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 8px;
+  font-size: 11px;
+  color: #334155;
+}
+
+.scenario-picker-preview-hand-row code {
+  font-size: 11px;
+  color: #6366f1;
+}
+
+.scenario-picker-preview-timeline {
+  margin: 0;
+  padding: 0 0 0 18px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.scenario-picker-preview-step {
+  margin-bottom: 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #334155;
+}
+
+.scenario-picker-preview-step-no {
+  color: #64748b;
+  margin-right: 6px;
+}
+
+.scenario-picker-preview-step-who {
+  font-weight: 600;
+  margin-right: 6px;
+}
+
+.scenario-picker-preview-step-cards {
+  color: #0f766e;
+}
+
+.scenario-picker-preview-empty {
+  margin: 0;
+  padding: 24px 12px;
+  font-size: 12px;
+  color: #94a3b8;
+  text-align: center;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
 @media (max-width: 768px) {
@@ -7600,9 +7910,86 @@ async function handleMockRobotRun() {
 
 .test-group-plan-layout {
   display: grid;
-  grid-template-columns: 240px 1fr;
+  grid-template-columns: 200px 220px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
+}
+
+.test-group-plan-cases {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+  overflow: hidden;
+}
+
+.test-group-plan-case-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  max-height: 520px;
+  overflow-y: auto;
+}
+
+.test-group-plan-case-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background 0.15s;
+  margin-bottom: 4px;
+}
+
+.test-group-plan-case-item:hover {
+  background: #f1f5f9;
+}
+
+.test-group-plan-case-item.active {
+  background: #eef2ff;
+  box-shadow: inset 3px 0 0 #6366f1;
+}
+
+.test-group-plan-case-name {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  line-height: 1.4;
+}
+
+.test-group-plan-case-item.active .test-group-plan-case-name {
+  color: #4338ca;
+}
+
+.test-group-plan-case-meta {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.test-group-plan-scenarios {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #fff;
+  overflow: hidden;
+}
+
+.test-group-plan-cases .test-group-plan-aside-title,
+.test-group-plan-scenarios .test-group-plan-aside-title {
+  padding: 10px 12px 0;
+  margin-bottom: 8px;
+}
+
+.test-group-plan-scenarios .test-group-plan-round-hint,
+.test-group-plan-scenarios .test-group-plan-scenario-list,
+.test-group-plan-scenarios .resource-empty {
+  margin-left: 12px;
+  margin-right: 12px;
+}
+
+.test-group-plan-scenarios .test-group-plan-scenario-list {
+  max-height: 480px;
+  overflow-y: auto;
+  padding-bottom: 12px;
 }
 
 .test-group-plan-top-bar {

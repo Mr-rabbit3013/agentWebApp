@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
 from pydantic import BaseModel, Field, model_validator
 
@@ -118,6 +118,7 @@ class AppScenarioLibraryItem(BaseModel):
     summary: str = ""
     status: str = "ready"
     created_at: str = ""
+    scenario_json: Dict[str, Any] = Field(default_factory=dict)
 
 
 class TestGroupStartRequest(BaseModel):

@@ -154,6 +154,7 @@ async def list_app_scenario_library(
             summary=s.summary or "",
             status=s.status or "ready",
             created_at=TestGroupService.fmt_dt(s.created_at),
+            scenario_json=s.scenario_json if isinstance(s.scenario_json, dict) else {},
         )
         for s in scenarios
     ]

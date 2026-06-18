@@ -61,6 +61,7 @@ export interface AppScenarioLibraryItem {
   summary: string
   status: string
   created_at: string
+  scenario_json?: Record<string, unknown>
 }
 
 export function fetchTestGroups(appId: string, includeCompleted = false) {
