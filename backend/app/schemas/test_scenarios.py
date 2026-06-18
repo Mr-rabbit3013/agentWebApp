@@ -32,6 +32,7 @@ class TestScenarioCreate(BaseModel):
     title: str = ""
     summary: str = ""
     scenario_json: Dict[str, Any] = Field(default_factory=dict)
+    scenario_raw: str = Field(default="", description="可选：LLM 原始 JSON 文本，优先于 scenario_json 解析")
 
 
 class TestCaseDetailSchema(TestCaseSchema):

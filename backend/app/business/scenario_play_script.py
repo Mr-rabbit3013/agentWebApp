@@ -1,4 +1,4 @@
-"""场景 play_sequence + 牌权角色按牌库牌型策略打完手牌 → 完整 Mock 剧本。"""
+"""场景 play_sequence + 主角（地主）按牌库牌型策略打完手牌 → 完整 Mock 剧本。"""
 
 
 
@@ -25,6 +25,8 @@ from app.business.card_library_deal import (
     pick_next_library_throw_any_type,
 
     pick_next_library_throw_from_hand,
+
+    protagonist_robot_id_from_scenario,
 
 )
 
@@ -94,7 +96,21 @@ def resolve_lead_actor_after_play_sequence(
     return last_actor if last_actor.isdigit() else "0"
 
 
+def resolve_extension_lead_actor(
+    scenario_json: dict[str, Any],
+    play_sequence: list[dict[str, Any]] | None = None,
+    *,
+    role_count: int = 3,
+) -> str:
+    """
+    续出牌阶段领出者：主角（地主）打完合并底牌后的手牌。
 
+    业务约定：protagonist_robot_id = 先领出者 = Banker；对战片段末步牌权见 snippet_end.lead_actor。
+    """
+    protagonist = protagonist_robot_id_from_scenario(scenario_json)
+    if protagonist.isdigit():
+        return protagonist
+    return resolve_lead_actor_after_play_sequence(play_sequence or [], role_count=role_count)
 
 
 def _roles_in_pass_order(lead_actor: str, role_count: int) -> list[str]:
@@ -161,7 +177,7 @@ def _resolve_lead_library_item(
 
     """
 
-    解析牌权角色的牌库续出条目。
+    解析主角（地主）的牌库续出条目。
 
 
 
@@ -539,7 +555,7 @@ def _plan_lead_actor_plays(
 
     """
 
-    规划牌权角色从当前手牌打完的所有出牌（不含 Pass）。
+    规划主角（地主）从当前手牌打完的所有出牌（不含 Pass）。
 
 
 
@@ -699,7 +715,7 @@ def build_library_followup_steps(
 
     """
 
-    牌权角色按牌库牌型策略持续领出，其余角色 Pass，直到该角色手牌打完。
+    主角（地主）按牌库牌型策略持续领出，其余角色 Pass，直到该角色手牌打完。
 
 
 
@@ -857,7 +873,7 @@ def build_full_play_script(
 
     """
 
-    合并场景原始 play_sequence 与牌权角色打完手牌的续出步骤。
+    合并场景原始 play_sequence 与主角（地主）打完手牌的续出步骤。
 
 
 
@@ -897,7 +913,9 @@ def build_full_play_script(
 
 
 
-    lead_actor = resolve_lead_actor_after_play_sequence(normalized_base, role_count=role_count)
+    lead_actor = resolve_extension_lead_actor(
+        scenario_json, normalized_base, role_count=role_count
+    )
 
     picked, pick_source = _resolve_lead_library_item(fill_meta, lead_actor, scenario_json)
 
@@ -947,19 +965,19 @@ def build_full_play_script(
 
                 f"组牌阶段未选中牌库条目（可能已全部标记为已出），已从牌型库兜底；"
 
-                f"牌权角色 {lead_actor} 续出 {drain_rounds} 轮直至手牌打完"
+                f"主角（地主）{lead_actor} 续出 {drain_rounds} 轮直至手牌打完"
 
             )
 
         else:
 
-            extension_note = f"牌权角色 {lead_actor} 按牌库牌型 {picked.get('card_type')} 逐手组牌续出 {drain_rounds} 轮直至手牌打完"
+            extension_note = f"主角（地主）{lead_actor} 按牌库牌型 {picked.get('card_type')} 逐手组牌续出 {drain_rounds} 轮直至手牌打完"
 
     else:
 
         extension_note = (
 
-            f"牌权角色 {lead_actor} 在牌型库中无可用组合"
+            f"主角（地主）{lead_actor} 在牌型库中无可用组合"
 
             f"（card_type={infer_card_type_for_role(scenario_json, lead_actor)[0]}）"
 

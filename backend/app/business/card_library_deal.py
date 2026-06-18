@@ -274,6 +274,42 @@ def expand_library_cards_to_deal_ids(
     return result
 
 
+def protagonist_robot_id_from_scenario(scenario_json: dict[str, Any]) -> str:
+    """场景主角机器人编号（与 robot_session_service._scene_role_id 同源字段）。"""
+    ms = scenario_json.get("match_setup") or {}
+    if not isinstance(ms, dict):
+        ms = {}
+    ms_ref = ms.get("config_ref") or ms.get("config") or {}
+    if not isinstance(ms_ref, dict):
+        ms_ref = {}
+    return str(
+        scenario_json.get("protagonist_robot_id")
+        or scenario_json.get("test_robot_id")
+        or ms_ref.get("protagonist_robot_id")
+        or "0"
+    )
+
+
+def resolve_banker_for_scenario(
+    scenario_json: dict[str, Any],
+    banker: int | None = None,
+) -> int:
+    """
+    造牌地主编号：优先场景 backend_payload.Banker，否则主角（拿底牌）。
+    """
+    backend = scenario_json.get("backend_payload") or {}
+    raw = backend.get("Banker")
+    if raw is not None:
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            pass
+    protagonist = protagonist_robot_id_from_scenario(scenario_json)
+    if protagonist.isdigit():
+        return int(protagonist)
+    return int(banker if banker is not None else 1)
+
+
 def infer_card_type_for_role(scenario_json: dict[str, Any], role: str) -> tuple[str, int]:
     """从 play_sequence / robot_script / card_type_plan 推断角色主牌型。"""
     return _infer_card_type_for_role(scenario_json, role)
@@ -589,7 +625,7 @@ def build_full_deal_from_scenario(
         "Bottom": "|".join(str(i) for i in bottom_ids),
         "Total": _rebuild_total(all_ids, params.total_cards),
         "RazzValue": backend.get("RazzValue", razz_value),
-        "Banker": backend.get("Banker", banker),
+        "Banker": resolve_banker_for_scenario(scenario_json, banker),
         "roomId": room_id,
     }
     return payload, fill_meta

@@ -11,7 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import settings
-from app.core.prompts import CSV_HEADER
+from app.business.scenario_normalize import (
+    first_throw_actor,
+    resolve_snippet_end,
+)
 from app.services.llm_service import LLMConfig, LLMService
 
 OUTPUT_ROOT = Path(__file__).resolve().parent / "output" / "llm"
@@ -162,6 +165,9 @@ def validate_scenario_planner_json(text: str) -> dict[str, Any]:
             issues.append(f"boundary_tags[{i}] 缺少 tag_id")
         if not t.get("label"):
             issues.append(f"boundary_tags[{i}] 缺少 label")
+        pid = str(t.get("protagonist_robot_id") or "")
+        if pid and pid not in ("0", "1", "2"):
+            issues.append(f"boundary_tags[{i}] protagonist_robot_id 应为 0|1|2")
 
     return {
         "ok": not issues,
@@ -193,6 +199,7 @@ def validate_scenario_json(text: str) -> dict[str, Any]:
         "backend_payload",
         "robot_script",
         "verify_points",
+        "snippet_end",
     ]
     for key in required_keys:
         if key not in data:
@@ -201,6 +208,22 @@ def validate_scenario_json(text: str) -> dict[str, Any]:
     play_seq = data.get("play_sequence") or []
     if not isinstance(play_seq, list) or len(play_seq) < 6:
         issues.append("play_sequence 至少 6 步（多轮多手牌对战）")
+
+    actors_in_seq = {
+        str(s.get("actor"))
+        for s in play_seq
+        if isinstance(s, dict) and str(s.get("actor") or "") in ("0", "1", "2")
+    }
+    if isinstance(play_seq, list) and play_seq and len(actors_in_seq) < 2:
+        issues.append("play_sequence 须含多个编号（0/1/2）的动作，不可仅主角")
+    if isinstance(play_seq, list) and play_seq:
+        has_pass_or_noafford = any(
+            isinstance(s, dict)
+            and str(s.get("action") or "") in ("Btn_Pass", "Btn_NoAfford")
+            for s in play_seq
+        )
+        if not has_pass_or_noafford and len(play_seq) >= 6:
+            issues.append("play_sequence 宜含配角 Btn_Pass 或 Btn_NoAfford 步骤")
 
     if "test_robot_id" in data:
         issues.append('请使用 protagonist_robot_id 替代已废弃的 test_robot_id')
@@ -216,6 +239,35 @@ def validate_scenario_json(text: str) -> dict[str, Any]:
     for row in robot_script if isinstance(robot_script, list) else []:
         if isinstance(row, dict) and protagonist_id and str(row.get("robot_id")) != protagonist_id:
             issues.append("robot_script.robot_id 须与 protagonist_robot_id 一致")
+            break
+
+    first_actor = first_throw_actor(play_seq if isinstance(play_seq, list) else [])
+    if first_actor and protagonist_id and first_actor != protagonist_id:
+        issues.append(
+            f"protagonist_robot_id({protagonist_id}) 须等于 play_sequence 首个出牌者({first_actor})"
+        )
+
+    snippet_end = data.get("snippet_end")
+    if not isinstance(snippet_end, dict):
+        issues.append("snippet_end 应为对象")
+    elif isinstance(play_seq, list) and play_seq and protagonist_id:
+        computed = resolve_snippet_end(play_seq, protagonist_id=protagonist_id)
+        lead = str(snippet_end.get("lead_actor") or "")
+        if lead and lead != computed.get("lead_actor"):
+            issues.append(
+                f"snippet_end.lead_actor({lead}) 与剧本推算({computed.get('lead_actor')})不一致"
+            )
+
+    test_intent = str(data.get("test_intent") or "")
+    if test_intent and test_intent not in ("positive", "negative"):
+        issues.append('test_intent 应为 "positive" | "negative"')
+
+    for step in play_seq if isinstance(play_seq, list) else []:
+        if not isinstance(step, dict):
+            continue
+        er = step.get("expected_result")
+        if er is not None and str(er) not in ("success", "failure", "blocked"):
+            issues.append(f"step {step.get('step')} expected_result 应为 success|failure|blocked")
             break
 
     cards: list[str] = []

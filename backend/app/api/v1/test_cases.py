@@ -18,6 +18,11 @@ from app.services.app_id_service import AppIdService
 from app.services.test_case_service import TestCaseService
 from app.services.test_report_service import TestReportService
 from app.services.test_scenario_service import TestScenarioService, extract_scenario_meta
+from app.business.scenario_normalize import (
+    normalize_scenario_json,
+    play_sequence_actors,
+)
+from app.core.prompts import parse_scenario_build_output
 
 router = APIRouter(prefix="/test-cases", tags=["test-cases"])
 
@@ -105,7 +110,7 @@ async def download_test_report_json(
 @router.post("/batch-reset", response_model=BatchResetResponse)
 async def batch_reset_scenarios_for_rerun(
     app_id: str = Query(..., description="应用内部 ID"),
-    clear_scenarios: bool = Query(True, description="是否清空全部历史场景"),
+    clear_scenarios: bool = Query(True, description="是否清空全部用例场景"),
     reset_case_status: bool = Query(True, description="是否将用例状态重置为待执行"),
     db: AsyncSession = Depends(get_db),
 ) -> BatchResetResponse:
@@ -143,7 +148,7 @@ def _scenario_to_schema(obj) -> TestScenarioSchema:
 
 @router.get("/{case_id}", response_model=TestCaseDetailSchema)
 async def get_test_case_detail(case_id: str, db: AsyncSession = Depends(get_db)) -> TestCaseDetailSchema:
-    """测试用例详情 + 历史场景列表。"""
+    """测试用例详情 + 用例场景列表。"""
     case = await TestScenarioService(db).get_test_case_with_scenarios(case_id)
     if not case:
         raise HTTPException(status_code=404, detail="测试用例不存在")
@@ -171,7 +176,37 @@ async def create_test_scenario(
     if case.app_id != payload.app_id:
         raise HTTPException(status_code=400, detail="应用与测试用例不匹配")
 
-    title, summary = extract_scenario_meta(payload.scenario_json or {})
+    test_case_ctx = {
+        "title": case.title,
+        "prompt": case.prompt,
+        "expected": case.expected,
+    }
+    raw_text = (payload.scenario_raw or "").strip()
+    if raw_text:
+        try:
+            scenario_json = parse_scenario_build_output(
+                raw_text,
+                test_case=test_case_ctx,
+            )
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=400, detail=f"场景 JSON 解析失败: {exc}") from exc
+    else:
+        scenario_json = normalize_scenario_json(
+            payload.scenario_json or {},
+            test_case=test_case_ctx,
+        )
+
+    play_seq = scenario_json.get("play_sequence") or []
+    actors = play_sequence_actors(play_seq if isinstance(play_seq, list) else [])
+    if isinstance(play_seq, list) and play_seq and len(actors) < 2:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "play_sequence 须包含多个角色（0/1/2）的完整步骤，不可仅主角；"
+                "配角 Throw/Pass/NoAfford 必须写在 play_sequence 中"
+            ),
+        )
+    title, summary = extract_scenario_meta(scenario_json)
     if payload.title.strip():
         title = payload.title.strip()[:256]
     if payload.summary.strip():
@@ -182,12 +217,39 @@ async def create_test_scenario(
         "app_id": payload.app_id,
         "title": title,
         "summary": summary,
-        "scenario_json": payload.scenario_json or {},
+        "scenario_json": scenario_json,
         "status": "ready",
     })
     if (case.status or "pending") == "pending":
         await TestCaseService(db).update(case_id, {"status": "ready"})
     return _scenario_to_schema(obj)
+
+
+@router.delete("/{case_id}/scenarios/{scenario_id}")
+async def delete_test_scenario(
+    case_id: str,
+    scenario_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """删除单条用例场景。"""
+    case = await TestCaseService(db).get_by_id(case_id)
+    if not case:
+        raise HTTPException(status_code=404, detail="测试用例不存在")
+
+    scenario_svc = TestScenarioService(db)
+    scenario = await scenario_svc.get_by_id(scenario_id)
+    if not scenario or scenario.test_case_id != case_id:
+        raise HTTPException(status_code=404, detail="场景不存在")
+
+    ok = await scenario_svc.delete(scenario_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="场景不存在")
+
+    remaining = await scenario_svc.list_by_test_case(case_id)
+    if not remaining and (case.status or "") == "ready":
+        await TestCaseService(db).update(case_id, {"status": "pending"})
+
+    return {"message": "已删除场景", "id": scenario_id, "case_id": case_id}
 
 
 @router.delete("/{case_id}")

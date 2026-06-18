@@ -114,8 +114,13 @@ export interface TestGroupStartResult {
   make_deal_message?: string
 }
 
+/** 启动测试含造牌、多机器人会话与 worker 拉起，耗时可能远超默认 30s */
+const TEST_GROUP_START_TIMEOUT_MS = 300_000
+
 export function startTestGroup(groupId: string) {
-  return http.post<TestGroupStartResult>(`/test-groups/${groupId}/start`)
+  return http.post<TestGroupStartResult>(`/test-groups/${groupId}/start`, undefined, {
+    timeout: TEST_GROUP_START_TIMEOUT_MS,
+  })
 }
 
 export interface TestGroupRuntimeMember {

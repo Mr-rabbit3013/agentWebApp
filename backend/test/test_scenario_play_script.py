@@ -5,8 +5,10 @@ from pathlib import Path
 
 from app.business.card_library_deal import combo_enums_for_library_item, library_cards_str_to_card_enums
 from app.business.make_deal_service import build_play_script_preview_from_scenario
+from app.business.scenario_normalize import normalize_scenario_json
 from app.business.scenario_play_script import (
     build_library_followup_steps,
+    resolve_extension_lead_actor,
     resolve_lead_actor_after_play_sequence,
 )
 
@@ -15,7 +17,7 @@ REPORT = Path(__file__).resolve().parent / "output" / "20260610_172845_report.js
 
 def _load_scenario() -> dict:
     raw = json.loads(REPORT.read_text(encoding="utf-8"))
-    return raw["data"]
+    return normalize_scenario_json(raw["data"])
 
 
 def test_library_cards_str_to_card_enums():
@@ -99,19 +101,28 @@ def test_lead_actor_after_rocket_scenario():
     assert resolve_lead_actor_after_play_sequence(seq) == "1"
 
 
+def test_extension_lead_actor_is_protagonist_not_snippet_winner():
+    scenario = _load_scenario()
+    seq = scenario["play_sequence"]
+    assert scenario["protagonist_robot_id"] == "1"
+    assert resolve_lead_actor_after_play_sequence(seq) == "1"
+    assert resolve_extension_lead_actor(scenario, seq) == "1"
+    assert scenario["snippet_end"]["lead_actor"] == "1"
+
+
 def test_full_play_script_extends_until_hand_empty():
     scenario = _load_scenario()
     result = build_play_script_preview_from_scenario(scenario, app_id="test")
     script = result["play_script"]
     assert len(script["scenario_steps"]) == 10
     assert script["lead_actor"] == "1"
-    assert script["drain_rounds"] == 15
-    assert len(script["extension_steps"]) == 15 * 3
-    assert len(script["full_play_sequence"]) == 10 + 15 * 3
+    assert script["drain_rounds"] == 18
+    assert len(script["extension_steps"]) == 18 * 3
+    assert len(script["full_play_sequence"]) == 10 + 18 * 3
 
     ext_throws = [s for s in script["extension_steps"] if s["action"] == "Btn_Throw"]
-    assert len(ext_throws) == 15
-    assert ext_throws[0]["cards"] == ["Card_B4"]
+    assert len(ext_throws) == 18
+    assert ext_throws[0]["actor"] == "1"
     assert all(s["action"] == "Btn_Pass" for s in script["extension_steps"] if s["actor"] != "1")
 
 
@@ -125,8 +136,7 @@ def test_followup_uses_library_catalog_not_raw_singles():
         if s.get("action") == "Btn_Throw" and s.get("actor") == "1"
     ]
     assert ext_throws
-    assert "4" in ext_throws[0].get("purpose", "")
-    for step in ext_throws[1:4]:
+    for step in ext_throws[:4]:
         purpose = step.get("purpose", "")
         assert "牌库续出" in purpose or "第" in purpose
         assert step.get("card_type")
@@ -146,8 +156,8 @@ def test_full_play_script_fallback_when_all_singles_played():
     )
     script = result["play_script"]
     assert script["lead_actor"] == "1"
-    assert script["drain_rounds"] == 15
-    assert len(script["extension_steps"]) == 15 * 3
+    assert script["drain_rounds"] == 18
+    assert len(script["extension_steps"]) == 18 * 3
     assert script["lead_library_source"] == "library_catalog"
 
 
@@ -157,6 +167,7 @@ if __name__ == "__main__":
     test_library_followup_includes_bottom_for_banker()
     test_library_followup_drains_remaining_hand()
     test_lead_actor_after_rocket_scenario()
+    test_extension_lead_actor_is_protagonist_not_snippet_winner()
     test_full_play_script_extends_until_hand_empty()
     test_full_play_script_fallback_when_all_singles_played()
     test_followup_uses_library_catalog_not_raw_singles()

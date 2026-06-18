@@ -18,6 +18,7 @@ import {
   fetchTestCasesByApp,
   fetchTestCaseDetail,
   createTestScenario,
+  deleteTestScenario,
   deleteTestCase,
   fetchTestReport,
   batchResetScenariosForRerun,
@@ -452,7 +453,7 @@ async function confirmBatchResetForRerun() {
   }
   try {
     await ElMessageBox.confirm(
-      '将清空当前应用下所有测试用例的历史对局场景，并把用例状态重置为「待执行」。测试用例本身不会删除，便于重新生成场景后整批重跑。确定继续？',
+      '将清空当前应用下全部用例场景，并把用例状态重置为「待执行」。测试用例本身不会删除，便于重新生成场景后整批重跑。确定继续？',
       '清空场景并重跑',
       { type: 'warning', confirmButtonText: '确定清空', cancelButtonText: '取消' },
     )
@@ -986,6 +987,28 @@ function formatScenarioRawJson(raw: string): string {
   return raw
 }
 
+function cloneScenarioPayloadForSave(raw: string): Record<string, unknown> | null {
+  const parsed = parseScenarioFromRaw(raw)
+  if (!parsed) return null
+  return JSON.parse(JSON.stringify(parsed)) as Record<string, unknown>
+}
+
+function savedScenarioPlaySteps(scenarioJson: Record<string, unknown>): ScenarioTimelineStep[] {
+  return buildScenarioTimeline(scenarioJson).filter((s) => s.source === 'play_sequence')
+}
+
+function playSequenceSummary(scenarioJson: Record<string, unknown>): string {
+  const steps = savedScenarioPlaySteps(scenarioJson)
+  const actors = [...new Set(steps.map((s) => s.actor).filter(Boolean))].sort()
+  return `${steps.length} 步 · 角色 ${actors.join(' / ') || '—'}`
+}
+
+function hasPlaySequence(scenarioJson: Record<string, unknown> | null): boolean {
+  if (!scenarioJson) return false
+  const ps = scenarioJson.play_sequence
+  return Array.isArray(ps) && ps.length > 0
+}
+
 interface ScenarioTimelineStep {
   id: string
   step: number
@@ -1024,25 +1047,27 @@ function buildScenarioTimeline(scenario: Record<string, unknown>): ScenarioTimel
       })
     }
   }
-  const rs = scenario.robot_script
-  if (Array.isArray(rs)) {
-    for (const row of rs) {
-      if (!row || typeof row !== 'object') continue
-      const r = row as Record<string, unknown>
-      items.push({
-        id: `rs-${r.step ?? items.length}`,
-        step: Number(r.step) || 0,
-        source: 'robot_script',
-        command: r.command != null ? String(r.command) : undefined,
-        cards: r.cards,
-        card_type: r.card_type != null ? String(r.card_type) : undefined,
-        minor_size: typeof r.minor_size === 'number' ? r.minor_size : undefined,
-        note: r.note != null ? String(r.note) : undefined,
-        raw: r,
-      })
+  if (!items.length) {
+    const rs = scenario.robot_script
+    if (Array.isArray(rs)) {
+      for (const row of rs) {
+        if (!row || typeof row !== 'object') continue
+        const r = row as Record<string, unknown>
+        items.push({
+          id: `rs-${r.step ?? items.length}`,
+          step: Number(r.step) || 0,
+          source: 'robot_script',
+          command: r.command != null ? String(r.command) : undefined,
+          cards: r.cards,
+          card_type: r.card_type != null ? String(r.card_type) : undefined,
+          minor_size: typeof r.minor_size === 'number' ? r.minor_size : undefined,
+          note: r.note != null ? String(r.note) : undefined,
+          raw: r,
+        })
+      }
     }
   }
-  return items.sort((a, b) => a.step - b.step || (a.source === 'play_sequence' ? -1 : 1))
+  return items.sort((a, b) => a.step - b.step)
 }
 
 function scenarioVariantOrderForCase(caseId: string): ScenarioTagMeta[] {
@@ -1256,26 +1281,61 @@ function openScenarioFromDetail() {
   scenarioDialogVisible.value = true
 }
 
+const scenarioDeletingId = ref('')
+
+async function removeTestScenario(scenarioId: string, scenarioTitle: string) {
+  const caseId = testCaseDetail.value?.id
+  if (!caseId) return
+  try {
+    await ElMessageBox.confirm(
+      `确定删除用例场景「${scenarioTitle || scenarioId}」？删除后不可恢复。`,
+      '删除场景',
+      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
+    )
+  } catch {
+    return
+  }
+  scenarioDeletingId.value = scenarioId
+  try {
+    await deleteTestScenario(caseId, scenarioId)
+    ElMessage.success('已删除场景')
+    expandedScenarioIds.value = expandedScenarioIds.value.filter((id) => id !== scenarioId)
+    await loadTestCaseDetail(caseId)
+    await loadTestCases()
+  } catch (e: any) {
+    ElMessage.error(e?.response?.data?.detail || '删除场景失败')
+  } finally {
+    scenarioDeletingId.value = ''
+  }
+}
+
 async function saveOneScenario(
   caseId: string,
-  parsed: Record<string, unknown>,
+  raw: string,
   titleSuffix = '',
 ) {
   if (!selectedAppId.value || !caseId) return
+  const parsed = cloneScenarioPayloadForSave(raw)
+  if (!parsed) {
+    throw new Error('场景 JSON 无效，无法保存')
+  }
   const baseTitle = String(parsed.scenario_title || '测试场景')
   await createTestScenario(caseId, {
     app_id: selectedAppId.value,
     test_case_id: caseId,
     scenario_json: parsed,
+    scenario_raw: raw.trim(),
     title: titleSuffix ? `${baseTitle} (${titleSuffix})` : baseTitle,
     summary: String(parsed.scenario_summary || ''),
   })
 }
 
 async function saveScenarioToHistory() {
-  if (!activeScenarioParsed.value || !scenarioActiveCaseId.value) return
+  const raw =
+    scenarioOutputsByCase.value[scenarioActiveCaseId.value]?.[scenarioActiveVariant.value] || ''
+  if (!raw.trim() || !scenarioActiveCaseId.value) return
   try {
-    await saveOneScenario(scenarioActiveCaseId.value, activeScenarioParsed.value, scenarioActiveVariant.value)
+    await saveOneScenario(scenarioActiveCaseId.value, raw, scenarioActiveVariant.value)
     ElMessage.success('当前场景已保存')
     await loadTestCases()
     if (testCaseDetailVisible.value && testCaseDetail.value?.id === scenarioActiveCaseId.value) {
@@ -1288,12 +1348,12 @@ async function saveScenarioToHistory() {
 }
 
 async function saveAllScenariosToHistory() {
-  const tasks: Array<{ caseId: string; parsed: Record<string, unknown>; label: string }> = []
+  const tasks: Array<{ caseId: string; raw: string; label: string }> = []
   for (const cid of scenarioSelectedCaseIds.value) {
     const byVariant = scenarioOutputsByCase.value[cid] || {}
     for (const v of scenarioVariantOrderForCase(cid)) {
-      const parsed = parseScenarioFromRaw(byVariant[v.id] || '')
-      if (parsed) tasks.push({ caseId: cid, parsed, label: v.label })
+      const raw = byVariant[v.id] || ''
+      if (parseScenarioFromRaw(raw)) tasks.push({ caseId: cid, raw, label: v.label })
     }
   }
   if (!tasks.length) {
@@ -1304,7 +1364,7 @@ async function saveAllScenariosToHistory() {
   let saved = 0
   try {
     for (const item of tasks) {
-      await saveOneScenario(item.caseId, item.parsed, item.label)
+      await saveOneScenario(item.caseId, item.raw, item.label)
       saved += 1
     }
     ElMessage.success(`已保存 ${saved} 个场景到对应用例`)
@@ -1551,8 +1611,8 @@ const TEST_GROUP_MAKE_DEAL_RULES =
   '组牌规则：\n' +
   '1. 按场景 card_type_plan 从牌库选取目标牌型，嵌入各角色 Chair 手牌；\n' +
   '2. 非必要牌位随机补满至 17 张，底牌 Bottom 单独生成 3 张；\n' +
-  '3. 地主（Banker）手牌 = Chair 手牌 + 底牌，出牌剧本续出按合并后手牌计算；\n' +
-  '4. 出牌剧本 = 场景规划步 + 牌权角色按牌库策略续出至手牌打完；\n' +
+  '3. 主角（protagonist_robot_id）为地主（Banker）并拿底牌，手牌 = Chair + 底牌；\n' +
+  '4. 出牌剧本 = 场景规划步 + 主角按牌库策略续出至手牌打完（片段末尾牌权不影响续出）；\n' +
   '5. 每轮依次跑完所有绑定场景后再进入下一轮并重新造牌；同一场景各轮组牌结果按轮次页分别记录。'
 
 const testGroupRuntimeLoading = ref(false)
@@ -1612,7 +1672,7 @@ const manualGroupAssignedDeviceIds = computed(() => {
 })
 
 const manualGroupStatusOptions = computed(() => {
-  const set = new Set(manualGroupDevices.value.map((d) => d.connection_status || d.status || 'offline'))
+  const set = new Set(manualGroupDevices.value.map((d) => deviceEffectiveConnectionStatus(d)))
   return Array.from(set)
 })
 
@@ -1620,7 +1680,7 @@ const filteredManualGroupDevices = computed(() => {
   const kw = manualGroupKeyword.value.trim().toLowerCase()
   return manualGroupDevices.value.filter((d) => {
     if (manualGroupStatusFilter.value) {
-      const st = d.connection_status || d.status || 'offline'
+      const st = deviceEffectiveConnectionStatus(d)
       if (st !== manualGroupStatusFilter.value) return false
     }
     if (manualGroupSimFilter.value === 'simulated' && !d.extra?.simulated) return false
@@ -1637,9 +1697,20 @@ const manualGroupSelectedDevices = computed(() =>
     .filter(Boolean) as ClientDevice[],
 )
 
+function isSimulatedDevice(device: ClientDevice) {
+  if (device.extra?.simulated) return true
+  const id = (device.device_id || '').toLowerCase()
+  return id.startsWith('mock-robot') || id.startsWith('virtual-robot')
+}
+
+function deviceEffectiveConnectionStatus(device: ClientDevice) {
+  if (isSimulatedDevice(device)) return 'connected'
+  return device.connection_status || device.status || 'offline'
+}
+
 function isManualGroupDeviceDisabled(device: ClientDevice) {
   if (manualGroupAssignedDeviceIds.value.has(device.device_id)) return true
-  const st = device.connection_status || device.status || 'offline'
+  const st = deviceEffectiveConnectionStatus(device)
   if (!['connected', 'connecting'].includes(st)) return true
   if (
     manualGroupSelectedIds.value.length >= manualGroupRoleCount.value
@@ -1753,10 +1824,8 @@ function testGroupSettingsDeviceOptions(group: TestGroup, roleId: number) {
   const currentId = testGroupSettingsMembers.value[roleId] || ''
   const options = testGroupSettingsDevices.value.filter((d) => {
     if (d.device_id === currentId) return true
-    const st = d.connection_status || d.status || 'offline'
-    const simulated = Boolean(d.extra?.simulated)
-    if (!simulated && !['connected', 'connecting'].includes(st)) return false
-    if (simulated && st === 'offline') return false
+    const st = deviceEffectiveConnectionStatus(d)
+    if (!['connected', 'connecting'].includes(st)) return false
     if (busy.has(d.device_id)) return false
     if (selectedElsewhere.has(d.device_id)) return false
     return true
@@ -1846,6 +1915,25 @@ function syncTestGroupInMessages(updated: TestGroup) {
   }
 }
 
+/** 用当前活跃测试组列表刷新聊天卡片，移除已结束/已删除的过期卡片。 */
+function syncAllTestGroupCardsFromList() {
+  const activeMap = new Map(testGroups.value.map((g) => [g.id, g]))
+  messages.value = messages.value.filter((msg) => {
+    if (msg.cardType !== 'test_group_ready' || !msg.testGroup?.id) return true
+    const fresh = activeMap.get(msg.testGroup.id)
+    if (!fresh) {
+      shownReadyGroupIds.value.delete(msg.testGroup.id)
+      return false
+    }
+    msg.testGroup = fresh
+    return true
+  })
+}
+
+function resolveActiveTestGroup(group: TestGroup): TestGroup | null {
+  return testGroups.value.find((g) => g.id === group.id) || null
+}
+
 async function confirmTestGroupSettings() {
   const group = testGroupSettingsGroup.value
   if (!group) return
@@ -1914,64 +2002,94 @@ const scenarioPickerGroup = ref<TestGroup | null>(null)
 const scenarioLibrary = ref<AppScenarioLibraryItem[]>([])
 const scenarioLibraryLoading = ref(false)
 const scenarioKeyword = ref('')
-const scenarioFilterCaseId = ref('')
 const scenarioFilterStatus = ref('')
-const scenarioSelectMode = ref<'single' | 'multiple'>('multiple')
+const scenarioPickerActiveCaseId = ref('')
 const scenarioSelectedIds = ref<string[]>([])
 
-const scenarioSingleId = computed({
-  get: () => scenarioSelectedIds.value[0] || '',
-  set: (v: string) => {
-    scenarioSelectedIds.value = v ? [v] : []
-  },
-})
-
-watch(scenarioSelectMode, (mode) => {
-  if (mode === 'single' && scenarioSelectedIds.value.length > 1) {
-    scenarioSelectedIds.value = [scenarioSelectedIds.value[0]]
-  }
-})
-
-const scenarioCaseFilterOptions = computed(() => {
-  const map = new Map<string, string>()
+const scenarioPickerCases = computed(() => {
+  const map = new Map<string, { id: string; title: string; count: number }>()
   for (const item of scenarioLibrary.value) {
-    if (!map.has(item.test_case_id)) {
-      map.set(item.test_case_id, item.test_case_title || item.test_case_id)
+    const cur = map.get(item.test_case_id)
+    if (cur) {
+      cur.count += 1
+    } else {
+      map.set(item.test_case_id, {
+        id: item.test_case_id,
+        title: item.test_case_title || '用例',
+        count: 1,
+      })
     }
   }
-  return Array.from(map.entries()).map(([id, title]) => ({ id, title }))
+  return Array.from(map.values()).sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'))
 })
 
-const scenarioStatusFilterOptions = computed(() => {
-  const set = new Set(scenarioLibrary.value.map((s) => s.status || 'ready'))
-  return Array.from(set)
-})
-
-const filteredScenarioLibrary = computed(() => {
+const activeCaseScenarios = computed(() => {
+  if (!scenarioPickerActiveCaseId.value) return []
   const kw = scenarioKeyword.value.trim().toLowerCase()
   return scenarioLibrary.value.filter((item) => {
-    if (scenarioFilterCaseId.value && item.test_case_id !== scenarioFilterCaseId.value) return false
+    if (item.test_case_id !== scenarioPickerActiveCaseId.value) return false
     if (scenarioFilterStatus.value && item.status !== scenarioFilterStatus.value) return false
     if (!kw) return true
-    const hay = `${item.test_case_title} ${item.title} ${item.summary}`.toLowerCase()
+    const hay = `${item.title} ${item.summary}`.toLowerCase()
     return hay.includes(kw)
   })
 })
 
-const isAllFilteredSelected = computed(() => {
-  const ids = filteredScenarioLibrary.value.map((s) => s.id)
+const scenarioStatusFilterOptions = computed(() => {
+  const set = new Set(
+    scenarioLibrary.value
+      .filter((s) => s.test_case_id === scenarioPickerActiveCaseId.value)
+      .map((s) => s.status || 'ready'),
+  )
+  return Array.from(set)
+})
+
+const isAllActiveCaseSelected = computed(() => {
+  const ids = activeCaseScenarios.value.map((s) => s.id)
   return ids.length > 0 && ids.every((id) => scenarioSelectedIds.value.includes(id))
 })
 
-const isFilteredIndeterminate = computed(() => {
-  const ids = filteredScenarioLibrary.value.map((s) => s.id)
+const isActiveCaseIndeterminate = computed(() => {
+  const ids = activeCaseScenarios.value.map((s) => s.id)
   const hit = ids.filter((id) => scenarioSelectedIds.value.includes(id)).length
   return hit > 0 && hit < ids.length
 })
 
-function toggleSelectAllFiltered(val: boolean) {
-  const ids = filteredScenarioLibrary.value.map((s) => s.id)
-  if (scenarioSelectMode.value === 'single') return
+function pickerCaseSelectedCount(caseId: string): number {
+  return scenarioLibrary.value.filter(
+    (s) => s.test_case_id === caseId && scenarioSelectedIds.value.includes(s.id),
+  ).length
+}
+
+function initScenarioPickerAfterLoad() {
+  const cases = scenarioPickerCases.value
+  if (!cases.length) {
+    scenarioPickerActiveCaseId.value = ''
+    return
+  }
+  if (scenarioSelectedIds.value.length) {
+    const firstBound = scenarioLibrary.value.find((s) => s.id === scenarioSelectedIds.value[0])
+    scenarioPickerActiveCaseId.value = firstBound?.test_case_id || cases[0].id
+    return
+  }
+  selectPickerCase(cases[0].id, { autoSelectAll: true })
+}
+
+function selectPickerCase(caseId: string, opts?: { autoSelectAll?: boolean }) {
+  if (scenarioPickerActiveCaseId.value !== caseId) {
+    scenarioKeyword.value = ''
+    scenarioFilterStatus.value = ''
+  }
+  scenarioPickerActiveCaseId.value = caseId
+  if (opts?.autoSelectAll !== false) {
+    const ids = scenarioLibrary.value.filter((s) => s.test_case_id === caseId).map((s) => s.id)
+    const merged = new Set([...scenarioSelectedIds.value, ...ids])
+    scenarioSelectedIds.value = Array.from(merged)
+  }
+}
+
+function toggleSelectAllActiveCase(val: boolean) {
+  const ids = activeCaseScenarios.value.map((s) => s.id)
   if (val) {
     const merged = new Set([...scenarioSelectedIds.value, ...ids])
     scenarioSelectedIds.value = Array.from(merged)
@@ -1981,10 +2099,6 @@ function toggleSelectAllFiltered(val: boolean) {
 }
 
 function toggleScenarioSelect(id: string, checked: boolean) {
-  if (scenarioSelectMode.value === 'single') {
-    scenarioSelectedIds.value = checked ? [id] : []
-    return
-  }
   if (checked) {
     if (!scenarioSelectedIds.value.includes(id)) {
       scenarioSelectedIds.value = [...scenarioSelectedIds.value, id]
@@ -1995,11 +2109,7 @@ function toggleScenarioSelect(id: string, checked: boolean) {
 }
 
 function onScenarioRowClick(id: string) {
-  if (scenarioSelectMode.value === 'single') {
-    toggleScenarioSelect(id, true)
-  } else {
-    toggleScenarioSelect(id, !scenarioSelectedIds.value.includes(id))
-  }
+  toggleScenarioSelect(id, !scenarioSelectedIds.value.includes(id))
 }
 
 async function loadScenarioLibrary() {
@@ -2017,14 +2127,22 @@ async function loadScenarioLibrary() {
 }
 
 async function openScenarioPicker(group: TestGroup) {
-  scenarioPickerGroup.value = group
+  await refreshTestGroups(true)
+  syncAllTestGroupCardsFromList()
+  const fresh = resolveActiveTestGroup(group)
+  if (!fresh) {
+    removeTestGroupFromChat(group.id)
+    ElMessage.warning('该测试组已结束或不存在，请使用最新测试组')
+    return
+  }
+  scenarioPickerGroup.value = fresh
   scenarioKeyword.value = ''
-  scenarioFilterCaseId.value = ''
   scenarioFilterStatus.value = ''
-  scenarioSelectMode.value = 'multiple'
-  scenarioSelectedIds.value = (group.bound_scenarios || []).map((s) => s.test_scenario_id)
+  scenarioPickerActiveCaseId.value = ''
+  scenarioSelectedIds.value = (fresh.bound_scenarios || []).map((s) => s.test_scenario_id)
   scenarioPickerVisible.value = true
   await loadScenarioLibrary()
+  initScenarioPickerAfterLoad()
 }
 
 async function confirmScenarioPickerBind() {
@@ -2044,12 +2162,7 @@ async function confirmScenarioPickerBind() {
     ElMessage.success(`已绑定 ${payload.length} 个测试场景`)
     scenarioPickerVisible.value = false
     await refreshTestGroups(true)
-    // 同步更新聊天卡片中的 testGroup 快照
-    for (const msg of messages.value) {
-      if (msg.cardType === 'test_group_ready' && msg.testGroup?.id === group.id) {
-        msg.testGroup = updated
-      }
-    }
+    syncTestGroupInMessages(updated)
   } catch (e: any) {
     ElMessage.error(e?.response?.data?.detail || '绑定失败')
   } finally {
@@ -2058,20 +2171,47 @@ async function confirmScenarioPickerBind() {
 }
 
 async function handleStartGroupTest(group: TestGroup) {
-  if (!(group.bound_scenarios?.length || group.test_scenario_id)) {
+  await refreshTestGroups(true)
+  syncAllTestGroupCardsFromList()
+  const fresh = resolveActiveTestGroup(group)
+  if (!fresh) {
+    removeTestGroupFromChat(group.id)
+    ElMessage.warning('该测试组已结束或不存在，请使用最新测试组卡片')
+    return
+  }
+  syncTestGroupInMessages(fresh)
+
+  if (!(fresh.bound_scenarios?.length || fresh.test_scenario_id)) {
     ElMessage.warning('请先绑定测试场景')
     return
   }
-  testGroupActionLoading.value = group.id
+  if (fresh.status === 'running') {
+    ElMessage.warning('测试组已在运行中')
+    return
+  }
+  if (fresh.status === 'cancelled' || fresh.status === 'completed') {
+    removeTestGroupFromChat(fresh.id)
+    ElMessage.warning('测试组已结束，请新建测试组后再试')
+    return
+  }
+  if (fresh.status !== 'ready') {
+    ElMessage.warning(
+      `测试组未满桌或未就绪（${fresh.member_count}/${fresh.role_count} 台，状态 ${testGroupStatusLabel(fresh.status)}）`,
+    )
+    return
+  }
+
+  testGroupActionLoading.value = fresh.id
   try {
-    const { data } = await startTestGroup(group.id)
+    const { data } = await startTestGroup(fresh.id)
     ElMessage.success(data.message || '测试已开始')
     await refreshTestGroups(true)
-    const titles = (group.bound_scenarios || []).map((s) => s.title).filter(Boolean).join('、')
+    if (data.group) syncTestGroupInMessages(data.group)
+    const titles = (fresh.bound_scenarios || []).map((s) => s.title).filter(Boolean).join('、')
     messages.value.push({
       id: nextMsgId(),
       role: 'assistant',
-      content: `测试组「${group.name}」已开始测试。\n\n绑定场景：${titles || group.test_scenario_title || '—'}\n\n机器人绑定：\n${group.members.map((m) => `- 机器人 ${m.role_id} ← ${m.device_name || m.device_id}`).join('\n')}`,
+      content: `测试组「${fresh.name}」已开始测试。\n\n绑定场景：${titles || fresh.test_scenario_title || '—'}\n\n机器人绑定：\n${fresh.members.map((m) => `- 机器人 ${m.role_id} ← ${m.device_name || m.device_id}`).join('\n')}`,
       time: _now(),
       phase: 'done',
     })
@@ -2116,6 +2256,7 @@ async function loadTestGroups(silent = false) {
   try {
     const { data } = await fetchTestGroups(selectedAppId.value)
     testGroups.value = data || []
+    syncAllTestGroupCardsFromList()
     for (const g of testGroups.value) {
       if (groupNeedsScenarioBind(g)) {
         pushTestGroupReadyCard(g)
@@ -2150,7 +2291,7 @@ async function handleCancelTestGroup(group: TestGroup) {
   try {
     await ElMessageBox.confirm(`确定取消测试组「${group.name}」？`, '取消凑组', { type: 'warning' })
     await cancelTestGroup(group.id)
-    shownReadyGroupIds.value.delete(group.id)
+    removeTestGroupFromChat(group.id)
     await refreshTestGroups(true)
     ElMessage.success('已取消测试组')
   } catch {
@@ -2627,8 +2768,7 @@ async function handleStopTestGroup(group: TestGroup) {
     )
     testGroupStoppingId.value = group.id
     const { data } = await stopTestGroup(group.id)
-    const idx = testGroups.value.findIndex((g) => g.id === group.id)
-    if (idx >= 0) testGroups.value[idx] = data.group
+    removeTestGroupFromChat(group.id)
     if (testGroupDetailGroup.value?.id === group.id) {
       testGroupRuntimeData.value = testGroupRuntimeData.value
         ? { ...testGroupRuntimeData.value, group: data.group }
@@ -3327,6 +3467,12 @@ async function handleMockRobotRun() {
                     </span>
                     <strong>{{ msg.testGroup.name }}</strong>
                     <span class="test-group-card-status">已满 {{ msg.testGroup.role_count }} 台机器人</span>
+                    <span
+                      v-if="msg.testGroup.status !== 'ready'"
+                      class="test-group-card-status-warn"
+                    >
+                      {{ testGroupStatusLabel(msg.testGroup.status) }}
+                    </span>
                   </div>
                   <p class="test-group-card-desc">
                     请从当前 App 场景库中选择要测试的场景。
@@ -3362,7 +3508,7 @@ async function handleMockRobotRun() {
                     <el-button
                       type="primary"
                       :loading="testGroupActionLoading === msg.testGroup.id"
-                      :disabled="!(msg.testGroup.bound_scenarios?.length || msg.testGroup.test_scenario_id)"
+                      :disabled="msg.testGroup.status !== 'ready' || !(msg.testGroup.bound_scenarios?.length || msg.testGroup.test_scenario_id)"
                       @click="handleStartGroupTest(msg.testGroup)"
                     >
                       开始测试
@@ -4240,7 +4386,7 @@ async function handleMockRobotRun() {
               <p class="case-dialog-sub">
                 <span :class="['test-case-status', testCaseDetail.status]">{{ caseStatusLabel(testCaseDetail.status) }}</span>
                 <span v-if="testCaseDetail.created_at"> · {{ testCaseDetail.created_at }}</span>
-                <span> · {{ testCaseDetail.scenarios?.length || 0 }} 个历史场景</span>
+                <span> · {{ testCaseDetail.scenarios?.length || 0 }} 个用例场景</span>
               </p>
             </div>
           </div>
@@ -4269,7 +4415,7 @@ async function handleMockRobotRun() {
 
             <el-tab-pane name="scenarios">
               <template #label>
-                历史场景
+                用例场景
                 <span v-if="testCaseDetail.scenarios?.length" class="tab-count">{{ testCaseDetail.scenarios.length }}</span>
               </template>
               <div v-if="testCaseDetail.scenarios?.length" class="tc-scenario-list">
@@ -4282,20 +4428,80 @@ async function handleMockRobotRun() {
                     <template #title>
                       <div class="tc-scenario-head">
                         <span class="tc-scenario-title">{{ sc.title }}</span>
-                        <span class="tc-scenario-time">{{ sc.created_at }}</span>
+                        <span class="tc-scenario-head-actions">
+                          <span class="tc-scenario-time">{{ sc.created_at }}</span>
+                          <button
+                            type="button"
+                            class="tc-scenario-delete-btn"
+                            title="删除场景"
+                            :disabled="scenarioDeletingId === sc.id"
+                            @click.stop="removeTestScenario(sc.id, sc.title)"
+                          >
+                            <el-icon><Delete /></el-icon>
+                          </button>
+                        </span>
                       </div>
                     </template>
                     <p v-if="sc.summary" class="tc-scenario-summary">{{ sc.summary }}</p>
 
+                    <div
+                      v-if="sc.scenario_json?.snippet_end"
+                      class="tc-scenario-section tc-snippet-end"
+                    >
+                      <h5 class="tc-section-title">片段结束牌权</h5>
+                      <p class="tc-detail-text">
+                        主角 {{ sc.scenario_json.protagonist_robot_id ?? '—' }}号
+                        · 牌权在 {{ (sc.scenario_json.snippet_end as Record<string, unknown>).lead_actor }}号
+                        · {{ (sc.scenario_json.snippet_end as Record<string, unknown>).closure_type }}
+                        <template v-if="(sc.scenario_json.snippet_end as Record<string, unknown>).protagonist_blocked_at_end">
+                          · 主角末步被挡
+                        </template>
+                      </p>
+                      <p
+                        v-if="(sc.scenario_json.snippet_end as Record<string, unknown>).note"
+                        class="tc-detail-text tc-snippet-end-note"
+                      >
+                        {{ (sc.scenario_json.snippet_end as Record<string, unknown>).note }}
+                      </p>
+                    </div>
+
                     <div class="tc-scenario-section">
-                      <h5 class="tc-section-title">场景数据（后端 / 机器人）</h5>
+                      <h5 class="tc-section-title">完整出牌序列 (play_sequence)</h5>
+                      <p
+                        v-if="sc.scenario_json && savedScenarioPlaySteps(sc.scenario_json as Record<string, unknown>).length"
+                        class="tc-detail-text tc-play-seq-summary"
+                      >
+                        {{ playSequenceSummary(sc.scenario_json as Record<string, unknown>) }}
+                      </p>
+                      <ol
+                        v-if="sc.scenario_json && savedScenarioPlaySteps(sc.scenario_json as Record<string, unknown>).length"
+                        class="tc-play-seq-timeline"
+                      >
+                        <li
+                          v-for="step in savedScenarioPlaySteps(sc.scenario_json as Record<string, unknown>)"
+                          :key="`${sc.id}-${step.id}`"
+                          class="tc-play-seq-item"
+                        >
+                          <span class="tc-play-seq-step">第 {{ step.step }} 步</span>
+                          <span class="tc-play-seq-who">{{ timelineStepLabel(step) }}</span>
+                          <span v-if="hasStepCards(step.cards)" class="tc-play-seq-cards">
+                            {{ formatStepCards(step.cards) }}
+                          </span>
+                          <span v-if="step.purpose" class="tc-play-seq-purpose">{{ step.purpose }}</span>
+                        </li>
+                      </ol>
+                      <p v-else class="tc-detail-text tc-play-seq-empty">暂无 play_sequence 步骤</p>
+                    </div>
+
+                    <div class="tc-scenario-section">
+                      <h5 class="tc-section-title">场景数据（后端 / 主角机器人）</h5>
                       <div class="scenario-split-panels">
                         <div v-if="sc.scenario_json?.backend_payload" class="scenario-panel">
                           <h4 class="scenario-panel-title">发给后端</h4>
                           <pre class="scenario-panel-pre">{{ formatScenarioJson(sc.scenario_json.backend_payload as Record<string, unknown>) }}</pre>
                         </div>
                         <div v-if="sc.scenario_json?.robot_script" class="scenario-panel">
-                          <h4 class="scenario-panel-title">发给机器人</h4>
+                          <h4 class="scenario-panel-title">主角 robot_script（仅主角关键步骤）</h4>
                           <pre class="scenario-panel-pre">{{ formatScenarioJson(sc.scenario_json.robot_script as Record<string, unknown>) }}</pre>
                         </div>
                       </div>
@@ -4336,7 +4542,7 @@ async function handleMockRobotRun() {
                   </el-collapse-item>
                 </el-collapse>
               </div>
-              <p v-else class="resource-empty">暂无历史场景，可点击下方「生成场景」创建</p>
+              <p v-else class="resource-empty">暂无用例场景，可点击下方「生成场景」创建</p>
             </el-tab-pane>
           </el-tabs>
         </template>
@@ -4615,14 +4821,20 @@ async function handleMockRobotRun() {
                   </aside>
                   <p v-else class="scenario-step-hint">点击左侧步骤查看参数与策略说明</p>
                 </div>
-                <div v-if="activeScenarioParsed.backend_payload || activeScenarioParsed.robot_script" class="scenario-split-panels scenario-split-panels--compact">
+                <div
+                  v-if="activeScenarioParsed.backend_payload || hasPlaySequence(activeScenarioParsed)"
+                  class="scenario-split-panels scenario-split-panels--compact"
+                >
                   <div v-if="activeScenarioParsed.backend_payload" class="scenario-panel">
                     <h4 class="scenario-panel-title">发给后端</h4>
                     <pre class="scenario-panel-pre">{{ JSON.stringify(activeScenarioParsed.backend_payload, null, 2) }}</pre>
                   </div>
-                  <div v-if="activeScenarioParsed.robot_script" class="scenario-panel">
-                    <h4 class="scenario-panel-title">机器人脚本摘要</h4>
-                    <pre class="scenario-panel-pre">{{ JSON.stringify(activeScenarioParsed.robot_script, null, 2) }}</pre>
+                  <div v-if="hasPlaySequence(activeScenarioParsed)" class="scenario-panel">
+                    <h4 class="scenario-panel-title">对局剧本摘要 (play_sequence)</h4>
+                    <p class="scenario-panel-summary">{{ playSequenceSummary(activeScenarioParsed) }}</p>
+                    <pre class="scenario-panel-pre">{{
+                      JSON.stringify(activeScenarioParsed.play_sequence, null, 2)
+                    }}</pre>
                   </div>
                 </div>
               </el-tab-pane>
@@ -5210,98 +5422,97 @@ async function handleMockRobotRun() {
     <el-dialog
       v-model="scenarioPickerVisible"
       :title="scenarioPickerGroup ? `选择测试场景 · ${scenarioPickerGroup.name}` : '选择测试场景'"
-      width="860px"
+      width="920px"
       :close-on-click-modal="false"
       destroy-on-close
       class="scenario-picker-dialog"
     >
       <div v-loading="scenarioLibraryLoading" class="scenario-picker-body">
-        <div class="scenario-picker-toolbar">
-          <el-input
-            v-model="scenarioKeyword"
-            placeholder="关键词搜索（用例名 / 场景名 / 摘要）"
-            clearable
-            class="scenario-picker-search"
-          />
-          <el-select
-            v-model="scenarioFilterCaseId"
-            placeholder="按用例筛选"
-            clearable
-            filterable
-            class="scenario-picker-filter"
-          >
-            <el-option
-              v-for="opt in scenarioCaseFilterOptions"
-              :key="opt.id"
-              :label="opt.title"
-              :value="opt.id"
-            />
-          </el-select>
-          <el-select
-            v-model="scenarioFilterStatus"
-            placeholder="按状态筛选"
-            clearable
-            class="scenario-picker-filter scenario-picker-filter--status"
-          >
-            <el-option
-              v-for="st in scenarioStatusFilterOptions"
-              :key="st"
-              :label="st"
-              :value="st"
-            />
-          </el-select>
-          <el-radio-group v-model="scenarioSelectMode" size="small" class="scenario-picker-mode">
-            <el-radio-button value="single">单选</el-radio-button>
-            <el-radio-button value="multiple">复选</el-radio-button>
-          </el-radio-group>
-        </div>
-
-        <div class="scenario-picker-list-head">
-          <el-checkbox
-            v-if="scenarioSelectMode === 'multiple'"
-            :model-value="isAllFilteredSelected"
-            :indeterminate="isFilteredIndeterminate"
-            @update:model-value="toggleSelectAllFiltered"
-          >
-            全选当前筛选结果（{{ filteredScenarioLibrary.length }}）
-          </el-checkbox>
-          <span v-else class="scenario-picker-hint">单选模式：每次仅可选一个场景</span>
-          <span class="scenario-picker-selected-count">已选 {{ scenarioSelectedIds.length }} 个</span>
-        </div>
-
-        <div v-if="filteredScenarioLibrary.length" class="scenario-picker-list">
-          <label
-            v-for="item in filteredScenarioLibrary"
-            :key="item.id"
-            class="scenario-picker-row"
-            :class="{ selected: scenarioSelectedIds.includes(item.id) }"
-            @click="onScenarioRowClick(item.id)"
-          >
-            <el-checkbox
-              v-if="scenarioSelectMode === 'multiple'"
-              :model-value="scenarioSelectedIds.includes(item.id)"
-              @update:model-value="(v: boolean) => toggleScenarioSelect(item.id, v)"
-              @click.stop
-            />
-            <el-radio
-              v-else
-              v-model="scenarioSingleId"
-              :value="item.id"
-              @click.stop
-            />
-            <div class="scenario-picker-row-main">
-              <div class="scenario-picker-row-title">
-                <span class="scenario-picker-case">{{ item.test_case_title || '用例' }}</span>
-                <span class="scenario-picker-name">{{ item.title || '测试场景' }}</span>
-                <span class="scenario-picker-status">{{ item.status }}</span>
-              </div>
-              <p v-if="item.summary" class="scenario-picker-summary">{{ item.summary }}</p>
-              <span v-if="item.created_at" class="scenario-picker-time">{{ item.created_at }}</span>
+        <div v-if="scenarioPickerCases.length" class="scenario-picker-layout">
+          <aside class="scenario-picker-cases">
+            <h4 class="scenario-picker-cases-title">测试用例</h4>
+            <div class="scenario-picker-cases-list">
+              <button
+                v-for="tc in scenarioPickerCases"
+                :key="tc.id"
+                type="button"
+                class="scenario-picker-case-item"
+                :class="{ active: scenarioPickerActiveCaseId === tc.id }"
+                @click="selectPickerCase(tc.id)"
+              >
+                <span class="scenario-picker-case-name">{{ tc.title }}</span>
+                <span class="scenario-picker-case-meta">
+                  {{ pickerCaseSelectedCount(tc.id) }}/{{ tc.count }} 场景
+                </span>
+              </button>
             </div>
-          </label>
+          </aside>
+
+          <section class="scenario-picker-scenarios">
+            <div class="scenario-picker-toolbar">
+              <el-input
+                v-model="scenarioKeyword"
+                placeholder="搜索当前用例下的场景名 / 摘要"
+                clearable
+                class="scenario-picker-search"
+              />
+              <el-select
+                v-model="scenarioFilterStatus"
+                placeholder="按状态筛选"
+                clearable
+                class="scenario-picker-filter scenario-picker-filter--status"
+              >
+                <el-option
+                  v-for="st in scenarioStatusFilterOptions"
+                  :key="st"
+                  :label="st"
+                  :value="st"
+                />
+              </el-select>
+            </div>
+
+            <div class="scenario-picker-list-head">
+              <el-checkbox
+                :model-value="isAllActiveCaseSelected"
+                :indeterminate="isActiveCaseIndeterminate"
+                :disabled="!activeCaseScenarios.length"
+                @update:model-value="toggleSelectAllActiveCase"
+              >
+                全选当前用例场景（{{ activeCaseScenarios.length }}）
+              </el-checkbox>
+              <span class="scenario-picker-selected-count">已选 {{ scenarioSelectedIds.length }} 个</span>
+            </div>
+
+            <div v-if="activeCaseScenarios.length" class="scenario-picker-list">
+              <label
+                v-for="item in activeCaseScenarios"
+                :key="item.id"
+                class="scenario-picker-row"
+                :class="{ selected: scenarioSelectedIds.includes(item.id) }"
+                @click="onScenarioRowClick(item.id)"
+              >
+                <el-checkbox
+                  :model-value="scenarioSelectedIds.includes(item.id)"
+                  @update:model-value="(v: boolean) => toggleScenarioSelect(item.id, v)"
+                  @click.stop
+                />
+                <div class="scenario-picker-row-main">
+                  <div class="scenario-picker-row-title">
+                    <span class="scenario-picker-name">{{ item.title || '测试场景' }}</span>
+                    <span class="scenario-picker-status">{{ item.status }}</span>
+                  </div>
+                  <p v-if="item.summary" class="scenario-picker-summary">{{ item.summary }}</p>
+                  <span v-if="item.created_at" class="scenario-picker-time">{{ item.created_at }}</span>
+                </div>
+              </label>
+            </div>
+            <p v-else-if="!scenarioLibraryLoading" class="scenario-picker-empty">
+              {{ scenarioKeyword.trim() || scenarioFilterStatus ? '无匹配场景，请调整筛选条件' : '该用例暂无场景' }}
+            </p>
+          </section>
         </div>
-        <p v-else-if="!scenarioLibraryLoading" class="scenario-picker-empty">
-          {{ scenarioLibrary.length ? '无匹配场景，请调整筛选条件' : '当前 App 暂无已保存场景，请先用「场景生成」创建' }}
+        <p v-else-if="!scenarioLibraryLoading" class="scenario-picker-empty scenario-picker-empty--full">
+          当前 App 暂无已保存场景，请先用「场景生成」创建
         </p>
       </div>
       <template #footer>
@@ -5403,7 +5614,7 @@ async function handleMockRobotRun() {
                   v-if="manualGroupAssignedDeviceIds.has(device.device_id)"
                   class="manual-group-tag manual-group-tag--busy"
                 >已编组</span>
-                <span class="manual-group-status">{{ device.connection_status || device.status }}</span>
+                <span class="manual-group-status">{{ deviceEffectiveConnectionStatus(device) }}</span>
               </div>
               <p class="manual-group-meta">{{ device.device_id }} · {{ device.ip || '—' }}</p>
             </div>
@@ -5633,7 +5844,7 @@ async function handleMockRobotRun() {
               <el-option
                 v-for="d in mockRobotDevices"
                 :key="d.device_id"
-                :label="`${d.device_id} (${d.connection_status || d.status})`"
+                :label="`${d.device_id} (${deviceEffectiveConnectionStatus(d)})`"
                 :value="d.device_id"
               />
             </el-select>
@@ -6346,6 +6557,12 @@ async function handleMockRobotRun() {
   color: #059669;
 }
 
+.test-group-card-status-warn {
+  font-size: 12px;
+  color: #b45309;
+  margin-left: 6px;
+}
+
 .test-group-card-desc {
   margin: 0 0 12px;
   font-size: 13px;
@@ -6407,7 +6624,89 @@ async function handleMockRobotRun() {
 
 /* 场景库选择器弹框 */
 .scenario-picker-body {
-  min-height: 320px;
+  min-height: 360px;
+}
+
+.scenario-picker-layout {
+  display: grid;
+  grid-template-columns: 220px minmax(0, 1fr);
+  gap: 14px;
+  min-height: 360px;
+}
+
+.scenario-picker-cases {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+  overflow: hidden;
+}
+
+.scenario-picker-cases-title {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #4f46e5;
+  background: #eef2ff;
+  border-bottom: 1px solid #e0e7ff;
+}
+
+.scenario-picker-cases-list {
+  flex: 1;
+  overflow-y: auto;
+  max-height: 420px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.scenario-picker-case-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: #fff;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.scenario-picker-case-item:hover {
+  background: #f1f5f9;
+}
+
+.scenario-picker-case-item.active {
+  background: #eef2ff;
+  border-color: #c7d2fe;
+}
+
+.scenario-picker-case-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  line-height: 1.4;
+}
+
+.scenario-picker-case-item.active .scenario-picker-case-name {
+  color: #4338ca;
+}
+
+.scenario-picker-case-meta {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.scenario-picker-scenarios {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
 .scenario-picker-toolbar {
@@ -6428,10 +6727,6 @@ async function handleMockRobotRun() {
 
 .scenario-picker-filter--status {
   width: 120px;
-}
-
-.scenario-picker-mode {
-  flex-shrink: 0;
 }
 
 .scenario-picker-list-head {
@@ -6538,6 +6833,20 @@ async function handleMockRobotRun() {
   color: #94a3b8;
   padding: 48px 16px;
   font-size: 13px;
+}
+
+.scenario-picker-empty--full {
+  padding: 80px 16px;
+}
+
+@media (max-width: 768px) {
+  .scenario-picker-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .scenario-picker-cases-list {
+    max-height: 160px;
+  }
 }
 
 .manual-group-picker-body {
@@ -9339,6 +9648,15 @@ async function handleMockRobotRun() {
   border-bottom: 1px solid #e0e7ff;
 }
 
+.scenario-panel-summary {
+  margin: 0;
+  padding: 6px 12px;
+  font-size: 11px;
+  color: #64748b;
+  background: #f8fafc;
+  border-bottom: 1px solid #e2e8f0;
+}
+
 .scenario-panel-pre {
   margin: 0;
   padding: 10px 12px;
@@ -10011,6 +10329,37 @@ async function handleMockRobotRun() {
   flex-shrink: 0;
 }
 
+.tc-scenario-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.tc-scenario-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+}
+
+.tc-scenario-delete-btn:hover:not(:disabled) {
+  color: #ef4444;
+  background: #fef2f2;
+}
+
+.tc-scenario-delete-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .tc-scenario-summary {
   margin: 0 0 12px;
   font-size: 13px;
@@ -10020,6 +10369,55 @@ async function handleMockRobotRun() {
 
 .tc-scenario-section {
   margin-top: 12px;
+}
+
+.tc-play-seq-summary {
+  margin: 0 0 8px;
+}
+
+.tc-play-seq-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tc-play-seq-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  font-size: 12px;
+}
+
+.tc-play-seq-step {
+  font-weight: 600;
+  color: #4f46e5;
+}
+
+.tc-play-seq-who {
+  color: #334155;
+}
+
+.tc-play-seq-cards {
+  color: #0f766e;
+  font-family: ui-monospace, monospace;
+}
+
+.tc-play-seq-purpose {
+  color: #64748b;
+  flex: 1 1 100%;
+}
+
+.tc-play-seq-empty {
+  color: #94a3b8;
+  font-style: italic;
 }
 
 .tc-section-title {

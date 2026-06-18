@@ -241,8 +241,23 @@ async def start_group_test(
     group = await TestGroupService(db).get_by_id(group_id)
     if not group:
         raise HTTPException(status_code=404, detail="测试组不存在")
+
+    svc = TestGroupService(db)
+    group = await svc.recalculate_group_status(group_id) or group
+
+    if group.status == "running":
+        raise HTTPException(status_code=400, detail="测试组已在运行中")
+    if group.status in ("completed", "cancelled"):
+        raise HTTPException(status_code=400, detail="测试组已结束，请新建测试组后再试")
     if group.status != "ready":
-        raise HTTPException(status_code=400, detail="测试组未满桌或未就绪")
+        member_count = len(group.members or [])
+        role_count = int(group.role_count or 3)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"测试组未满桌或未就绪（{member_count}/{role_count} 台，状态 {group.status or 'unknown'}）"
+            ),
+        )
     if not group.test_scenario_id and not (group.bound_scenarios or []):
         raise HTTPException(status_code=400, detail="请先绑定测试场景")
 

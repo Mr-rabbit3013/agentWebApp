@@ -14,7 +14,7 @@ from app.models import ClientDeviceModel, TestCaseModel, TestGroupMemberModel, T
 from app.schemas.deck_config import deck_config_from_app
 from app.services.app_id_service import AppIdService
 from app.services.card_type_played_service import CardTypePlayedService
-from app.services.device_service import DeviceService
+from app.services.device_service import DeviceService, is_simulated_device
 
 
 def _utcnow() -> datetime:
@@ -48,8 +48,8 @@ MAKE_DEAL_RULES_TEXT = (
     "组牌规则：\n"
     "1. 按场景 card_type_plan 从牌库选取目标牌型，嵌入各角色 Chair 手牌；\n"
     "2. 非必要牌位随机补满至 17 张，底牌 Bottom 单独生成 3 张；\n"
-    "3. 地主（Banker）手牌 = Chair 手牌 + 底牌，出牌剧本续出按合并后手牌计算；\n"
-    "4. 出牌剧本 = 场景规划步 + 牌权角色按牌库策略续出至手牌打完；\n"
+    "3. 主角（protagonist_robot_id）为地主（Banker）并拿底牌，手牌 = Chair + 底牌；\n"
+    "4. 出牌剧本 = 场景规划步 + 主角按牌库策略续出至手牌打完（片段末尾牌权不影响续出）；\n"
     "5. 每轮依次跑完所有绑定场景后再进入下一轮并重新造牌；同一场景各轮组牌结果按轮次页分别记录。"
 )
 
@@ -371,7 +371,7 @@ class TestGroupService:
         group.updated_at = _utcnow()
         await self.db.commit()
         await self.db.refresh(group)
-        return group
+        return await self.recalculate_group_status(group_id)
 
     async def find_running_group_for_device(self, device_id: str) -> Optional[TestGroupModel]:
         """查找设备所在且状态为 running 的测试组。"""
@@ -707,7 +707,9 @@ class TestGroupService:
                 if did in device_map:
                     continue
                 device = await device_svc.get_by_device_id(did)
-                if device and device.status in ("connected", "connecting"):
+                if device and (
+                    device.status in ("connected", "connecting") or is_simulated_device(device)
+                ):
                     device_map[did] = device
             missing = [did for did in device_ids if did not in device_map]
             if missing:
@@ -954,7 +956,12 @@ class TestGroupService:
 
             planned_hands = self._planned_hands_from_scenario_json(sj, role_count)
             planned_play_seq = self._planned_play_sequence_from_scenario(sj)
-            planned_banker = group_settings.get("banker")
+            from app.business.card_library_deal import resolve_banker_for_scenario
+
+            banker_fallback = group_settings.get("banker")
+            if banker_fallback is None:
+                banker_fallback = settings.make_deal_banker
+            planned_banker = resolve_banker_for_scenario(sj, banker_fallback)
 
             preview_full_seq: list[dict] = []
             preview_init_hands: dict[str, list[str]] = {}

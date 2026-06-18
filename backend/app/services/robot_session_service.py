@@ -57,7 +57,7 @@ from app.schemas.robot_sessions import (
 from app.services.app_id_service import AppIdService
 from app.services.card_type_played_service import CardTypePlayedService
 from app.services.card_type_service import card_type_service
-from app.services.device_service import DeviceService
+from app.services.device_service import DeviceService, is_simulated_device
 from app.services.device_ws_manager import device_ws_manager
 from app.services.test_group_service import TestGroupService
 
@@ -507,8 +507,7 @@ class RobotSessionService:
             )
 
         conn = device_ws_manager.get_runtime_status(device.device_id)
-        extra = device.extra if isinstance(device.extra, dict) else {}
-        is_simulated = bool(extra.get("simulated"))
+        is_simulated = is_simulated_device(device)
         if is_simulated:
             mock_mode = True
         if not mock_mode and not skip_connection_check and conn != "connected":

@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from app.business.card_library_deal import build_full_deal_from_scenario
+from app.business.scenario_normalize import normalize_scenario_json
 from app.business.scenario_play_script import build_full_play_script
 from app.core.config import settings
 from app.schemas.deck_config import AppDeckConfig, normalize_deck_config
@@ -53,6 +54,10 @@ def build_play_script_preview_from_scenario(
     role_count: int | None = None,
 ) -> dict[str, Any]:
     """组牌 + 完整 play_sequence（含牌库续出）。"""
+    scenario_json = normalize_scenario_json(
+        scenario_json,
+        role_count=int(role_count or 3),
+    )
     payload, fill_meta = build_full_deal_from_scenario(
         scenario_json,
         app_id=app_id,

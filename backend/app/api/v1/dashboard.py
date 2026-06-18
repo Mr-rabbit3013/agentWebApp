@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.models import ClientDeviceModel
 from app.schemas.dashboard import DashboardStats, Device
-from app.services.device_service import DeviceService
+from app.services.device_service import DeviceService, resolve_connection_status
 from app.services.device_ws_manager import device_ws_manager
 
 router = APIRouter(prefix="/dashboard", tags=["dashboard"])
@@ -19,7 +19,8 @@ def _fmt_dt(dt) -> str:
 
 
 def _to_dashboard_device(obj: ClientDeviceModel) -> Device:
-    conn = device_ws_manager.get_runtime_status(obj.device_id)
+    runtime = device_ws_manager.get_runtime_status(obj.device_id)
+    conn = resolve_connection_status(obj, runtime)
     return Device(
         id=obj.id,
         device_id=obj.device_id,

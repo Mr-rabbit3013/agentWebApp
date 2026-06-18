@@ -288,9 +288,12 @@ SCENARIO_ROBOT_ROLE_SECTION = """
 - **禁止**使用 landlord / farmer_up / farmer_down / 地主 / 上家 / 下家 等座位称谓
 - `play_sequence[].actor`、`table_state.current_turn` 只能为 **"0" | "1" | "2"**
 - `backend_payload.init_hands` 与 `table_state.hands` 的 key 只能为 **"0" | "1" | "2"**
-- `protagonist_robot_id`：主角机器人编号；该编号执行**主角**初始化序列（protagonist_actions）及对战 `robot_script`，其余编号执行**陪打**初始化序列（supporting_actions）与 `play_sequence` 配角步骤
-- `robot_script[].robot_id` 须与 `protagonist_robot_id` 一致；`robot_script` 仅写主角可执行出牌步骤
-- 出牌轮转与 suppress_pattern 用编号表述，如 **0→1→2**、**1号领出→0号压牌→2号Pass**
+- `protagonist_robot_id`：主角机器人编号，**必须等于 play_sequence 第一个 Btn_Throw 的 actor**（谁先领出谁就是主角）；该编号即**地主（Banker）**并拿底牌
+- **`play_sequence` 是完整对局剧本（最重要）**：按 step 顺序写出 **0、1、2 三个编号每一轮须执行的动作**，含主角与**全部配角**的 Btn_Throw / Btn_Pass / Btn_NoAfford 等；**禁止**只写主角步骤或省略配角 Pass/要不起
+- `robot_script`：仅写**主角**在 play_sequence 中对应的关键出牌步骤（与 protagonist 步骤对齐，便于自动化派发）；**配角动作只写在 play_sequence**，不要写进 robot_script
+- `snippet_end`：片段结束牌权（lead_actor / closure_type / protagonist_blocked_at_end），须与 play_sequence 末步一致
+- 完整对局由主角先领出；组牌续出由主角打完手牌
+- 出牌轮转与 suppress_pattern 用编号表述，如 **0→1→2**、**0领出→1压→2Pass→0再领出**
 """
 
 SCENARIO_AUTOMATION_ENUM_SECTION = """

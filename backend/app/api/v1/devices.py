@@ -15,7 +15,7 @@ from app.schemas.devices import (
     SimulateDeviceRequest,
     SimulateDeviceResponse,
 )
-from app.services.device_service import DeviceService
+from app.services.device_service import DeviceService, resolve_connection_status
 from app.services.device_ws_manager import device_ws_manager
 from app.services.worker_status_handler import schedule_worker_status_callback
 
@@ -29,7 +29,8 @@ def _fmt_dt(dt) -> str:
 
 
 def _to_out(obj: ClientDeviceModel) -> ClientDeviceOut:
-    conn_status = device_ws_manager.get_runtime_status(obj.device_id)
+    runtime = device_ws_manager.get_runtime_status(obj.device_id)
+    conn_status = resolve_connection_status(obj, runtime)
     return ClientDeviceOut(
         id=obj.id,
         device_id=obj.device_id,

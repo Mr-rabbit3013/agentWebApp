@@ -50,11 +50,18 @@ export function createTestScenario(
     app_id: string
     test_case_id: string
     scenario_json: Record<string, unknown>
+    scenario_raw?: string
     title?: string
     summary?: string
   },
 ) {
   return http.post<TestScenario>(`/test-cases/${caseId}/scenarios`, data)
+}
+
+export function deleteTestScenario(caseId: string, scenarioId: string) {
+  return http.delete<{ message: string; id: string; case_id: string }>(
+    `/test-cases/${caseId}/scenarios/${scenarioId}`,
+  )
 }
 
 export function deleteTestCase(caseId: string) {

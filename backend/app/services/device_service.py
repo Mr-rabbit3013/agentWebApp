@@ -17,6 +17,31 @@ def build_ws_url(ip: str, port: int, ws_url: str = "") -> str:
     return f"ws://{ip}:{port}"
 
 
+VIRTUAL_ROBOT_PREFIX = "virtual-robot"
+
+
+def is_simulated_device(obj: ClientDeviceModel) -> bool:
+    """模拟/虚拟机器人（不建立真实 WebSocket 子进程）。"""
+    extra = obj.extra if isinstance(obj.extra, dict) else {}
+    if extra.get("simulated"):
+        return True
+    did = (obj.device_id or "").lower()
+    return did.startswith("mock-robot") or did.startswith(VIRTUAL_ROBOT_PREFIX)
+
+
+def resolve_connection_status(obj: ClientDeviceModel, runtime_status: str = "") -> str:
+    """对外展示的连接状态；模拟机器人恒为 connected。"""
+    if is_simulated_device(obj):
+        return "connected"
+    rt = (runtime_status or "").strip()
+    if rt and rt not in ("offline", "disconnected"):
+        return rt
+    st = (obj.status or "").strip()
+    if st in ("connected", "connecting"):
+        return st
+    return rt or st or "offline"
+
+
 class DeviceService:
     def __init__(self, db: AsyncSession):
         self.db = db

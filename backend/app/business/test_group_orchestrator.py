@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models import ClientDeviceModel, TestGroupModel, TestScenarioModel
 from app.schemas.robot_sessions import RobotMockMakeDealBrief
 from app.services.app_id_service import AppIdService
-from app.services.device_service import DeviceService
+from app.services.device_service import DeviceService, is_simulated_device
 from app.services.test_group_service import (
     TestGroupService,
     _bound_scenario_entries,
@@ -57,11 +57,7 @@ class MockGroupFullError(Exception):
 
 
 def _is_simulated_device(device: ClientDeviceModel) -> bool:
-    extra = device.extra if isinstance(device.extra, dict) else {}
-    if extra.get("simulated"):
-        return True
-    did = (device.device_id or "").lower()
-    return did.startswith("mock-robot") or did.startswith(VIRTUAL_ROBOT_PREFIX)
+    return is_simulated_device(device)
 
 
 class TestGroupOrchestrator:
@@ -192,13 +188,19 @@ class TestGroupOrchestrator:
                 scenario_id = current_scenario_id
                 scenario_title = current_scenario_title
 
+            dev = await self.device_svc.get_by_device_id(did)
+            if dev and _is_simulated_device(dev):
+                worker_status = "connected"
+            else:
+                worker_status = device_ws_manager.get_runtime_status(did)
+
             members_out.append(
                 {
                     "role_id": member.role_id,
                     "device_id": did,
                     "device_name": names.get(did, did),
                     "session_id": session_id,
-                    "worker_status": device_ws_manager.get_runtime_status(did),
+                    "worker_status": worker_status,
                     "worker_pid": device_ws_manager.get_subprocess_pid(did),
                     "session_phase": live.phase if live else "",
                     "current_step": live.current_step if live else 0,
@@ -409,8 +411,22 @@ class TestGroupOrchestrator:
         group = await self.group_svc.get_by_id(group_id)
         if not group:
             raise HTTPException(status_code=404, detail="测试组不存在")
+
+        group = await self.group_svc.recalculate_group_status(group_id) or group
+
+        if group.status == "running":
+            raise HTTPException(status_code=400, detail="测试组已在运行中")
+        if group.status in ("completed", "cancelled"):
+            raise HTTPException(status_code=400, detail="测试组已结束，请新建测试组后再试")
         if group.status != "ready":
-            raise HTTPException(status_code=400, detail="测试组未满桌或未就绪")
+            member_count = len(group.members or [])
+            role_count = int(group.role_count or 3)
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"测试组未满桌或未就绪（{member_count}/{role_count} 台，状态 {group.status or 'unknown'}）"
+                ),
+            )
 
         scenario_id = self._resolve_first_scenario_id(group)
         if not scenario_id:
@@ -580,6 +596,15 @@ class TestGroupOrchestrator:
 
         all_devices = await self.group_svc.get_connected_devices_ordered()
         device_map = {d.device_id: d for d in all_devices}
+        device_svc = DeviceService(self.db)
+        for did in device_ids:
+            if did in device_map:
+                continue
+            device = await device_svc.get_by_device_id(did)
+            if device and (
+                device.status in ("connected", "connecting") or is_simulated_device(device)
+            ):
+                device_map[did] = device
         missing = [did for did in device_ids if did not in device_map]
         if missing:
             raise HTTPException(status_code=400, detail=f"机器人不可用或未在线：{', '.join(missing)}")
