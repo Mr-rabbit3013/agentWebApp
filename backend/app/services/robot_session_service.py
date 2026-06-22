@@ -196,12 +196,15 @@ def build_action_queue_for_role(
     """为指定角色构建待执行动作队列（含完整剧本续出）。"""
     scene_id = _scene_role_id(scenario_json)
     queue: list[dict[str, Any]] = []
+    seen_steps: set[int] = set()
 
     if str(robot_role_id) == scene_id:
-        queue.extend(_robot_script_to_actions(scenario_json, robot_role_id))
+        script_actions = _robot_script_to_actions(scenario_json, robot_role_id)
+        queue.extend(script_actions)
+        for action in script_actions:
+            seen_steps.add(int(action.get("step") or 0))
 
     steps = full_play_sequence if full_play_sequence is not None else (scenario_json.get("play_sequence") or [])
-    seen_steps: set[int] = set()
     for step in steps:
         if not isinstance(step, dict):
             continue
@@ -221,20 +224,6 @@ def _hand_from_deal_payload(payload: dict[str, Any], role: str) -> list[str]:
     return hand_enums_from_deal_payload(payload, role)
 
 
-def _cards_thrown_in_steps(steps: list[dict[str, Any]], actor: str) -> list[str]:
-    thrown: list[str] = []
-    for step in steps:
-        if str(step.get("actor")) != str(actor):
-            continue
-        cmd = str(step.get("action") or step.get("command") or "")
-        if cmd != "Btn_Throw":
-            continue
-        for card in step.get("cards") or []:
-            if card:
-                thrown.append(str(card))
-    return thrown
-
-
 def _remove_cards_from_hand(hand: list[str], cards: list[str]) -> list[str]:
     remaining = list(hand)
     for card in cards:
@@ -246,18 +235,14 @@ def _remove_cards_from_hand(hand: list[str], cards: list[str]) -> list[str]:
 def _resolve_current_hand_at_start(
     *,
     payload: dict[str, Any],
-    scenario_json: dict[str, Any],
     robot_role_id: str,
     init_command: InitCommandPayload,
 ) -> list[str]:
-    """组牌后完整手牌 − 场景 play_sequence 中该角色已打出的牌。"""
+    """组牌后会话起始手牌（造牌 payload 优先，否则回退 init_hands）。"""
     full_hand = _hand_from_deal_payload(payload, robot_role_id)
     if not full_hand:
         full_hand = list(init_command.init_hands.get(str(robot_role_id)) or [])
-
-    scenario_only = scenario_json.get("play_sequence") or []
-    scenario_played = _cards_thrown_in_steps(scenario_only, robot_role_id)
-    return sort_card_enums(_remove_cards_from_hand(full_hand, scenario_played))
+    return sort_card_enums(full_hand)
 
 
 def _cards_for_action_result(body: dict[str, Any], fallback: list[str]) -> list[str]:
@@ -267,36 +252,6 @@ def _cards_for_action_result(body: dict[str, Any], fallback: list[str]) -> list[
     if isinstance(actual, list) and actual:
         return [str(c) for c in actual]
     return list(fallback)
-
-
-def _filter_queue_after_scenario(
-    queue: list[dict[str, Any]],
-    scenario_json: dict[str, Any],
-    robot_role_id: str,
-) -> list[dict[str, Any]]:
-    """会话启动时场景已打完，剔除 play_sequence 中该角色已执行过的步骤。"""
-    scenario_keys: set[tuple[int, str, tuple[str, ...]]] = set()
-    for step in scenario_json.get("play_sequence") or []:
-        if str(step.get("actor")) != str(robot_role_id):
-            continue
-        scenario_keys.add(
-            (
-                int(step.get("step") or 0),
-                str(step.get("action") or step.get("command") or ""),
-                tuple(str(c) for c in (step.get("cards") or [])),
-            )
-        )
-    filtered: list[dict[str, Any]] = []
-    for action in queue:
-        key = (
-            int(action.get("step") or 0),
-            str(action.get("command") or ""),
-            tuple(str(c) for c in (action.get("cards") or [])),
-        )
-        if key in scenario_keys:
-            continue
-        filtered.append(action)
-    return filtered
 
 
 def build_init_command_for_role(
@@ -544,7 +499,6 @@ class RobotSessionService:
 
         full_seq, deal_payload = await self._build_play_preview(scenario, test_group_id=test_group_id.strip())
         action_queue = build_action_queue_for_role(sj, robot_role_id, full_play_sequence=full_seq)
-        action_queue = _filter_queue_after_scenario(action_queue, sj, str(robot_role_id))
         init_cmd = build_init_command_for_role(
             sj,
             scene_role_id=scene_role_id,
@@ -554,7 +508,6 @@ class RobotSessionService:
         scene_role_id = init_cmd.scene_role_id or scene_role_id
         current_hand = _resolve_current_hand_at_start(
             payload=deal_payload,
-            scenario_json=sj,
             robot_role_id=str(robot_role_id),
             init_command=init_cmd,
         )
