@@ -453,6 +453,11 @@ class TestGroupOrchestrator:
             banker=room_cfg.get("banker"),
             test_group_id=group_id,
         )
+        if not make_deal.success:
+            raise HTTPException(
+                status_code=502,
+                detail=make_deal.message or "造牌失败，未向发牌服务写入本场景牌局",
+            )
 
         session_rows: list[dict] = []
         workers_started = 0

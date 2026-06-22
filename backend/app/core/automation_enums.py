@@ -228,20 +228,47 @@ def make_deal_id_to_card_enum(card_id: int) -> str:
     raise ValueError(f"无法将造牌 ID 转为 Card 枚举: {card_id}")
 
 
+def robot_role_to_chair_seat(role: str | int, role_count: int = 3) -> int:
+    """机器人编号 → 造牌服务 Chair 座位号（三人局 1/2 对坐倒序）。"""
+    try:
+        r = int(str(role).strip())
+    except (TypeError, ValueError):
+        return 0
+    rc = max(2, min(9, int(role_count or 3)))
+    if rc == 3 and r in (1, 2):
+        return 3 - r
+    return r
+
+
+def chair_seat_to_robot_role(chair_seat: str | int, role_count: int = 3) -> int:
+    """造牌服务 Chair 座位号 → 机器人编号。"""
+    try:
+        c = int(str(chair_seat).strip())
+    except (TypeError, ValueError):
+        return 0
+    rc = max(2, min(9, int(role_count or 3)))
+    if rc == 3 and c in (1, 2):
+        return 3 - c
+    return c
+
+
 def init_hands_to_make_deal_chairs(
     init_hands: dict[str, Sequence[str]],
     deck: Literal[1, 2] = 1,
+    role_count: int = 3,
 ) -> dict[str, str]:
     """
     将 backend_payload.init_hands（key 为 \"0\"|\"1\"|\"2\"）转为 Chair0/1/2 造牌字段。
 
+    三人局时机器人 1/2 与 Chair1/Chair2 对坐倒序映射。
     返回 {\"Chair0\": \"1|14|27|...\", ...}
     """
     chair_keys = ("0", "1", "2")
     out: dict[str, str] = {}
-    for idx, role in enumerate(chair_keys):
-        cards = init_hands.get(role) or init_hands.get(f"Chair{idx}") or []
-        out[f"Chair{idx}"] = card_enums_to_make_deal_pipe(cards, deck=deck)
+    for role in chair_keys:
+        chair_seat = robot_role_to_chair_seat(role, role_count)
+        cards = init_hands.get(role) or init_hands.get(f"Chair{role}") or []
+        out[f"Chair{chair_seat}"] = card_enums_to_make_deal_pipe(cards, deck=deck)
     return out
 
 

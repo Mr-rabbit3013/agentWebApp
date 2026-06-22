@@ -10,7 +10,9 @@ from app.core.automation_enums import (
     MAKE_DEAL_RANK_OFFSET,
     MAKE_DEAL_SUIT_BASE,
     card_enums_to_make_deal_ids,
+    chair_seat_to_robot_role,
     make_deal_id_to_card_enum,
+    robot_role_to_chair_seat,
 )
 from app.business.card_rank_match import assign_library_combo_from_hand, assign_combo_enums_from_hand
 from app.schemas.deck_config import AppDeckConfig, normalize_deck_config
@@ -85,8 +87,14 @@ def bottom_enums_from_deal_payload(payload: dict[str, Any]) -> list[str]:
     ]
 
 
-def chair_enums_from_deal_payload(payload: dict[str, Any], role: str) -> list[str]:
-    pipe = str(payload.get(f"Chair{role}") or "")
+def chair_enums_from_deal_payload(
+    payload: dict[str, Any],
+    role: str,
+    *,
+    role_count: int = 3,
+) -> list[str]:
+    chair_seat = robot_role_to_chair_seat(role, role_count)
+    pipe = str(payload.get(f"Chair{chair_seat}") or "")
     return [
         make_deal_id_to_card_enum(int(x))
         for x in pipe.split("|")
@@ -100,13 +108,15 @@ def hand_enums_from_deal_payload(
     *,
     merge_bottom_for_banker: bool = True,
     banker: int | None = None,
+    role_count: int = 3,
 ) -> list[str]:
     """角色有效手牌：地主需合并 Chair 手牌与 Bottom 底牌。"""
-    cards = chair_enums_from_deal_payload(payload, role)
+    cards = chair_enums_from_deal_payload(payload, role, role_count=role_count)
     if not merge_bottom_for_banker:
         return cards
-    resolved_banker = banker if banker is not None else banker_from_deal_payload(payload)
-    if str(role) != str(resolved_banker):
+    resolved_banker_chair = banker if banker is not None else banker_from_deal_payload(payload)
+    resolved_banker_robot = chair_seat_to_robot_role(resolved_banker_chair, role_count)
+    if str(role) != str(resolved_banker_robot):
         return cards
     bottom = bottom_enums_from_deal_payload(payload)
     if not bottom:
@@ -570,7 +580,8 @@ def build_full_deal_from_scenario(
         hand_ids = list(dict.fromkeys(required_ids + [c for c in combo_ids if c not in required_ids]))
         hand_ids = _fill_to_size(hand_ids, params.hand_size, used_ids, params.full_deck_ids)
         used_ids.update(hand_ids)
-        chair_pipes[f"Chair{role}"] = "|".join(str(i) for i in hand_ids)
+        chair_seat = robot_role_to_chair_seat(role, params.role_count)
+        chair_pipes[f"Chair{chair_seat}"] = "|".join(str(i) for i in hand_ids)
 
         fill_meta["roles"][role] = {
             "required_cards": required_enums,
@@ -617,15 +628,19 @@ def build_full_deal_from_scenario(
 
     all_ids: list[int] = []
     for role in params.role_keys:
-        all_ids.extend(int(x) for x in chair_pipes[f"Chair{role}"].split("|") if x)
+        chair_seat = robot_role_to_chair_seat(role, params.role_count)
+        all_ids.extend(int(x) for x in chair_pipes[f"Chair{chair_seat}"].split("|") if x)
     all_ids.extend(bottom_ids)
+
+    banker_robot = resolve_banker_for_scenario(scenario_json, banker)
+    banker_chair = robot_role_to_chair_seat(banker_robot, params.role_count)
 
     payload: dict[str, Any] = {
         **chair_pipes,
         "Bottom": "|".join(str(i) for i in bottom_ids),
         "Total": _rebuild_total(all_ids, params.total_cards),
         "RazzValue": backend.get("RazzValue", razz_value),
-        "Banker": resolve_banker_for_scenario(scenario_json, banker),
+        "Banker": banker_chair,
         "roomId": room_id,
     }
     return payload, fill_meta

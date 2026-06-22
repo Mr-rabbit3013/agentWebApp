@@ -448,7 +448,21 @@ class RobotSessionService:
     async def _build_play_preview(
         self,
         scenario: TestScenarioModel,
+        *,
+        test_group_id: str = "",
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        gid = test_group_id.strip()
+        if gid:
+            group = await TestGroupService(self.db).get_by_id(gid)
+            if group:
+                cfg = group.settings if isinstance(group.settings, dict) else {}
+                active = cfg.get("active_round_deal")
+                if isinstance(active, dict) and str(active.get("scenario_id") or "") == str(scenario.id):
+                    payload = active.get("make_deal_payload")
+                    if isinstance(payload, dict) and payload:
+                        full_seq = list(active.get("full_play_sequence") or [])
+                        return full_seq, payload
+
         sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
         app = await AppIdService(self.db).get_by_id(scenario.app_id)
         if app:
@@ -460,12 +474,21 @@ class RobotSessionService:
             deck_cfg = AppDeckConfig()
             role_count = 3
 
+        room_cfg: dict[str, Any] = {}
+        if gid:
+            group = await TestGroupService(self.db).get_by_id(gid)
+            if group and isinstance(group.settings, dict):
+                room_cfg = group.settings
+
         played = await CardTypePlayedService(self.db).get_played_set(scenario.app_id)
         try:
             preview = build_play_script_preview_from_scenario(
                 sj,
                 app_id=scenario.app_id,
                 played_item_ids=played,
+                razz_value=room_cfg.get("razz_value"),
+                banker=room_cfg.get("banker"),
+                room_id=room_cfg.get("room_id"),
                 deck_config=deck_cfg,
                 role_count=role_count,
             )
@@ -519,7 +542,7 @@ class RobotSessionService:
         gid = _new_session_id()
         gdevice = await self._resolve_game_device_id(device, game_device_id)
 
-        full_seq, deal_payload = await self._build_play_preview(scenario)
+        full_seq, deal_payload = await self._build_play_preview(scenario, test_group_id=test_group_id.strip())
         action_queue = build_action_queue_for_role(sj, robot_role_id, full_play_sequence=full_seq)
         action_queue = _filter_queue_after_scenario(action_queue, sj, str(robot_role_id))
         init_cmd = build_init_command_for_role(
@@ -921,6 +944,32 @@ class RobotSessionService:
             )
 
         next_scenario_id, scenario_title = next_info
+
+        make_deal_brief = RobotMockMakeDealBrief()
+        if trigger_make_deal:
+            try:
+                scenario = await self._load_scenario(next_scenario_id)
+                room_cfg = group.settings if isinstance(group.settings, dict) else {}
+                make_deal_brief = await self.trigger_make_deal_for_scenario(
+                    scenario,
+                    room_id=room_cfg.get("room_id"),
+                    razz_value=room_cfg.get("razz_value"),
+                    banker=room_cfg.get("banker"),
+                    test_group_id=group.id,
+                )
+                if not make_deal_brief.success:
+                    return RobotRpcResponse(
+                        code=ROBOT_ERR_NEXT_ROUND,
+                        message=make_deal_brief.message or "make deal failed for next scenario",
+                        data=None,
+                    )
+            except Exception as exc:
+                return RobotRpcResponse(
+                    code=ROBOT_ERR_NEXT_ROUND,
+                    message=str(exc),
+                    data=None,
+                )
+
         start_resp = await self.start_session(
             device_id=resolved_device_id,
             scenario_id=next_scenario_id,
@@ -936,21 +985,6 @@ class RobotSessionService:
                 message=start_resp.message or "start next session failed",
                 data=None,
             )
-
-        make_deal_brief = RobotMockMakeDealBrief()
-        if trigger_make_deal:
-            try:
-                scenario = await self._load_scenario(next_scenario_id)
-                room_cfg = group.settings if isinstance(group.settings, dict) else {}
-                make_deal_brief = await self.trigger_make_deal_for_scenario(
-                    scenario,
-                    room_id=room_cfg.get("room_id"),
-                    razz_value=room_cfg.get("razz_value"),
-                    banker=room_cfg.get("banker"),
-                    test_group_id=group.id,
-                )
-            except Exception as exc:
-                make_deal_brief = RobotMockMakeDealBrief(success=False, message=str(exc))
 
         # 续局：Robot 已在桌内，跳过 enter_game/ready_game，直接进入出牌感知阶段
         new_state = self.require_session(start_resp.data.session_id)

@@ -458,12 +458,17 @@ class TestGroupService:
         init_hands: dict[str, list[str]] = {}
         for role in range(role_count):
             key = str(role)
-            init_hands[key] = chair_enums_from_deal_payload(payload, key)
+            init_hands[key] = chair_enums_from_deal_payload(payload, key, role_count=role_count)
         banker_raw = payload.get("Banker")
         try:
-            banker_int = int(banker_raw) if banker_raw is not None else None
+            banker_chair = int(banker_raw) if banker_raw is not None else None
         except (TypeError, ValueError):
-            banker_int = None
+            banker_chair = None
+        from app.core.automation_enums import chair_seat_to_robot_role
+
+        banker_int = (
+            chair_seat_to_robot_role(banker_chair, role_count) if banker_chair is not None else None
+        )
         bottom_cards = self._bottom_cards_from_payload(payload)
         page_no = _scenario_round_page_no(deal_round_index)
         return {
@@ -476,6 +481,7 @@ class TestGroupService:
             "init_hands": init_hands,
             "bottom_cards": bottom_cards,
             "full_play_sequence": full_seq,
+            "make_deal_payload": payload,
             "current_step": 0,
             "step_results": _pending_step_results(full_seq),
             "status": "running",
@@ -885,13 +891,18 @@ class TestGroupService:
         init_hands: dict[str, list[str]] = {}
         for role in range(role_count):
             key = str(role)
-            init_hands[key] = chair_enums_from_deal_payload(payload, key)
+            init_hands[key] = chair_enums_from_deal_payload(payload, key, role_count=role_count)
 
         resolved_banker = payload.get("Banker", banker)
         try:
-            banker_int = int(resolved_banker) if resolved_banker is not None else None
+            banker_chair = int(resolved_banker) if resolved_banker is not None else None
         except (TypeError, ValueError):
-            banker_int = int(banker) if banker is not None else None
+            banker_chair = int(banker) if banker is not None else None
+        from app.core.automation_enums import chair_seat_to_robot_role
+
+        banker_int = (
+            chair_seat_to_robot_role(banker_chair, role_count) if banker_chair is not None else None
+        )
 
         bottom_cards = self._bottom_cards_from_payload(payload)
         return full_seq, init_hands, banker_int, bottom_cards
