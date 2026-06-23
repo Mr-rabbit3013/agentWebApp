@@ -302,6 +302,16 @@ class RobotSessionEventRequest(BaseModel):
     detail: Dict[str, Any] = Field(default_factory=dict)
 
 
+class RobotSetupEventRequest(BaseModel):
+    """Worker 上报进房/准备等 RPC 执行结果。"""
+
+    method: str = Field(..., description="enter_game_hall | into_room | ready_game")
+    code: int = 0
+    message: str = "ok"
+    robot_role_id: str = ""
+    device_id: str = ""
+
+
 class RobotPendingSessionData(BaseModel):
     session_id: str
     device_id: str

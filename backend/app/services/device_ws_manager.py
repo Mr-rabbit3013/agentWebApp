@@ -223,11 +223,12 @@ class DeviceWsManager:
                 name=f"ws-monitor-{device_id}",
             )
             logger.info(
-                "设备 %s 已启动 robot 连接子进程 pid=%s ws=%s target=%s",
+                "设备 %s 已启动 robot 连接子进程 pid=%s ws=%s target=%s log_dir=%s",
                 device_id,
                 rt.process.pid,
                 ws_url,
                 resolved_target,
+                settings.worker_logs_path,
             )
         except Exception as exc:
             rt.status = "error"
@@ -265,6 +266,7 @@ class DeviceWsManager:
         game_device_id = (rt.game_device_id or "").strip()
         if game_device_id:
             cmd.extend(["--game-device-id", game_device_id])
+        cmd.extend(["--log-dir", settings.worker_logs_path])
 
         popen_kwargs: dict = {
             "stdout": subprocess.PIPE,

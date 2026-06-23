@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     robot_session_perception_timeout_sec: float = 120.0
     robot_mock_default_scenario_id: str = ""
 
+    # Worker 子进程日志目录（相对项目根目录 AgentWebApp/）
+    worker_logs_dir: str = "logs"
+
     # 造牌服务（POST /api/makedeal/start）
     make_deal_api_url: str = "http://192.168.102.53:5000/api/makedeal/start"
     make_deal_room_id: int = 14492
@@ -94,6 +97,13 @@ class Settings(BaseSettings):
     @property
     def vector_store_path(self) -> str:
         path = os.path.join(_BACKEND_DIR, self.vector_store_dir)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    @property
+    def worker_logs_path(self) -> str:
+        project_root = os.path.abspath(os.path.join(_BACKEND_DIR, ".."))
+        path = os.path.join(project_root, self.worker_logs_dir)
         os.makedirs(path, exist_ok=True)
         return path
 

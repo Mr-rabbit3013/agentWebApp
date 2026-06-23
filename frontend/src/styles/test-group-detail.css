@@ -1,0 +1,383 @@
+/* 测试组详情 / 计划面板 — 自 TestHallView 抽取 */
+.test-group-plan-body { min-height: 280px; }
+
+.test-group-plan-layout {
+  display: grid;
+  grid-template-columns: 180px 200px minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.test-group-plan-cases,
+.test-group-plan-scenarios {
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #f8fafc;
+}
+
+.test-group-plan-scenarios { background: #fff; }
+
+.test-group-plan-aside-title {
+  margin: 0;
+  padding: 10px 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+  border-bottom: 1px solid #e2e8f0;
+}
+
+.test-group-plan-case-list,
+.test-group-plan-scenario-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.test-group-plan-case-item,
+.test-group-plan-scenario-item {
+  padding: 10px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  margin-bottom: 4px;
+}
+
+.test-group-plan-case-item:hover,
+.test-group-plan-scenario-item:hover { background: #f1f5f9; }
+
+.test-group-plan-case-item.active {
+  background: #eef2ff;
+  box-shadow: inset 3px 0 0 #6366f1;
+}
+
+.test-group-plan-scenario-item.active { background: #eef2ff; }
+.test-group-plan-scenario-item.current { border-left: 3px solid #2563eb; }
+
+.test-group-plan-case-name,
+.test-group-plan-scenario-head strong { font-size: 13px; font-weight: 600; }
+
+.test-group-plan-case-meta,
+.test-group-plan-scenario-summary {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.test-group-plan-scenario-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.test-group-plan-scenario-idx {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: #e2e8f0;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.test-group-plan-tag {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+
+.test-group-plan-tag.current { background: #dbeafe; color: #1d4ed8; }
+.test-group-plan-tag.done { background: #dcfce7; color: #15803d; }
+
+.test-group-plan-main { min-width: 0; }
+
+.test-group-scenario-round-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.test-group-plan-page-label { font-size: 12px; color: #475569; }
+
+.test-group-plan-section-title {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.test-group-plan-card-type--compact {
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+
+.test-group-plan-card-dl {
+  display: grid;
+  grid-template-columns: 72px 1fr;
+  gap: 4px 10px;
+  margin: 0;
+  font-size: 12px;
+}
+
+.test-group-deal-bar {
+  padding: 12px;
+  margin-bottom: 10px;
+  border: 1px solid #dbeafe;
+  border-radius: 8px;
+  background: linear-gradient(180deg, #f8fbff 0%, #f1f5f9 100%);
+}
+
+.test-group-deal-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.test-group-deal-banker { font-size: 12px; color: #1d4ed8; }
+
+.test-group-deal-hands-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.test-group-deal-role {
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.test-group-role-panel.is-landlord {
+  border-color: #fbbf24;
+  background: linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%);
+}
+
+.test-group-bottom-row {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px dashed #fdba74;
+  border-radius: 6px;
+  background: #fff7ed;
+}
+
+.test-group-bottom-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: #c2410c;
+}
+
+.mock-robot-hand-panel {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid #c4b5fd;
+  background: linear-gradient(135deg, #faf5ff 0%, #f5f3ff 100%);
+}
+
+.mock-robot-hand-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.mock-robot-hand-chip {
+  display: inline-block;
+  padding: 3px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  border-radius: 6px;
+  background: #fff;
+  border: 1px solid #ddd6fe;
+}
+
+.card-chip {
+  min-width: 34px;
+  text-align: center;
+  font-size: 11px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.card-chip--red { color: #dc2626 !important; border-color: #fecaca !important; background: #fff1f2 !important; }
+.card-chip--black { color: #1e293b !important; border-color: #cbd5e1 !important; background: #f8fafc !important; }
+.card-chip--bottom { border-style: dashed; border-color: #f59e0b !important; background: #fffbeb !important; }
+.card-chip--planned { border-style: dashed; border-color: #c4b5fd; background: #faf5ff; }
+.card-chip--play { min-width: 42px; padding: 6px 10px; font-size: 13px; font-weight: 700; }
+
+.test-group-device-id {
+  font-size: 10px;
+  font-weight: 400;
+  color: #64748b;
+  background: #f1f5f9;
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.test-group-script-layout {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.test-group-script-col {
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #fff;
+  min-height: 280px;
+  max-height: 480px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.test-group-script-col-title {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  border-bottom: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.test-group-script-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+.test-group-script-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+
+.test-group-script-item:hover { background: #f1f5f9; }
+.test-group-script-item.active { background: #eef2ff; }
+.test-group-script-item.executing { background: #fef3c7; }
+.test-group-script-item.status-done { opacity: 0.85; }
+
+.test-group-script-step {
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: #e2e8f0;
+  font-size: 10px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.test-group-script-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #64748b;
+  flex-shrink: 0;
+}
+
+.test-group-script-label { flex: 1; min-width: 0; }
+
+.test-group-result-head {
+  margin: 0;
+  padding: 8px 10px;
+  font-size: 12px;
+  color: #334155;
+  border-bottom: 1px solid #f1f5f9;
+}
+
+.test-group-screenshot-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  padding: 10px;
+}
+
+.test-group-screenshot-label { font-size: 11px; font-weight: 600; color: #64748b; }
+
+.test-group-screenshot-img {
+  width: 100%;
+  max-height: 180px;
+  object-fit: contain;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.test-group-screenshot-placeholder {
+  height: 100px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  color: #94a3b8;
+  border: 1px dashed #cbd5e1;
+  border-radius: 6px;
+}
+
+.test-group-play-drawer {
+  border-top: 1px solid #e2e8f0;
+  padding: 8px 10px;
+}
+
+.test-group-play-drawer-head {
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.test-group-runtime-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.test-group-runtime-table th,
+.test-group-runtime-table td {
+  padding: 10px 12px;
+  border-bottom: 1px solid #e2e8f0;
+  text-align: left;
+  font-size: 12px;
+}
+
+.test-group-runtime-table th {
+  background: #f8fafc;
+  font-weight: 600;
+}
+
+.resource-empty {
+  margin: 0;
+  padding: 16px;
+  font-size: 13px;
+  color: #94a3b8;
+  text-align: center;
+}
+
+@media (max-width: 1100px) {
+  .test-group-plan-layout { grid-template-columns: 1fr; }
+  .test-group-deal-hands-row { grid-template-columns: 1fr; }
+  .test-group-script-layout { grid-template-columns: 1fr; }
+}

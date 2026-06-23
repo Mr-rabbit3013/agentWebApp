@@ -31,12 +31,16 @@ from app.workers.robot_session_client import (
 )
 from app.schemas.robot_sessions import ready_game_payload_for_robot
 from app.workers.robot_session_runner import DeviceContext, PendingSession, RobotSessionRunner
+from app.workers.worker_logging import get_worker_log_context, init_worker_logging
 
 
 def _emit(event: str, status: str = "", error: str = "", **extra: Any) -> None:
     payload: dict[str, Any] = {"event": event, "status": status, "error": error}
     payload.update(extra)
     print(json.dumps(payload, ensure_ascii=False), flush=True)
+    ctx = get_worker_log_context()
+    if ctx is not None:
+        ctx.log_emit(payload)
 
 
 def _parse_args() -> argparse.Namespace:
@@ -69,6 +73,11 @@ def _parse_args() -> argparse.Namespace:
         default="",
         help="可选：默认 game_device_id（会话未携带时使用）",
     )
+    p.add_argument(
+        "--log-dir",
+        default="",
+        help="日志根目录（默认项目根 logs/）",
+    )
     return p.parse_args()
 
 
@@ -95,6 +104,31 @@ def _pick_pending_session(client: RobotSessionClient, device_id: str) -> Pending
         game_device_id=str(row.get("game_device_id") or ""),
         phase=str(row.get("phase") or "enter_game"),
     )
+
+
+def _report_setup_event(
+        client: RobotSessionClient,
+        *,
+        session_id: str,
+        method: str,
+        code: int = 0,
+        message: str = "ok",
+        robot_role_id: str = "",
+        device_id: str = "",
+) -> None:
+    if not session_id:
+        return
+    try:
+        client.report_setup_event(
+            session_id,
+            method=method,
+            code=code,
+            message=message,
+            robot_role_id=robot_role_id,
+            device_id=device_id,
+        )
+    except Exception:
+        pass
 
 
 def _try_enter_game(
@@ -136,7 +170,17 @@ def _try_enter_game(
         code=env.get("code", 0),
         message=env.get("message", ""),
     )
+    role_id = str(data.get("robot_role_id") or "")
     if env.get("code") != 0:
+        _report_setup_event(
+            client,
+            session_id=sid,
+            method="enter_game_hall",
+            code=int(env.get("code") or 2001),
+            message=str(env.get("message") or "enter_game_hall failed"),
+            robot_role_id=role_id,
+            device_id=device_id,
+        )
         client.report_event(
             sid,
             phase="failed",
@@ -145,6 +189,15 @@ def _try_enter_game(
         )
         return False
 
+    _report_setup_event(
+        client,
+        session_id=sid,
+        method="enter_game_hall",
+        code=0,
+        message=str(env.get("message") or "ok"),
+        robot_role_id=role_id,
+        device_id=device_id,
+    )
     report = client.report_event(sid, phase="init_command")
     _emit(
         "session",
@@ -205,6 +258,15 @@ def _try_into_room_and_mark(
         message=env.get("message", ""),
     )
     if env.get("code") != 0:
+        _report_setup_event(
+            client,
+            session_id=session_id,
+            method="into_room",
+            code=int(env.get("code") or 2001),
+            message=str(env.get("message") or "into_room failed"),
+            robot_role_id=robot_role_id,
+            device_id=device_id,
+        )
         if session_id:
             client.report_event(
                 session_id,
@@ -214,6 +276,15 @@ def _try_into_room_and_mark(
             )
         return False
 
+    _report_setup_event(
+        client,
+        session_id=session_id,
+        method="into_room",
+        code=0,
+        message=str(env.get("message") or "ok"),
+        robot_role_id=robot_role_id,
+        device_id=device_id,
+    )
     mark_resp = client.mark_into_room_turn_done(device_id, robot_role_id, session_id)
     _emit(
         "into_room_turn",
@@ -327,7 +398,17 @@ def _try_ready_game(
         code=env.get("code", 0),
         message=env.get("message", ""),
     )
+    role_id = str(data.get("robot_role_id") or "")
     if env.get("code") != 0:
+        _report_setup_event(
+            client,
+            session_id=sid,
+            method="ready_game",
+            code=int(env.get("code") or 2002),
+            message=str(env.get("message") or "ready_game failed"),
+            robot_role_id=role_id,
+            device_id=device_id,
+        )
         client.report_event(
             sid,
             phase="failed",
@@ -336,6 +417,15 @@ def _try_ready_game(
         )
         return False
 
+    _report_setup_event(
+        client,
+        session_id=sid,
+        method="ready_game",
+        code=0,
+        message=str(env.get("message") or "ok"),
+        robot_role_id=role_id,
+        device_id=device_id,
+    )
     report = client.report_event(sid, phase="perception_wait")
     _emit(
         "session",
@@ -370,6 +460,19 @@ def _try_start_next_round(
             has_next=has_next,
             next_session_id=next_session_id,
         )
+        return False
+
+    if not has_next:
+        _emit(
+            "invoke",
+            method="start_next_round",
+            code=0,
+            message="no next round",
+            has_next=False,
+            next_session_id=next_session_id,
+            previous_session_id=session_id,
+        )
+        return False
 
     match_id = session_id
     _emit("rpc", method="start_next_round", cloud_params={"device_id": device_id, "match_id": match_id})
@@ -409,6 +512,10 @@ def _try_start_next_round(
 
 def main() -> int:
     args = _parse_args()
+    log_ctx = init_worker_logging(
+        device_id=args.device_id,
+        log_dir=args.log_dir.strip() or None,
+    )
     running = True
 
     def _stop(*_sig: Any) -> None:
@@ -530,7 +637,15 @@ def main() -> int:
                     scenario_id=pending.scenario_id,
                     robot_role_id=pending.robot_role_id,
                 )
-                runner.run_session(pending, running=lambda: running)
+                log_ctx.begin_session(
+                    pending.session_id,
+                    scenario_id=pending.scenario_id,
+                    robot_role_id=pending.robot_role_id,
+                )
+                try:
+                    runner.run_session(pending, running=lambda: running)
+                finally:
+                    log_ctx.end_session()
                 # 牌局结束：通知 Robot 开下一局场景（后端同时创建 perception_wait 续局会话）
                 _try_start_next_round(
                     client,

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useRoute, useRouter } from 'vue-router'
-import { DataAnalysis, Document, Setting, ChatDotRound, Clock } from '@element-plus/icons-vue'
+import { DataAnalysis, Document, Setting, ChatDotRound, List, Collection } from '@element-plus/icons-vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -19,8 +19,22 @@ function navigate(path: string) {
         <span class="brand-subtitle">大模型测试平台</span>
       </div>
 
-      <!-- 上部导航：测试大厅 + 仪表盘 + 测试历史 -->
+      <!-- 上部导航 -->
       <div class="nav-top">
+        <div
+          :class="['nav-item', { active: route.path === '/task-center' }]"
+          @click="navigate('/task-center')"
+        >
+          <el-icon><List /></el-icon>
+          <span>任务中心</span>
+        </div>
+        <div
+          :class="['nav-item', { active: route.path === '/case-management' }]"
+          @click="navigate('/case-management')"
+        >
+          <el-icon><Collection /></el-icon>
+          <span>用例管理</span>
+        </div>
         <div
           :class="['nav-item', { active: route.path === '/test-hall' }]"
           @click="navigate('/test-hall')"
@@ -34,13 +48,6 @@ function navigate(path: string) {
         >
           <el-icon><DataAnalysis /></el-icon>
           <span>仪表盘</span>
-        </div>
-        <div
-          :class="['nav-item', { active: route.path === '/test-history' }]"
-          @click="navigate('/test-history')"
-        >
-          <el-icon><Clock /></el-icon>
-          <span>测试历史</span>
         </div>
       </div>
 

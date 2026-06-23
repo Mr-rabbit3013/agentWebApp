@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -19,6 +21,21 @@ from app.workers.robot_session_client import (
 
 EmitFn = Callable[..., None]
 InvokeFn = Callable[..., Any]
+
+_PERSIST_EXECUTOR: ThreadPoolExecutor | None = None
+_PERSIST_EXECUTOR_LOCK = threading.Lock()
+_ACTION_PERSIST_WAIT_SEC = 90.0
+
+
+def _get_persist_executor() -> ThreadPoolExecutor:
+    global _PERSIST_EXECUTOR
+    with _PERSIST_EXECUTOR_LOCK:
+        if _PERSIST_EXECUTOR is None:
+            _PERSIST_EXECUTOR = ThreadPoolExecutor(
+                max_workers=4,
+                thread_name_prefix="robot-action-persist",
+            )
+        return _PERSIST_EXECUTOR
 
 # ---- reversal / 游戏感知事件（对齐 Robot 上抛 resId） ----
 EVENT_GAME_TURN_START = "EVENT_GAME_TURN_START"
@@ -278,9 +295,7 @@ def wait_reversal_event(*, timeout_seconds: float | None = None) -> ReversalEven
 
     extra = _parse_reversal_text(action_text)
     if action_type == EVENT_GAME_TURN_START:
-        extra.setdefault("is_current_turn_role", True)
         extra.setdefault("event_type", EVENT_GAME_TURN_START)
-        extra.setdefault("current_turn", str(extra.get("robot_role_id") or robot_id or "0"))
 
     raw = {
         "viewId": user_reversal.get("viewId"),
@@ -321,6 +336,96 @@ class RobotSessionRunner:
         self.emit = emit
         self.device = device
         self.perception_timeout = perception_timeout
+        self._pending_action_persist: dict[str, Future] = {}
+        self._persist_lock = threading.Lock()
+
+    def _wait_pending_action_persist(self, session_id: str, timeout: float = _ACTION_PERSIST_WAIT_SEC) -> None:
+        """下一轮出牌前等待上一轮动作结果落库，避免 action_index 与后端不同步。"""
+        with self._persist_lock:
+            fut = self._pending_action_persist.get(session_id)
+        if fut is None or fut.done():
+            return
+        try:
+            fut.result(timeout=timeout)
+        except Exception as exc:
+            self.emit(
+                "session",
+                session_id=session_id,
+                phase="failed",
+                code=5000,
+                message=f"action persist wait failed: {exc}",
+            )
+        finally:
+            with self._persist_lock:
+                if self._pending_action_persist.get(session_id) is fut:
+                    self._pending_action_persist.pop(session_id, None)
+
+    def _submit_action_result_persist(
+        self,
+        session_id: str,
+        action_id: str,
+        result_body: dict[str, Any],
+        *,
+        executed_action: str = "",
+    ) -> None:
+        """HTTP 上报动作结果（含 DB 落库）放到线程池，不阻塞 Robot 执行线程。"""
+        with self._persist_lock:
+            prev_to_wait = self._pending_action_persist.get(session_id)
+
+        def _persist_call() -> dict[str, Any]:
+            if prev_to_wait is not None and not prev_to_wait.done():
+                try:
+                    prev_to_wait.result(timeout=_ACTION_PERSIST_WAIT_SEC)
+                except Exception:
+                    pass
+            return self.client.report_action_result(session_id, action_id, result_body)
+
+        fut = _get_persist_executor().submit(_persist_call)
+
+        def _on_done(done_future: Future) -> None:
+            try:
+                result_resp = done_future.result()
+                self.emit(
+                    "session",
+                    session_id=session_id,
+                    phase="action_execute",
+                    action_id=action_id,
+                    code=result_resp.get("code", 0),
+                    message=str(result_resp.get("message") or "persisted"),
+                    executed_action=executed_action,
+                    async_persist=True,
+                )
+                if not envelope_ok(result_resp):
+                    self.emit(
+                        "session",
+                        session_id=session_id,
+                        phase="failed",
+                        code=int(result_resp.get("code") or 2005),
+                        message=str(result_resp.get("message") or "report action result failed"),
+                        async_persist=True,
+                    )
+                    return
+                result_data = envelope_data(result_resp) or {}
+                session_phase = str(result_data.get("session_phase") or "perception_wait")
+                if session_phase in ("completed", "failed"):
+                    self._report_event(session_id, phase=session_phase)
+            except Exception as exc:
+                self.emit(
+                    "session",
+                    session_id=session_id,
+                    phase="failed",
+                    code=5000,
+                    message=f"action persist failed: {exc}",
+                    async_persist=True,
+                )
+            finally:
+                with self._persist_lock:
+                    if self._pending_action_persist.get(session_id) is done_future:
+                        self._pending_action_persist.pop(session_id, None)
+
+        fut.add_done_callback(_on_done)
+        with self._persist_lock:
+            self._pending_action_persist[session_id] = fut
 
     def _self_device_id(self) -> str:
         """当前 Worker 注册设备 ID（execute_scene_action 的 device_id，非 game_device_id）。"""
@@ -434,8 +539,9 @@ class RobotSessionRunner:
                 event.extra.update(data)
                 event.extra["cards"] = cards
                 event.extra["screenshot_url"] = screenshot_url
-                event.extra.setdefault("is_current_turn_role", True)
-                event.extra.setdefault("current_turn", robot_role_id)
+                event.extra["is_current_turn_role"] = True
+                event.extra["current_turn"] = robot_role_id
+                event.extra["robot_role_id"] = robot_role_id
                 keep_running = self._handle_turn_start(
                     session_id,
                     robot_role_id,
@@ -579,9 +685,12 @@ class RobotSessionRunner:
         1. POST /robot-sessions/{id}/perception  （等同 mock/perception 正式版）
         2. GET  /robot-sessions/{id}/next-action （mock/tick 取动作）
         3. RPC  execute_scene_action(play|pass)  （Robot 真实出牌）
-        4. POST /robot-sessions/{id}/actions/{action_id}/result
+        4. POST /robot-sessions/{id}/actions/{action_id}/result（线程池异步落库）
         """
-        # 1. 上报感知
+        # 等待上一轮动作结果落库完成，避免与 get_next_action 跳步逻辑冲突
+        self._wait_pending_action_persist(session_id)
+
+        # 1. 上报感知（必须同步：需 need_action / next_phase 才能决定是否出牌）
         ok, perc_data = self._report_perception_for_event(session_id, robot_role_id, event)
         if not ok:
             return False
@@ -683,23 +792,10 @@ class RobotSessionRunner:
         if exec_env.get("code") != 0:
             result_body["error"] = str(exec_env.get("message") or "execute failed")
 
-        result_resp = self.client.report_action_result(session_id, action_id, result_body)
-        self.emit(
-            "session",
-            session_id=session_id,
-            phase="action_execute",
-            action_id=action_id,
-            code=result_resp.get("code", 0),
-            message=result_resp.get("message", ""),
-            executed_action=rpc_payload.get("action"),
+        self._submit_action_result_persist(
+            session_id,
+            action_id,
+            result_body,
+            executed_action=str(rpc_payload.get("action") or ""),
         )
-
-        if not envelope_ok(result_resp):
-            return False
-
-        result_data = envelope_data(result_resp) or {}
-        session_phase = str(result_data.get("session_phase") or "perception_wait")
-        if session_phase in ("completed", "failed"):
-            self._report_event(session_id, phase=session_phase)
-            return False
-        return True
+        return exec_env.get("code") == 0

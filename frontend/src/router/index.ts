@@ -10,6 +10,18 @@ const router = createRouter({
       redirect: '/dashboard',
       children: [
         {
+          path: 'task-center',
+          name: 'TaskCenter',
+          component: () => import('@/views/TaskCenterView.vue'),
+          meta: { title: '任务中心' },
+        },
+        {
+          path: 'case-management',
+          name: 'CaseManagement',
+          component: () => import('@/views/CaseManagementView.vue'),
+          meta: { title: '用例管理' },
+        },
+        {
           path: 'test-hall',
           name: 'TestHall',
           component: () => import('@/views/TestHallView.vue'),
@@ -23,9 +35,10 @@ const router = createRouter({
         },
         {
           path: 'test-history',
-          name: 'TestHistory',
-          component: () => import('@/views/TestHistoryView.vue'),
-          meta: { title: '测试历史' },
+          redirect: (to) => ({
+            path: '/task-center',
+            query: to.query,
+          }),
         },
         {
           path: 'documents',

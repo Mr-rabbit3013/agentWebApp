@@ -28,6 +28,7 @@ from app.schemas.robot_sessions import (
     RobotIntoRoomTurnQueryData,
     RobotRpcResponse,
     RobotSessionEventRequest,
+    RobotSetupEventRequest,
     RobotSessionStartData,
     RobotSessionStartRequest,
     RobotSessionStatusData,
@@ -175,6 +176,23 @@ async def report_session_event(
     return _svc(db).report_event(session_id, phase=body.phase, code=body.code, message=body.message)
 
 
+@router.post("/{session_id}/setup-events", response_model=RobotRpcResponse[RobotSessionStatusData])
+async def report_setup_event(
+    session_id: str,
+    body: RobotSetupEventRequest,
+    db: AsyncSession = Depends(get_db),
+) -> RobotRpcResponse[RobotSessionStatusData]:
+    """Worker 上报进房/准备 RPC 执行结果（供测试计划弹框展示）。"""
+    return await _svc(db).record_setup_event(
+        session_id,
+        method=body.method,
+        code=body.code,
+        message=body.message,
+        robot_role_id=body.robot_role_id.strip(),
+        device_id=body.device_id.strip(),
+    )
+
+
 @router.get("/{session_id}/init-command", response_model=RobotRpcResponse[RobotInitCommandData])
 async def get_init_command(
     session_id: str,
@@ -202,7 +220,7 @@ async def get_next_action(
     db: AsyncSession = Depends(get_db),
 ) -> RobotRpcResponse[RobotNextActionData | None]:
     """Worker 获取当前回合动作（阶段 4）。"""
-    return _svc(db).get_next_action(session_id, robot_role_id=robot_role_id.strip())
+    return await _svc(db).get_next_action(session_id, robot_role_id=robot_role_id.strip())
 
 
 @router.post(

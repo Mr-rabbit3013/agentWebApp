@@ -346,6 +346,7 @@ async def get_test_group_plan(
                         else [],
                         current_step=int(rp.get("current_step") or 0),
                         step_results=rp.get("step_results") if isinstance(rp.get("step_results"), list) else [],
+                        setup_events=rp.get("setup_events") if isinstance(rp.get("setup_events"), list) else [],
                     )
                     for rp in (s.get("round_pages") or [])
                     if isinstance(rp, dict)
@@ -362,6 +363,7 @@ async def get_test_group_plan(
                 bottom_cards=s.get("bottom_cards") if isinstance(s.get("bottom_cards"), list) else [],
                 current_step=int(s.get("current_step") or 0),
                 step_results=s.get("step_results") if isinstance(s.get("step_results"), list) else [],
+                setup_events=s.get("setup_events") if isinstance(s.get("setup_events"), list) else [],
             )
             for s in (plan.get("scenarios") or [])
         ],

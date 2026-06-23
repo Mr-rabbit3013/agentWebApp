@@ -1,0 +1,418 @@
+/* 测试组出牌历史：事件线 + 机器人维度（嵌入任务详情等场景） */
+
+.test-group-history-panel {
+  min-width: 0;
+}
+
+.test-group-history-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.test-group-history-robot-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid;
+  border-radius: 999px;
+  font-size: 11px;
+  background: #fff;
+}
+
+.test-group-history-hint {
+  margin: 0 0 12px;
+  font-size: 12px;
+  color: #64748b;
+}
+
+.test-group-history-records {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.test-group-history-record {
+  margin-bottom: 8px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fff;
+}
+
+.test-group-history-record-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: none;
+  background: #f8fafc;
+  font-size: 12px;
+  color: #334155;
+  cursor: pointer;
+  text-align: left;
+}
+
+.test-group-history-record-status {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.test-group-history-record-body {
+  padding: 12px;
+  border-top: 1px solid #f1f5f9;
+}
+
+.test-group-history-view-tabs {
+  display: inline-flex;
+  gap: 4px;
+  margin-bottom: 12px;
+  padding: 3px;
+  border-radius: 8px;
+  background: #f1f5f9;
+}
+
+.test-group-history-view-tab {
+  padding: 6px 12px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 12px;
+  color: #64748b;
+  cursor: pointer;
+}
+
+.test-group-history-view-tab.active {
+  background: #fff;
+  color: #4f46e5;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.test-group-history-section-title {
+  margin: 0 0 10px;
+  font-size: 14px;
+  font-weight: 700;
+  color: #0f172a;
+}
+
+/* ===== 事件线 ===== */
+.history-event-layout {
+  min-width: 0;
+}
+
+.history-event-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0 0 0 8px;
+}
+
+.history-event-item {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 0;
+  padding-bottom: 16px;
+  cursor: pointer;
+}
+
+.history-event-item:last-child {
+  padding-bottom: 0;
+}
+
+.history-event-dot {
+  flex-shrink: 0;
+  width: 12px;
+  height: 12px;
+  margin-top: 6px;
+  border: 3px solid #6366f1;
+  border-radius: 50%;
+  background: #fff;
+  box-sizing: border-box;
+}
+
+.history-event-body {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #fff;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.history-event-item:hover .history-event-body,
+.history-event-item.active .history-event-body {
+  border-color: #c7d2fe;
+  box-shadow: 0 2px 8px rgba(99, 102, 241, 0.08);
+}
+
+.history-event-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.history-robot-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.history-robot-badge--lg {
+  font-size: 12px;
+  padding: 3px 10px;
+}
+
+.history-event-device {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.history-event-device code {
+  font-size: 10px;
+  color: #475569;
+}
+
+.history-event-seq {
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+.history-event-status {
+  margin-left: auto;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  color: #64748b;
+}
+
+.history-event-status.done {
+  background: #ecfdf5;
+  color: #059669;
+}
+
+.history-event-status.failed {
+  background: #fef2f2;
+  color: #dc2626;
+}
+
+.history-event-status.skipped {
+  background: #fff7ed;
+  color: #c2410c;
+}
+
+/* ===== 跳过步骤 ===== */
+.history-event-item.is-skipped .history-event-dot.skipped {
+  border-color: #fdba74;
+  background: #ffedd5;
+}
+
+.history-event-body.is-skipped {
+  border-style: dashed;
+  border-color: #fdba74;
+  background: linear-gradient(180deg, #fffbf5 0%, #fff7ed 100%);
+  opacity: 0.92;
+}
+
+.history-event-item.is-skipped:hover .history-event-body,
+.history-event-item.is-skipped.active .history-event-body {
+  border-color: #fb923c;
+  box-shadow: 0 2px 8px rgba(251, 146, 60, 0.12);
+}
+
+.history-event-skip-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: #ffedd5;
+  border: 1px solid #fed7aa;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #9a3412;
+}
+
+.history-event-skip-icon {
+  flex-shrink: 0;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.history-event-body.is-skipped .history-event-action strong {
+  color: #9a3412;
+  text-decoration: line-through;
+  text-decoration-color: #fdba74;
+}
+
+.history-event-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: #1e293b;
+}
+
+.history-event-source {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #eef2ff;
+  color: #4f46e5;
+}
+
+.history-event-cards {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: #334155;
+  line-height: 1.5;
+}
+
+.history-event-meta {
+  margin: 4px 0 0;
+  font-size: 11px;
+  color: #64748b;
+}
+
+.history-event-compare {
+  margin: 6px 0 0;
+  font-size: 11px;
+  color: #0f766e;
+}
+
+.history-event-shots {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 10px;
+  max-width: 720px;
+}
+
+.history-event-shot-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 10px;
+  color: #94a3b8;
+}
+
+.history-event-shot-img {
+  width: 100%;
+  max-height: 180px;
+  object-fit: contain;
+  border-radius: 6px;
+  border: 1px solid #e2e8f0;
+  background: #f8fafc;
+}
+
+.history-event-shot-empty {
+  display: block;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.history-event-hint {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: #94a3b8;
+}
+
+/* ===== 机器人维度：网格按行对齐 ===== */
+.history-robot-round {
+  min-width: 0;
+}
+
+.history-robot-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.history-robot-grid-head {
+  min-width: 0;
+  padding: 10px 12px;
+  border-top: 3px solid #6366f1;
+  border: 1px solid #e2e8f0;
+  border-top-width: 3px;
+  border-radius: 10px 10px 0 0;
+  background: #fff;
+}
+
+.history-robot-grid-heads {
+  display: grid;
+  grid-template-columns: repeat(var(--robot-cols, 3), minmax(0, 1fr));
+  gap: 0 12px;
+}
+
+.history-robot-grid-row {
+  display: grid;
+  grid-template-columns: repeat(var(--robot-cols, 3), minmax(0, 1fr));
+  gap: 0 12px;
+  height: var(--robot-card-height, 368px);
+}
+
+.history-robot-device {
+  display: block;
+  margin-top: 4px;
+  font-size: 10px;
+  color: #64748b;
+}
+
+.history-robot-device-name {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: #475569;
+}
+
+.history-robot-grid-cell {
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+}
+
+.history-robot-grid-cell :deep(.history-robot-event-card) {
+  height: 100%;
+}
+
+.history-robot-event-card--empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 100%;
+  box-sizing: border-box;
+  border: 1px dashed #e2e8f0;
+  border-radius: 8px;
+  background: #f8fafc;
+}
+
+.history-robot-event-empty-label {
+  font-size: 11px;
+  color: #cbd5e1;
+}
+
+.history-robot-grid-empty {
+  margin: 0;
+  padding: 16px;
+  font-size: 12px;
+  color: #94a3b8;
+  text-align: center;
+}
+
+.test-group-history-empty {
+  margin: 0;
+  padding: 16px;
+  font-size: 13px;
+  color: #94a3b8;
+  text-align: center;
+  line-height: 1.5;
+}

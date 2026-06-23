@@ -16,7 +16,12 @@ from sqlalchemy import select
 from app.business.card_library_deal import hand_enums_from_deal_payload
 from app.business.make_deal_service import build_play_script_preview_from_scenario
 from app.business.make_deal_service import build_make_deal_payload_from_scenario, post_make_deal_start
-from app.business.card_rank_match import sort_card_enums
+from app.business.card_rank_match import (
+    assign_combo_enums_from_hand,
+    card_enum_to_rank_token,
+    normalize_rank_token,
+    sort_card_enums,
+)
 from app.core.config import settings
 from app.models import ClientDeviceModel, TestScenarioModel
 from app.schemas.deck_config import deck_config_from_app, AppDeckConfig
@@ -59,9 +64,14 @@ from app.services.card_type_played_service import CardTypePlayedService
 from app.services.card_type_service import card_type_service
 from app.services.device_service import DeviceService, is_simulated_device
 from app.services.device_ws_manager import device_ws_manager
-from app.services.test_group_service import TestGroupService
+from app.services.test_group_service import TestGroupService, _normalize_group_settings
 
 logger = logging.getLogger(__name__)
+
+AUTO_COMPARE_SKIPPED = "auto_skipped"
+AUTO_COMPARE_NO_AFFORD = "auto_no_afford"
+AUTO_REASON_SKIPPED = "timeline_skipped"
+AUTO_REASON_NO_AFFORD = "auto_no_afford_skip"
 
 # 进程内会话缓存（文档 §9；生产可换 Redis）
 _SESSIONS: dict[str, "RobotSessionState"] = {}
@@ -225,11 +235,133 @@ def _hand_from_deal_payload(payload: dict[str, Any], role: str) -> list[str]:
 
 
 def _remove_cards_from_hand(hand: list[str], cards: list[str]) -> list[str]:
+    """从手牌移除已出牌（支持 Card_* 与 Robot 场景编码 3~9/X/J/Q/K/A/2/L/B）。"""
     remaining = list(hand)
     for card in cards:
-        if card in remaining:
-            remaining.remove(card)
+        key = str(card or "").strip()
+        if not key:
+            continue
+        if key in remaining:
+            remaining.remove(key)
+            continue
+        try:
+            rank = (
+                card_enum_to_rank_token(key)
+                if key.startswith("Card_")
+                else normalize_rank_token(key)
+            )
+        except ValueError:
+            rank = None
+        if rank is None:
+            continue
+        idx = next(
+            (i for i, c in enumerate(remaining) if card_enum_to_rank_token(c) == rank),
+            None,
+        )
+        if idx is not None:
+            remaining.pop(idx)
     return remaining
+
+
+def _perceived_my_hand_tokens(extra: dict[str, Any]) -> list[str]:
+    cc = extra.get("classified_cards")
+    if not isinstance(cc, dict):
+        return []
+    raw = cc.get("my_hand")
+    if not isinstance(raw, list):
+        return []
+    return [str(x).strip() for x in raw if str(x or "").strip()]
+
+
+def _hand_pool_for_perception_sync(state: RobotSessionState) -> list[str]:
+    pool = list(state.current_hand)
+    if state.init_command:
+        init = list(state.init_command.init_hands.get(str(state.robot_role_id)) or [])
+        seen = set(pool)
+        for card in init:
+            if card not in seen:
+                pool.append(card)
+                seen.add(card)
+    return pool
+
+
+def _sync_current_hand_from_perception(state: RobotSessionState, extra: dict[str, Any]) -> bool:
+    """TURN_START / TABLE_CHANGED：用感知 my_hand 按 rank 重建 current_hand。"""
+    tokens = _perceived_my_hand_tokens(extra)
+    if not tokens:
+        return False
+
+    pool = _hand_pool_for_perception_sync(state)
+    if not pool:
+        return False
+
+    picked: list[str] = []
+    pool_copy = list(pool)
+    for token in tokens:
+        try:
+            rank = normalize_rank_token(token)
+        except ValueError:
+            logger.warning(
+                "robot session %s hand sync: unknown token %r",
+                state.session_id,
+                token,
+            )
+            return False
+        idx = next(
+            (i for i, c in enumerate(pool_copy) if card_enum_to_rank_token(c) == rank),
+            None,
+        )
+        if idx is None:
+            logger.warning(
+                "robot session %s hand sync: rank %s not in pool",
+                state.session_id,
+                rank,
+            )
+            return False
+        picked.append(pool_copy.pop(idx))
+
+    if len(picked) != len(tokens):
+        return False
+
+    state.current_hand = sort_card_enums(picked)
+    return True
+
+
+def _missing_throw_cards(action_cards: list[str], hand: list[str]) -> list[str]:
+    """出牌组合相对当前手牌缺少的 rank token（空列表表示可出）。"""
+    if not action_cards:
+        return []
+    if assign_combo_enums_from_hand(hand, action_cards):
+        return []
+
+    from collections import Counter
+
+    need: Counter[str] = Counter()
+    for card in action_cards:
+        key = str(card or "").strip()
+        if not key:
+            continue
+        if key.startswith("Card_"):
+            need[card_enum_to_rank_token(key)] += 1
+        else:
+            try:
+                need[normalize_rank_token(key)] += 1
+            except ValueError:
+                need[key] += 1
+
+    have: Counter[str] = Counter(card_enum_to_rank_token(c) for c in hand)
+    missing: list[str] = []
+    for rank, cnt in need.items():
+        deficit = cnt - have.get(rank, 0)
+        for _ in range(max(0, deficit)):
+            missing.append(rank)
+    return missing
+
+
+def _completed_step_nos(state: RobotSessionState) -> set[int]:
+    done = {int(rec.get("step") or 0) for rec in state.execution_steps if int(rec.get("step") or 0)}
+    done.update(state.timeline_skipped_steps.keys())
+    return done
 
 
 def _resolve_current_hand_at_start(
@@ -252,6 +384,282 @@ def _cards_for_action_result(body: dict[str, Any], fallback: list[str]) -> list[
     if isinstance(actual, list) and actual:
         return [str(c) for c in actual]
     return list(fallback)
+
+
+def _step_no_from_action_id(action_id: str) -> int | None:
+    if "_step_" not in action_id:
+        return None
+    try:
+        return int(action_id.rsplit("_step_", 1)[-1])
+    except ValueError:
+        return None
+
+
+def _build_skipped_step_record(action_meta: dict[str, Any]) -> dict[str, Any]:
+    """本机队列中未实际执行、由时间轴跳过的步骤记录。"""
+    command = str(action_meta.get("command") or "Btn_Pass")
+    if command == "Btn_Throw":
+        compare = AUTO_COMPARE_NO_AFFORD
+        reason = AUTO_REASON_NO_AFFORD
+    else:
+        compare = AUTO_COMPARE_SKIPPED
+        reason = AUTO_REASON_SKIPPED
+    step_no = int(action_meta.get("step") or 0)
+    return {
+        "step": step_no,
+        "before": json.dumps({"auto_skipped": True, "reason": reason}, ensure_ascii=False),
+        "after": "",
+        "compare_result": compare,
+        "auto_skipped": True,
+        "auto_reason": reason,
+        "command": command,
+        "cards": [str(c) for c in (action_meta.get("cards") or [])],
+    }
+
+
+def _build_global_timeline_skipped_record(step: dict[str, Any]) -> dict[str, Any]:
+    """全局出牌序列中、其他机器人未上抛事件而被跳过的步骤。"""
+    command = str(step.get("action") or step.get("command") or "Btn_Pass")
+    if command == "Btn_Throw":
+        compare = AUTO_COMPARE_NO_AFFORD
+        reason = AUTO_REASON_NO_AFFORD
+    else:
+        compare = AUTO_COMPARE_SKIPPED
+        reason = AUTO_REASON_SKIPPED
+    step_no = int(step.get("step") or 0)
+    return {
+        "step": step_no,
+        "actor": str(step.get("actor") or ""),
+        "command": command,
+        "cards": [str(c) for c in (step.get("cards") or [])],
+        "card_type": str(step.get("card_type") or ""),
+        "minor_size": step.get("minor_size"),
+        "source": str(step.get("source") or ""),
+        "purpose": str(step.get("purpose") or step.get("note") or ""),
+        "before": json.dumps({"auto_skipped": True, "reason": reason, "global_timeline": True}, ensure_ascii=False),
+        "after": "",
+        "compare_result": compare,
+        "auto_skipped": True,
+        "auto_reason": reason,
+        "global_timeline_skip": True,
+    }
+
+
+def _collect_group_completed_step_nos(test_group_id: str) -> set[int]:
+    """汇总测试组内各会话已落库或已标记跳过的全局步骤号。"""
+    gid = test_group_id.strip()
+    if not gid:
+        return set()
+    done: set[int] = set()
+    for session in _SESSIONS.values():
+        if (session.test_group_id or "").strip() != gid:
+            continue
+        for rec in session.execution_steps:
+            step_no = int(rec.get("step") or 0)
+            if step_no:
+                done.add(step_no)
+        done.update(session.timeline_skipped_steps.keys())
+    return done
+
+
+def _global_step_command(step: dict[str, Any]) -> str:
+    return str(step.get("action") or step.get("command") or "Btn_Pass")
+
+
+def _is_throw_command(command: str) -> bool:
+    return command in ("Btn_Throw", "Throw")
+
+
+def _is_passive_command(command: str) -> bool:
+    return command in ("Btn_Pass", "Btn_NoAfford", "Pass", "NoAfford")
+
+
+def _actor_for_global_step(full_seq: list[dict[str, Any]], step_no: int) -> str:
+    for step in full_seq:
+        if int(step.get("step") or 0) == step_no:
+            return str(step.get("actor") or "")
+    return ""
+
+
+def _completed_global_steps(state: RobotSessionState) -> set[int]:
+    gid = (state.test_group_id or "").strip()
+    done = _collect_group_completed_step_nos(gid) if gid else set()
+    for rec in state.execution_steps:
+        sn = int(rec.get("step") or 0)
+        if sn:
+            done.add(sn)
+    done.update(state.timeline_skipped_steps.keys())
+    return done
+
+
+def _another_session_pending_global_step(
+    test_group_id: str,
+    step_no: int,
+    actor: str,
+) -> bool:
+    """其他机器人 Worker 是否将 step_no 作为本机 action_queue 队首待执行。"""
+    gid = test_group_id.strip()
+    if not gid or not step_no:
+        return False
+    want_actor = str(actor)
+    for session in _SESSIONS.values():
+        if (session.test_group_id or "").strip() != gid:
+            continue
+        if str(session.robot_role_id) != want_actor:
+            continue
+        if session.action_index >= len(session.action_queue):
+            continue
+        head = int(session.action_queue[session.action_index].get("step") or 0)
+        if head == step_no:
+            return True
+    return False
+
+
+def _global_step_blocker(state: RobotSessionState, target_step: int) -> int | None:
+    """
+    若 target_step 之前仍有阻塞性未完成步骤，返回最小 step 号。
+
+    - 任意 Throw 未完成：全员阻塞
+    - 配角机器人：任意未完成步骤均阻塞（禁止抢跑）
+    - 主角：本角色未完成步、紧邻的他人步骤（last_done+1）阻塞；远端他人 Pass 由 skip 补记
+    """
+    full_seq = state.full_play_sequence
+    if not full_seq or target_step <= 0:
+        return None
+
+    done = _completed_global_steps(state)
+    my_role = str(state.robot_role_id)
+    scene_role = str(state.scene_role_id or my_role)
+    is_protagonist = my_role == scene_role
+    last_done = max(done) if done else 0
+    gid = (state.test_group_id or "").strip()
+
+    for step in sorted(full_seq, key=lambda x: int(x.get("step") or 0)):
+        if not isinstance(step, dict):
+            continue
+        sn = int(step.get("step") or 0)
+        if sn <= 0 or sn >= target_step:
+            if sn >= target_step:
+                break
+            continue
+        if sn in done:
+            continue
+
+        actor = str(step.get("actor") or "")
+        cmd = _global_step_command(step)
+
+        if _is_throw_command(cmd):
+            return sn
+
+        if not is_protagonist:
+            return sn
+
+        if actor == my_role:
+            return sn
+
+        if _is_passive_command(cmd) and sn <= last_done + 1:
+            return sn
+
+        if _is_passive_command(cmd) and _another_session_pending_global_step(gid, sn, actor):
+            return sn
+
+    return None
+
+
+def _can_global_skip_pass_step(
+    state: RobotSessionState,
+    step: dict[str, Any],
+    *,
+    target_step: int,
+    completed: set[int],
+) -> bool:
+    """是否可将该全局步骤作为「他人未上抛 Pass」补记跳过。"""
+    if not isinstance(step, dict):
+        return False
+    sn = int(step.get("step") or 0)
+    if sn <= 0 or sn >= target_step or sn in completed:
+        return False
+
+    my_role = str(state.robot_role_id)
+    if my_role != str(state.scene_role_id or my_role):
+        return False
+    if _actor_for_global_step(state.full_play_sequence, target_step) != my_role:
+        return False
+
+    actor = str(step.get("actor") or "")
+    if actor == my_role:
+        return False
+
+    cmd = _global_step_command(step)
+    if _is_throw_command(cmd) or not _is_passive_command(cmd):
+        return False
+
+    gid = (state.test_group_id or "").strip()
+    if _another_session_pending_global_step(gid, sn, actor):
+        return False
+
+    return True
+
+
+def _can_skip_passive_before_own_turn_start(
+    state: RobotSessionState,
+    step: dict[str, Any],
+    *,
+    target_step: int,
+    completed: set[int],
+) -> bool:
+    """
+    EVENT_GAME_TURN_START 且目标步属于本机时，可补记「他人未上抛的 Pass/NoAfford」。
+
+    设备上抛 TURN_START 表示真实对局已轮到本机，此前他人的被动步可视为已在局内完成。
+    永不跳过 Throw。
+    """
+    if not isinstance(step, dict):
+        return False
+    sn = int(step.get("step") or 0)
+    if sn <= 0 or sn >= target_step or sn in completed:
+        return False
+
+    my_role = str(state.robot_role_id)
+    if _actor_for_global_step(state.full_play_sequence, target_step) != my_role:
+        return False
+
+    actor = str(step.get("actor") or "")
+    if actor == my_role:
+        return False
+
+    cmd = _global_step_command(step)
+    if _is_throw_command(cmd) or not _is_passive_command(cmd):
+        return False
+
+    return True
+
+
+def _sync_passive_skips_before_own_turn_start(state: RobotSessionState, target_step: int) -> int:
+    """TURN_START 触发：补记目标步之前他人被动步为全局跳过。"""
+    if target_step <= 0:
+        return 0
+    full_seq = state.full_play_sequence
+    if not full_seq:
+        return 0
+
+    completed = _completed_global_steps(state)
+    skipped = 0
+    for step in sorted(full_seq, key=lambda x: int(x.get("step") or 0)):
+        if not _can_skip_passive_before_own_turn_start(
+            state,
+            step,
+            target_step=target_step,
+            completed=completed,
+        ):
+            continue
+        step_no = int(step.get("step") or 0)
+        if step_no in state.timeline_skipped_steps:
+            continue
+        state.timeline_skipped_steps[step_no] = _build_global_timeline_skipped_record(step)
+        completed.add(step_no)
+        skipped += 1
+    return skipped
 
 
 def build_init_command_for_role(
@@ -342,6 +750,8 @@ class RobotSessionState:
     current_hand: list[str] = field(default_factory=list)
     initial_hand_count: int = 0
     test_group_id: str = ""
+    full_play_sequence: list[dict[str, Any]] = field(default_factory=list)
+    timeline_skipped_steps: dict[int, dict[str, Any]] = field(default_factory=dict)
     updated_at: str = field(default_factory=_utcnow_str)
 
     def touch(self) -> None:
@@ -529,6 +939,7 @@ class RobotSessionService:
             current_hand=current_hand,
             initial_hand_count=len(current_hand),
             test_group_id=test_group_id.strip(),
+            full_play_sequence=list(full_seq),
         )
         _SESSIONS[gid] = state
 
@@ -575,6 +986,33 @@ class RobotSessionService:
             state.phase = phase
             state.last_error = ""
         state.touch()
+        return RobotRpcResponse(data=state.to_status())
+
+    async def record_setup_event(
+        self,
+        session_id: str,
+        *,
+        method: str,
+        code: int = 0,
+        message: str = "ok",
+        robot_role_id: str = "",
+        device_id: str = "",
+    ) -> RobotRpcResponse[RobotSessionStatusData]:
+        """Worker 上报 enter_game_hall / into_room / ready_game 等进房 RPC 结果。"""
+        state = self.require_session(session_id)
+        if not state:
+            return RobotRpcResponse(code=ROBOT_ERR_SESSION_NOT_FOUND, message="session not found", data=None)
+        gid = state.test_group_id.strip()
+        if gid:
+            await TestGroupService(self.db).append_setup_event(
+                gid,
+                method=method,
+                actor=(robot_role_id or state.robot_role_id).strip(),
+                device_id=(device_id or state.device_id).strip(),
+                session_id=session_id,
+                code=code,
+                message=message,
+            )
         return RobotRpcResponse(data=state.to_status())
 
     async def _rebuild_init_command(self, state: RobotSessionState) -> InitCommandPayload | None:
@@ -668,12 +1106,54 @@ class RobotSessionService:
         if action_type == "EVENT_GAME_TURN_WAITING":
             is_my_turn = False
 
+        if action_type in ("EVENT_GAME_TURN_START", "EVENT_GAME_TABLE_CHANGED"):
+            if _sync_current_hand_from_perception(state, extra):
+                logger.info(
+                    "robot session %s synced hand from perception (%d cards)",
+                    session_id,
+                    len(state.current_hand),
+                )
+
         has_pending = state.action_index < len(state.action_queue)
         need_action = is_my_turn and has_pending and action_type in (
             "EVENT_GAME_TURN_START",
             "EVENT_GAME_TABLE_CHANGED",
             "",
         )
+
+        if need_action and has_pending:
+            head = state.action_queue[state.action_index]
+            head_step = int(head.get("step") or state.action_index + 1)
+            blocker = self._global_step_blocker_for_state(state, head_step)
+            if blocker is not None:
+                need_action = False
+                logger.info(
+                    "robot session %s perception blocked: waiting global step %s before %s",
+                    session_id,
+                    blocker,
+                    head_step,
+                )
+
+        if (
+            not need_action
+            and has_pending
+            and action_type == "EVENT_GAME_TURN_START"
+            and is_my_turn
+        ):
+            head = state.action_queue[state.action_index]
+            head_step = int(head.get("step") or state.action_index + 1)
+            if _actor_for_global_step(state.full_play_sequence, head_step) == str(state.robot_role_id):
+                skipped = _sync_passive_skips_before_own_turn_start(state, head_step)
+                if skipped:
+                    logger.info(
+                        "robot session %s TURN_START: auto-skipped %d passive step(s) before %s",
+                        session_id,
+                        skipped,
+                        head_step,
+                    )
+                    blocker = self._global_step_blocker_for_state(state, head_step)
+                    if blocker is None:
+                        need_action = True
 
         if need_action:
             state.phase = "action_execute"
@@ -693,7 +1173,7 @@ class RobotSessionService:
             )
         )
 
-    def get_next_action(
+    async def get_next_action(
         self,
         session_id: str,
         *,
@@ -708,13 +1188,62 @@ class RobotSessionService:
         if state.action_index >= len(state.action_queue):
             return RobotRpcResponse(code=ROBOT_ERR_NO_PENDING_ACTION, message="no_pending_action", data=None)
 
+        stale_skipped = await self._advance_past_stale_queue_heads(state, session_id)
+        if stale_skipped:
+            logger.info(
+                "robot session %s advanced past %d stale queue item(s) before next-action",
+                session_id,
+                stale_skipped,
+            )
+
+        if state.action_index >= len(state.action_queue):
+            return RobotRpcResponse(code=ROBOT_ERR_NO_PENDING_ACTION, message="no_pending_action", data=None)
+
         action = state.action_queue[state.action_index]
-        action_id = f"act_{state.session_id}_step_{action.get('step', state.action_index + 1)}"
+        target_step = int(action.get("step") or state.action_index + 1)
+
+        blocker = self._global_step_blocker_for_state(state, target_step)
+        if blocker is not None:
+            state.phase = "perception_wait"
+            state.touch()
+            logger.info(
+                "robot session %s next-action blocked: waiting global step %s before %s",
+                session_id,
+                blocker,
+                target_step,
+            )
+            return RobotRpcResponse(
+                code=ROBOT_ERR_NO_PENDING_ACTION,
+                message=f"waiting_global_step_{blocker}",
+                data=None,
+            )
+
+        action_id = f"act_{state.session_id}_step_{target_step}"
+
+        skipped = await self._prepare_timeline_before_step(
+            state,
+            target_step=target_step,
+            action_id=action_id,
+        )
+        if skipped:
+            logger.info(
+                "robot session %s prepared %d skipped step(s) before next-action step %s",
+                session_id,
+                skipped,
+                target_step,
+            )
+
+        if state.action_index >= len(state.action_queue):
+            return RobotRpcResponse(code=ROBOT_ERR_NO_PENDING_ACTION, message="no_pending_action", data=None)
+
+        action = state.action_queue[state.action_index]
+        target_step = int(action.get("step") or state.action_index + 1)
+        action_id = f"act_{state.session_id}_step_{target_step}"
         state.pending_action_id = action_id
-        state.current_step = int(action.get("step") or state.action_index + 1)
+        state.current_step = target_step
         state.phase = "action_execute"
         action_cards = [str(c) for c in (action.get("cards") or [])]
-        missing = [c for c in action_cards if c not in state.current_hand]
+        missing = _missing_throw_cards(action_cards, state.current_hand) if action_cards else []
         state.touch()
 
         return RobotRpcResponse(
@@ -737,6 +1266,147 @@ class RobotSessionService:
                 missing_cards=missing,
             )
         )
+
+    def _global_step_blocker_for_state(
+        self,
+        state: RobotSessionState,
+        target_step: int,
+    ) -> int | None:
+        return _global_step_blocker(state, target_step)
+
+    def _sync_global_timeline_skips(self, state: RobotSessionState, target_step: int) -> int:
+        """
+        将全局出牌序列中、目标步骤之前尚未落库的其他机器人 Pass/NoAfford 补记为跳过。
+
+        永不跳过任何 Throw；不跳过仍有 Worker 排队等待执行的步骤。
+        """
+        if target_step <= 0:
+            return 0
+        full_seq = state.full_play_sequence
+        if not full_seq:
+            return 0
+
+        completed = _completed_global_steps(state)
+
+        skipped = 0
+        for step in sorted(full_seq, key=lambda x: int(x.get("step") or 0)):
+            if not _can_global_skip_pass_step(
+                state,
+                step,
+                target_step=target_step,
+                completed=completed,
+            ):
+                continue
+            step_no = int(step.get("step") or 0)
+            if step_no in state.timeline_skipped_steps:
+                continue
+            state.timeline_skipped_steps[step_no] = _build_global_timeline_skipped_record(step)
+            completed.add(step_no)
+            skipped += 1
+        return skipped
+
+    async def _advance_past_stale_queue_heads(
+        self,
+        state: RobotSessionState,
+        session_id: str,
+    ) -> int:
+        """
+        跳步或手牌不同步后，跳过队首已落库或当前手牌无法打出的 Throw 步骤。
+        """
+        completed = _completed_step_nos(state)
+        skipped = 0
+
+        while state.action_index < len(state.action_queue):
+            action = state.action_queue[state.action_index]
+            step_no = int(action.get("step") or 0)
+
+            if step_no and step_no in completed:
+                state.action_index += 1
+                skipped += 1
+                continue
+
+            command = str(action.get("command") or "")
+            action_cards = [str(c) for c in (action.get("cards") or [])]
+            if command == "Btn_Throw" and action_cards:
+                missing = _missing_throw_cards(action_cards, state.current_hand)
+                if missing:
+                    logger.info(
+                        "robot session %s skip unplayable step %s: missing ranks %s",
+                        session_id,
+                        step_no,
+                        missing,
+                    )
+                    state.execution_steps.append(_build_skipped_step_record(action))
+                    if step_no:
+                        completed.add(step_no)
+                    state.action_index += 1
+                    skipped += 1
+                    continue
+            break
+
+        if skipped and (state.test_group_id or "").strip():
+            await self._persist_test_group_progress(state)
+        return skipped
+
+    async def _prepare_timeline_before_step(
+        self,
+        state: RobotSessionState,
+        *,
+        target_step: int,
+        action_id: str,
+    ) -> int:
+        """本机队列跳步 + 全局时间轴跳步，并在有变更时落库测试组进度。"""
+        own_skipped = self._sync_skipped_actions_before_report(state, action_id)
+        global_skipped = self._sync_global_timeline_skips(state, target_step)
+        total = own_skipped + global_skipped
+        if total > 0 and (state.test_group_id or "").strip():
+            await self._persist_test_group_progress(state)
+        return total
+
+    def _sync_skipped_actions_before_report(
+        self,
+        state: RobotSessionState,
+        action_id: str,
+    ) -> int:
+        """
+        按步骤时间轴，将当前汇报步骤之前本机队列里尚未执行的步骤全部补记为跳过。
+
+        例如队列 [step=1, step=4]，汇报 step=4 时会先补记 step=1 为 auto_skipped。
+        """
+        reported_step = _step_no_from_action_id(action_id) or int(state.current_step or 0)
+        if not reported_step and state.action_index < len(state.action_queue):
+            reported_step = int(state.action_queue[state.action_index].get("step") or 0)
+
+        completed_step_nos = _completed_step_nos(state)
+        skipped = 0
+        while state.action_index < len(state.action_queue):
+            action = state.action_queue[state.action_index]
+            step_no = int(action.get("step") or 0)
+            if reported_step and step_no >= reported_step:
+                break
+            if step_no in completed_step_nos:
+                state.action_index += 1
+                continue
+            state.execution_steps.append(_build_skipped_step_record(action))
+            if step_no:
+                completed_step_nos.add(step_no)
+            state.action_index += 1
+            skipped += 1
+
+        while len(state.execution_steps) < state.action_index:
+            qi = len(state.execution_steps)
+            if qi >= len(state.action_queue):
+                break
+            step_no = int(state.action_queue[qi].get("step") or 0)
+            if step_no in completed_step_nos:
+                state.execution_steps.append({"step": step_no, "compare_result": "already_recorded"})
+                continue
+            state.execution_steps.append(_build_skipped_step_record(state.action_queue[qi]))
+            if step_no:
+                completed_step_nos.add(step_no)
+            skipped += 1
+
+        return skipped
 
     async def report_action_result(
         self,
@@ -762,8 +1432,40 @@ class RobotSessionService:
                 data=RobotActionResultData(action_id=action_id, recorded=False, session_phase="failed"),
             )
 
+        reported_step = _step_no_from_action_id(action_id) or int(state.current_step or 0)
+        if not reported_step and state.action_index < len(state.action_queue):
+            reported_step = int(state.action_queue[state.action_index].get("step") or 0)
+
+        skipped = await self._prepare_timeline_before_step(
+            state,
+            target_step=reported_step,
+            action_id=action_id,
+        )
+        if skipped:
+            logger.info(
+                "robot session %s skipped %d step(s) before reporting %s",
+                session_id,
+                skipped,
+                action_id,
+            )
+
+        played_idx = state.action_index
+        if played_idx >= len(state.action_queue):
+            state.pending_action_id = None
+            state.phase = "completed"
+            state.touch()
+            return RobotRpcResponse(
+                code=ROBOT_ERR_NO_PENDING_ACTION,
+                message="no_pending_action",
+                data=RobotActionResultData(action_id=action_id, recorded=False, session_phase="completed"),
+            )
+
+        action_meta = state.action_queue[played_idx]
+        record_step = int(action_meta.get("step") or state.current_step or played_idx + 1)
+        state.current_step = record_step
+
         exec_step = ExecutionStepRecord(
-            step=state.current_step,
+            step=record_step,
             before=json.dumps(body.get("before_snapshot") or {}, ensure_ascii=False),
             after=json.dumps(body.get("after_snapshot") or {}, ensure_ascii=False),
             compare_result=str(body.get("compare_result") or "pass"),
@@ -771,8 +1473,6 @@ class RobotSessionService:
         step_record = exec_step.model_dump()
         if isinstance(body.get("robot_raw"), dict):
             step_record["robot_raw"] = body["robot_raw"]
-        played_idx = max(0, state.action_index)
-        action_meta = state.action_queue[played_idx] if played_idx < len(state.action_queue) else {}
         fallback_cards = list(action_meta.get("cards") or [])
         played_cards = _cards_for_action_result(body, fallback_cards)
         matched_library_items: list[dict[str, Any]] = []
@@ -888,26 +1588,46 @@ class RobotSessionService:
                 )
             )
 
-        active_deal = (
-            (group.settings or {}).get("active_round_deal")
-            if isinstance(group.settings, dict)
-            else None
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        round_already_advanced = (
+            str(cfg.get("last_completed_scenario_id") or "").strip() == completed_scenario_id.strip()
         )
-        full_seq = list((active_deal or {}).get("full_play_sequence") or [])
-        if not full_seq and state.init_command:
-            full_seq = list(state.init_command.full_play_sequence or [])
-        snap = self.build_play_snapshot(group.id, full_seq) if full_seq else {"step_results": [], "current_step": 0}
-        await tg_svc.archive_current_round(
-            group.id,
-            scenario_id=completed_scenario_id,
-            full_seq=full_seq,
-            step_results=list(snap.get("step_results") or []),
-            current_step=int(snap.get("current_step") or 0),
-            status="failed" if state.phase == "failed" else "completed",
-        )
-        group = await tg_svc.get_by_id(group.id) or group
 
-        next_info = await tg_svc.resolve_next_scenario(group, completed_scenario_id)
+        if not round_already_advanced:
+            logger.info(
+                "robot session %s next-round: advancing test group %s after scenario %s",
+                session_id,
+                group.id,
+                completed_scenario_id,
+            )
+            active_deal = (
+                (group.settings or {}).get("active_round_deal")
+                if isinstance(group.settings, dict)
+                else None
+            )
+            full_seq = list((active_deal or {}).get("full_play_sequence") or [])
+            if not full_seq and state.init_command:
+                full_seq = list(state.init_command.full_play_sequence or [])
+            snap = self.build_play_snapshot(group.id, full_seq) if full_seq else {"step_results": [], "current_step": 0}
+            await tg_svc.archive_current_round(
+                group.id,
+                scenario_id=completed_scenario_id,
+                full_seq=full_seq,
+                step_results=list(snap.get("step_results") or []),
+                current_step=int(snap.get("current_step") or 0),
+                status="failed" if state.phase == "failed" else "completed",
+            )
+            group = await tg_svc.get_by_id(group.id) or group
+            next_info = await tg_svc.resolve_next_scenario(group, completed_scenario_id)
+        else:
+            logger.info(
+                "robot session %s next-round: reusing advanced test group %s (scenario %s already completed)",
+                session_id,
+                group.id,
+                completed_scenario_id,
+            )
+            group = await tg_svc.get_by_id(group.id) or group
+            next_info = tg_svc.peek_active_scenario(group)
         if not next_info:
             return RobotRpcResponse(
                 data=RobotNextRoundData(
@@ -922,7 +1642,7 @@ class RobotSessionService:
         next_scenario_id, scenario_title = next_info
 
         make_deal_brief = RobotMockMakeDealBrief()
-        if trigger_make_deal:
+        if trigger_make_deal and not tg_svc.active_round_deal_matches(group, next_scenario_id):
             try:
                 scenario = await self._load_scenario(next_scenario_id)
                 room_cfg = group.settings if isinstance(group.settings, dict) else {}
@@ -945,6 +1665,8 @@ class RobotSessionService:
                     message=str(exc),
                     data=None,
                 )
+        elif trigger_make_deal:
+            make_deal_brief = RobotMockMakeDealBrief(success=True, message="reused active round deal")
 
         start_resp = await self.start_session(
             device_id=resolved_device_id,
@@ -1615,7 +2337,7 @@ class RobotSessionService:
                 )
             )
 
-        nxt = self.get_next_action(session_id, robot_role_id=state.robot_role_id)
+        nxt = await self.get_next_action(session_id, robot_role_id=state.robot_role_id)
         if nxt.code != 0 or not nxt.data:
             return RobotRpcResponse(
                 data=RobotMockTickData(
@@ -1750,6 +2472,28 @@ class RobotSessionService:
 
         for state in states:
             role = str(state.robot_role_id)
+            for step_no, skip_rec in state.timeline_skipped_steps.items():
+                if step_no in completed:
+                    continue
+                before_snap = RobotSessionService._parse_snapshot_field(skip_rec.get("before"))
+                completed[step_no] = {
+                    "step": step_no,
+                    "actor": str(skip_rec.get("actor") or ""),
+                    "command": str(skip_rec.get("command") or ""),
+                    "cards": [str(c) for c in (skip_rec.get("cards") or [])],
+                    "card_type": str(skip_rec.get("card_type") or ""),
+                    "minor_size": skip_rec.get("minor_size"),
+                    "compare_result": str(skip_rec.get("compare_result") or ""),
+                    "status": "skipped",
+                    "auto_skipped": True,
+                    "auto_reason": str(skip_rec.get("auto_reason") or ""),
+                    "device_id": state.device_id,
+                    "before_snapshot": before_snap,
+                    "after_snapshot": {},
+                    "before_screenshot_url": "",
+                    "after_screenshot_url": "",
+                    "result": {},
+                }
             for i in range(state.action_index):
                 if i >= len(state.action_queue):
                     continue
@@ -1767,7 +2511,9 @@ class RobotSessionService:
                     "card_type": str(action.get("card_type") or ""),
                     "minor_size": action.get("minor_size"),
                     "compare_result": str(exec_rec.get("compare_result") or ""),
-                    "status": "done",
+                    "status": "skipped" if exec_rec.get("auto_skipped") else "done",
+                    "auto_skipped": bool(exec_rec.get("auto_skipped")),
+                    "auto_reason": str(exec_rec.get("auto_reason") or ""),
                     "device_id": state.device_id,
                     "before_snapshot": before_snap,
                     "after_snapshot": after_snap,
@@ -1794,7 +2540,7 @@ class RobotSessionService:
 
             if step_no in completed:
                 rec = completed[step_no]
-                status = "done"
+                status = str(rec.get("status") or "done")
                 compare = str(rec.get("compare_result") or "")
                 result_cards = list(rec.get("cards") or cards)
                 before_snap = rec.get("before_snapshot") if isinstance(rec.get("before_snapshot"), dict) else {}
@@ -1803,6 +2549,8 @@ class RobotSessionService:
                 after_url = str(rec.get("after_screenshot_url") or "")
                 result_payload = rec.get("result") if isinstance(rec.get("result"), dict) else {}
                 device_id = str(rec.get("device_id") or "")
+                auto_skipped = bool(rec.get("auto_skipped"))
+                auto_reason = str(rec.get("auto_reason") or "")
             elif in_progress_step == step_no:
                 status = "current"
                 compare = ""
@@ -1813,6 +2561,8 @@ class RobotSessionService:
                 after_url = ""
                 result_payload = {}
                 device_id = ""
+                auto_skipped = False
+                auto_reason = ""
             else:
                 status = "pending"
                 compare = ""
@@ -1823,6 +2573,8 @@ class RobotSessionService:
                 after_url = ""
                 result_payload = {}
                 device_id = ""
+                auto_skipped = False
+                auto_reason = ""
 
             step_results.append(
                 {
@@ -1837,6 +2589,8 @@ class RobotSessionService:
                     "purpose": str(step.get("purpose") or step.get("note") or ""),
                     "status": status,
                     "compare_result": compare,
+                    "auto_skipped": auto_skipped,
+                    "auto_reason": auto_reason,
                     "device_id": device_id,
                     "before_snapshot": before_snap,
                     "after_snapshot": after_snap,

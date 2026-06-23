@@ -170,6 +170,7 @@ export interface TestGroupScenarioRoundPage {
   full_play_sequence: Record<string, unknown>[]
   current_step: number
   step_results: TestGroupStepResult[]
+  setup_events?: TestGroupSetupEvent[]
 }
 
 export interface TestGroupScenarioPlanItem {
@@ -196,6 +197,7 @@ export interface TestGroupScenarioPlanItem {
   bottom_cards: string[]
   current_step: number
   step_results: TestGroupStepResult[]
+  setup_events?: TestGroupSetupEvent[]
 }
 
 export interface TestGroupStepResult {
@@ -208,14 +210,28 @@ export interface TestGroupStepResult {
   minor_size?: number | null
   source: string
   purpose: string
-  status: 'pending' | 'current' | 'done' | 'failed'
+  status: 'pending' | 'current' | 'done' | 'failed' | 'skipped'
   compare_result: string
+  auto_skipped?: boolean
+  auto_reason?: string
   device_id?: string
   before_snapshot?: Record<string, unknown>
   after_snapshot?: Record<string, unknown>
   before_screenshot_url?: string
   after_screenshot_url?: string
   result?: Record<string, unknown>
+}
+
+export interface TestGroupSetupEvent {
+  order: number
+  method: string
+  actor: string
+  device_id?: string
+  session_id?: string
+  status: 'done' | 'failed' | string
+  message?: string
+  source?: string
+  recorded_at?: string
 }
 
 export interface TestGroupRoleDevice {
@@ -246,6 +262,7 @@ export interface TestGroupRunRecord {
   status?: string
   archived_at?: string
   step_results?: TestGroupStepResult[]
+  setup_events?: TestGroupSetupEvent[]
   current_step?: number
 }
 

@@ -99,6 +99,28 @@ class RobotSessionClient:
             json_body={"phase": phase, "code": code, "message": message},
         )
 
+    def report_setup_event(
+        self,
+        session_id: str,
+        *,
+        method: str,
+        code: int = 0,
+        message: str = "ok",
+        robot_role_id: str = "",
+        device_id: str = "",
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            f"/robot-sessions/{session_id}/setup-events",
+            json_body={
+                "method": method,
+                "code": code,
+                "message": message,
+                "robot_role_id": robot_role_id,
+                "device_id": device_id,
+            },
+        )
+
     def get_init_command(self, session_id: str, robot_role_id: str) -> dict[str, Any]:
         return self._request(
             "GET",

@@ -66,6 +66,13 @@ def _scenario_round_page_no(deal_round_index: int) -> int:
     return int(deal_round_index) + 1
 
 
+SETUP_EVENT_ORDER: dict[str, int] = {
+    "enter_game_hall": 1,
+    "into_room": 2,
+    "ready_game": 3,
+}
+
+
 def _pending_step_results(full_seq: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
@@ -387,6 +394,37 @@ class TestGroupService:
         )
         return result.scalar_one_or_none()
 
+    def peek_active_scenario(self, group: TestGroupModel) -> Optional[tuple[str, str]]:
+        """返回测试组当前应执行的场景（不修改 settings）。"""
+        if group.status != "running":
+            return None
+        entries = _bound_scenario_entries(group)
+        if not entries:
+            return None
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        idx = int(cfg.get("scenario_round_index") or 0)
+        if idx < 0 or idx >= len(entries):
+            return None
+        nxt = entries[idx]
+        title = str(nxt.get("title") or nxt.get("test_case_title") or "")
+        return str(nxt.get("test_scenario_id") or "").strip(), title
+
+    def active_round_deal_matches(
+        self,
+        group: TestGroupModel,
+        scenario_id: str,
+    ) -> bool:
+        """当前 settings.active_round_deal 是否已覆盖指定场景与轮次。"""
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        active = cfg.get("active_round_deal")
+        if not isinstance(active, dict):
+            return False
+        return (
+            str(active.get("scenario_id") or "").strip() == scenario_id.strip()
+            and int(active.get("scenario_index") or -1) == int(cfg.get("scenario_round_index") or 0)
+            and int(active.get("deal_round_index") or -1) == int(cfg.get("deal_round_index") or 0)
+        )
+
     async def resolve_next_scenario(
         self,
         group: TestGroupModel,
@@ -404,6 +442,8 @@ class TestGroupService:
             return None
 
         cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        if str(cfg.get("last_completed_scenario_id") or "").strip() == cur:
+            return self.peek_active_scenario(group)
         rounds_per = _rounds_per_scenario(cfg)
         deal_round_idx = int(cfg.get("deal_round_index") or 0)
         scenario_count = len(ids)
@@ -484,6 +524,7 @@ class TestGroupService:
             "make_deal_payload": payload,
             "current_step": 0,
             "step_results": _pending_step_results(full_seq),
+            "setup_events": [],
             "status": "running",
         }
 
@@ -526,6 +567,65 @@ class TestGroupService:
         group.updated_at = _utcnow()
         await self.db.commit()
 
+    async def append_setup_event(
+        self,
+        group_id: str,
+        *,
+        method: str,
+        actor: str,
+        device_id: str = "",
+        session_id: str = "",
+        code: int = 0,
+        message: str = "ok",
+    ) -> None:
+        """记录进房/准备等 RPC 事件到 active_round_deal.setup_events。"""
+        group = await self.get_by_id(group_id)
+        if not group:
+            return
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        active = cfg.get("active_round_deal")
+        if not isinstance(active, dict):
+            return
+        active = dict(active)
+        events = [
+            e for e in (active.get("setup_events") or []) if isinstance(e, dict)
+        ]
+        method_key = str(method or "").strip()
+        actor_key = str(actor or "").strip()
+        session_key = str(session_id or "").strip()
+        status = "done" if int(code or 0) == 0 else "failed"
+        for ev in events:
+            if (
+                str(ev.get("method") or "") == method_key
+                and str(ev.get("actor") or "") == actor_key
+                and str(ev.get("session_id") or "") == session_key
+            ):
+                ev["status"] = status
+                ev["message"] = str(message or "")
+                ev["device_id"] = device_id.strip() or str(ev.get("device_id") or "")
+                ev["recorded_at"] = _fmt_dt(_utcnow())
+                break
+        else:
+            events.append(
+                {
+                    "order": SETUP_EVENT_ORDER.get(method_key, 99),
+                    "method": method_key,
+                    "actor": actor_key,
+                    "device_id": device_id.strip(),
+                    "session_id": session_key,
+                    "status": status,
+                    "message": str(message or ""),
+                    "source": "setup",
+                    "recorded_at": _fmt_dt(_utcnow()),
+                }
+            )
+        events.sort(key=lambda e: (int(e.get("order") or 99), str(e.get("actor") or "")))
+        active["setup_events"] = events
+        cfg["active_round_deal"] = active
+        group.settings = cfg
+        group.updated_at = _utcnow()
+        await self.db.commit()
+
     async def archive_current_round(
         self,
         group_id: str,
@@ -561,6 +661,7 @@ class TestGroupService:
             "bottom_cards": list(active.get("bottom_cards") or []),
             "full_play_sequence": list(full_seq or active.get("full_play_sequence") or []),
             "step_results": list(step_results or active.get("step_results") or []),
+            "setup_events": list(active.get("setup_events") or []),
             "current_step": int(current_step or 0),
         }
         run_records = [
@@ -1023,6 +1124,7 @@ class TestGroupService:
             round_pages: list[dict] = []
             scenario_current_step = 0
             scenario_step_results: list[dict] = []
+            scenario_setup_events: list[dict] = []
             scenario_full_seq: list[dict] = []
             scenario_init_hands: dict[str, list[str]] = {}
             scenario_bottom: list[str] = []
@@ -1056,6 +1158,7 @@ class TestGroupService:
                 page_bottom: list[str] = []
                 page_banker: int | None = preview_banker
                 page_step_results: list[dict] = []
+                page_setup_events: list[dict] = []
                 page_current_step = 0
                 page_status = "pending"
 
@@ -1065,6 +1168,7 @@ class TestGroupService:
                     page_bottom = list(record.get("bottom_cards") or [])
                     page_banker = record.get("banker")
                     page_step_results = list(record.get("step_results") or [])
+                    page_setup_events = list(record.get("setup_events") or [])
                     page_current_step = int(record.get("current_step") or 0)
                     page_status = str(record.get("status") or "completed")
                 elif is_current_round:
@@ -1089,6 +1193,7 @@ class TestGroupService:
                         snap = RobotSessionService.build_play_snapshot(group_id, page_full_seq)
                         page_current_step = int(snap.get("current_step") or 0)
                         page_step_results = list(snap.get("step_results") or [])
+                    page_setup_events = list(active_deal.get("setup_events") or [])
                     page_status = "running"
                 else:
                     planned = self._apply_planned_scenario_page(
@@ -1118,12 +1223,14 @@ class TestGroupService:
                         "full_play_sequence": page_full_seq,
                         "current_step": page_current_step,
                         "step_results": page_step_results,
+                        "setup_events": page_setup_events,
                     }
                 )
 
                 if is_current_round:
                     scenario_current_step = page_current_step
                     scenario_step_results = page_step_results
+                    scenario_setup_events = page_setup_events
                     scenario_full_seq = page_full_seq
                     scenario_init_hands = page_init_hands
                     scenario_bottom = page_bottom
@@ -1136,6 +1243,7 @@ class TestGroupService:
                 scenario_bottom = list(pick.get("bottom_cards") or [])
                 scenario_banker = pick.get("banker")
                 scenario_step_results = list(pick.get("step_results") or [])
+                scenario_setup_events = list(pick.get("setup_events") or [])
                 scenario_current_step = int(pick.get("current_step") or 0)
 
             if not scenario_init_hands and planned_hands:
@@ -1193,6 +1301,7 @@ class TestGroupService:
                     "bottom_cards": scenario_bottom,
                     "current_step": scenario_current_step,
                     "step_results": scenario_step_results,
+                    "setup_events": scenario_setup_events,
                 }
             )
 

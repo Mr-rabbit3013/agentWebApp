@@ -198,6 +198,7 @@ class TestGroupScenarioRoundPage(BaseModel):
     full_play_sequence: List[dict] = Field(default_factory=list)
     current_step: int = 0
     step_results: List[dict] = Field(default_factory=list)
+    setup_events: List[dict] = Field(default_factory=list)
 
 
 class TestGroupScenarioPlanItem(BaseModel):
@@ -224,6 +225,7 @@ class TestGroupScenarioPlanItem(BaseModel):
     bottom_cards: List[str] = Field(default_factory=list)
     current_step: int = 0
     step_results: List[dict] = Field(default_factory=list)
+    setup_events: List[dict] = Field(default_factory=list)
 
 
 class TestGroupPlanResponse(BaseModel):
