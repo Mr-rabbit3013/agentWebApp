@@ -236,4 +236,5 @@ class TestGroupPlanResponse(BaseModel):
     current_deal_round_no: int = 0
     make_deal_rules: str = ""
     role_devices: dict[str, dict] = Field(default_factory=dict)
+    run_records: List[dict] = Field(default_factory=list)
     scenarios: List[TestGroupScenarioPlanItem] = Field(default_factory=list)

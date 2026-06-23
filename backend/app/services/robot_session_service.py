@@ -805,6 +805,7 @@ class RobotSessionService:
         else:
             state.phase = "perception_wait"
 
+        await self._persist_test_group_progress(state)
         state.touch()
         return RobotRpcResponse(
             data=RobotActionResultData(
@@ -816,6 +817,28 @@ class RobotSessionService:
                 played_cards=played_cards,
                 matched_library_items=matched_library_items,
             )
+        )
+
+    async def _persist_test_group_progress(self, state: RobotSessionState) -> None:
+        gid = (state.test_group_id or "").strip()
+        if not gid:
+            return
+        tg_svc = TestGroupService(self.db)
+        group = await tg_svc.get_by_id(gid)
+        if not group or (group.status or "") != "running":
+            return
+        cfg = group.settings if isinstance(group.settings, dict) else {}
+        active = cfg.get("active_round_deal")
+        if not isinstance(active, dict):
+            return
+        full_seq = list(active.get("full_play_sequence") or [])
+        if not full_seq:
+            return
+        snap = self.build_play_snapshot(gid, full_seq)
+        await tg_svc.sync_active_round_progress(
+            gid,
+            step_results=list(snap.get("step_results") or []),
+            current_step=int(snap.get("current_step") or 0),
         )
 
     def list_pending_for_device(self, device_id: str) -> list[RobotSessionState]:

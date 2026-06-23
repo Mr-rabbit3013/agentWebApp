@@ -315,6 +315,7 @@ async def get_test_group_plan(
         current_deal_round_no=int(plan.get("current_deal_round_no") or 0),
         make_deal_rules=str(plan.get("make_deal_rules") or ""),
         role_devices=plan.get("role_devices") if isinstance(plan.get("role_devices"), dict) else {},
+        run_records=plan.get("run_records") if isinstance(plan.get("run_records"), list) else [],
         scenarios=[
             TestGroupScenarioPlanItem(
                 test_scenario_id=str(s.get("test_scenario_id") or ""),

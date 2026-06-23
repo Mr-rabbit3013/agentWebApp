@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { useRoute, useRouter } from 'vue-router'
-import { DataAnalysis, Document, Setting, ChatDotRound } from '@element-plus/icons-vue'
+import { DataAnalysis, Document, Setting, ChatDotRound, Clock } from '@element-plus/icons-vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -19,7 +19,7 @@ function navigate(path: string) {
         <span class="brand-subtitle">大模型测试平台</span>
       </div>
 
-      <!-- 上部导航：测试大厅 + 仪表盘 -->
+      <!-- 上部导航：测试大厅 + 仪表盘 + 测试历史 -->
       <div class="nav-top">
         <div
           :class="['nav-item', { active: route.path === '/test-hall' }]"
@@ -34,6 +34,13 @@ function navigate(path: string) {
         >
           <el-icon><DataAnalysis /></el-icon>
           <span>仪表盘</span>
+        </div>
+        <div
+          :class="['nav-item', { active: route.path === '/test-history' }]"
+          @click="navigate('/test-history')"
+        >
+          <el-icon><Clock /></el-icon>
+          <span>测试历史</span>
         </div>
       </div>
 

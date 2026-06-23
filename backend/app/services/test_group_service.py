@@ -585,6 +585,29 @@ class TestGroupService:
         group.updated_at = _utcnow()
         await self.db.commit()
 
+    async def sync_active_round_progress(
+        self,
+        group_id: str,
+        *,
+        step_results: list[dict[str, Any]],
+        current_step: int = 0,
+    ) -> None:
+        """每步出牌后，将 step_results 写入 settings.active_round_deal 并落库。"""
+        group = await self.get_by_id(group_id)
+        if not group:
+            return
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        active = cfg.get("active_round_deal")
+        if not isinstance(active, dict):
+            return
+        active = dict(active)
+        active["step_results"] = list(step_results)
+        active["current_step"] = int(current_step or 0)
+        cfg["active_round_deal"] = active
+        group.settings = cfg
+        group.updated_at = _utcnow()
+        await self.db.commit()
+
     async def reset_test_run_state(self, group_id: str) -> None:
         """开始新一轮测试前重置轮次与结果记录。"""
         group = await self.get_by_id(group_id)
@@ -980,9 +1003,22 @@ class TestGroupService:
             preview_bottom: list[str] = []
             is_current_scenario = is_running and i == round_idx
             if scenario and is_current_scenario:
-                preview_full_seq, preview_init_hands, preview_banker, preview_bottom = (
-                    await self._build_scenario_deal_preview(group, scenario, sj)
+                active_matches = (
+                    isinstance(active_deal, dict)
+                    and int(active_deal.get("scenario_index") or -1) == i
+                    and int(active_deal.get("deal_round_index") or -1) == deal_round_idx
+                    and bool(active_deal.get("full_play_sequence"))
                 )
+                if active_matches:
+                    preview_full_seq = list(active_deal.get("full_play_sequence") or [])
+                    preview_init_hands = dict(active_deal.get("init_hands") or {})
+                    if active_deal.get("banker") is not None:
+                        preview_banker = active_deal.get("banker")
+                    preview_bottom = list(active_deal.get("bottom_cards") or [])
+                else:
+                    preview_full_seq, preview_init_hands, preview_banker, preview_bottom = (
+                        await self._build_scenario_deal_preview(group, scenario, sj)
+                    )
 
             round_pages: list[dict] = []
             scenario_current_step = 0
@@ -1170,5 +1206,8 @@ class TestGroupService:
             "current_deal_round_no": current_deal_round_no,
             "make_deal_rules": MAKE_DEAL_RULES_TEXT,
             "role_devices": role_devices,
+            "run_records": [
+                r for r in run_records if isinstance(r, dict)
+            ],
             "scenarios": scenarios_out,
         }

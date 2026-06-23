@@ -167,6 +167,88 @@ def _load_reversal_data(text: str) -> dict[str, Any]:
         return {}
 
 
+def _extract_screenshot_url(payload: Any) -> str:
+    """从 Robot RPC / reversal 嵌套 JSON 中提取 screenshot_url。"""
+    if isinstance(payload, str) and payload.strip():
+        if payload.strip().startswith("{"):
+            try:
+                return _extract_screenshot_url(json.loads(payload))
+            except json.JSONDecodeError:
+                pass
+        if payload.strip().startswith("http"):
+            return payload.strip()
+        return ""
+
+    if not isinstance(payload, dict):
+        return ""
+
+    for key in ("screenshot_url", "screenshot", "image_url", "screen_image"):
+        val = payload.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+
+    for nested in (
+        payload.get("data"),
+        payload.get("response"),
+        payload.get("value"),
+        payload.get("result"),
+    ):
+        if nested is None:
+            continue
+        found = _extract_screenshot_url(nested)
+        if found:
+            return found
+
+    resp = payload.get("response")
+    if isinstance(resp, dict):
+        data = resp.get("data")
+        if isinstance(data, dict):
+            found = _extract_screenshot_url(data.get("value") or data)
+            if found:
+                return found
+
+    return ""
+
+
+def _build_before_snapshot_from_event(event: ReversalEvent) -> dict[str, Any]:
+    """EVENT_GAME_TURN_START 感知图 → 执行前快照。"""
+    extra = event.extra if isinstance(event.extra, dict) else {}
+    data = _load_reversal_data(event.action_text)
+    merged = {**data, **extra}
+    screenshot_url = _extract_screenshot_url(merged)
+    return {
+        "screenshot_url": screenshot_url,
+        "event_type": str(merged.get("event_type") or event.action_type or ""),
+        "cards": list(merged.get("cards") or []),
+        "classified_cards": merged.get("classified_cards") if isinstance(merged.get("classified_cards"), dict) else {},
+        "perception": merged,
+    }
+
+
+def _build_after_snapshot_from_execute(exec_env: dict[str, Any]) -> dict[str, Any]:
+    """execute_scene_action 返回 → 执行后快照。"""
+    data = exec_env.get("data") if isinstance(exec_env.get("data"), dict) else {}
+    screenshot_url = _extract_screenshot_url(exec_env) or _extract_screenshot_url(data)
+    inner: dict[str, Any] = {}
+    if isinstance(data.get("value"), str):
+        try:
+            parsed = json.loads(data["value"])
+            if isinstance(parsed, dict):
+                inner = parsed.get("data") if isinstance(parsed.get("data"), dict) else parsed
+        except json.JSONDecodeError:
+            inner = {}
+    elif isinstance(data, dict):
+        inner = data
+
+    return {
+        "screenshot_url": screenshot_url,
+        "action": str(inner.get("action") or data.get("action") or ""),
+        "button_text": str(inner.get("button_text") or ""),
+        "coords": inner.get("coords") if isinstance(inner.get("coords"), dict) else {},
+        "execute_result": exec_env,
+    }
+
+
 def _parse_reversal_text(text: str) -> dict[str, Any]:
     if not text:
         return {}
@@ -541,7 +623,7 @@ class RobotSessionRunner:
         )
 
         # 3~4. 转化 payload → execute_scene_action → report_action_result（device_id=本机注册 ID）
-        if not self._execute_action(session_id, robot_role_id, action):
+        if not self._execute_action(session_id, robot_role_id, action, event):
             return False
 
         return True
@@ -551,6 +633,7 @@ class RobotSessionRunner:
         session_id: str,
         robot_role_id: str,
         action: dict[str, Any],
+        event: ReversalEvent | None = None,
     ) -> bool:
         action_id = str(action.get("action_id") or "")
         device_id = self._self_device_id()
@@ -561,6 +644,10 @@ class RobotSessionRunner:
             device_id=device_id,
         )
         payload_json = json.dumps(rpc_payload, ensure_ascii=False)
+
+        before_snapshot = _build_before_snapshot_from_event(event) if event else {}
+        if isinstance(event, ReversalEvent) and not before_snapshot.get("screenshot_url"):
+            before_snapshot["screenshot_url"] = _extract_screenshot_url(event.extra)
 
         self.emit(
             "rpc",
@@ -579,11 +666,17 @@ class RobotSessionRunner:
         )
 
         exec_data = exec_env.get("data") if isinstance(exec_env.get("data"), dict) else {}
+        after_snapshot = _build_after_snapshot_from_execute(exec_env)
+        if isinstance(exec_data.get("after_snapshot"), dict) and exec_data.get("after_snapshot"):
+            after_snapshot = {**after_snapshot, **exec_data["after_snapshot"]}
+        if not after_snapshot.get("screenshot_url"):
+            after_snapshot["screenshot_url"] = _extract_screenshot_url(exec_data.get("after_snapshot"))
+
         result_body = build_action_result_body(
             robot_role_id=robot_role_id,
             robot_raw=exec_env,
-            before_snapshot=exec_data.get("before_snapshot") if isinstance(exec_data.get("before_snapshot"), dict) else {},
-            after_snapshot=exec_data.get("after_snapshot") if isinstance(exec_data.get("after_snapshot"), dict) else {},
+            before_snapshot=before_snapshot,
+            after_snapshot=after_snapshot,
             status="success" if exec_env.get("code") == 0 else "failed",
             compare_result="pass" if exec_env.get("code") == 0 else "fail",
         )

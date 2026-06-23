@@ -233,7 +233,20 @@ export interface TestGroupPlan {
   current_deal_round_no: number
   make_deal_rules: string
   role_devices: Record<string, TestGroupRoleDevice>
+  run_records?: TestGroupRunRecord[]
   scenarios: TestGroupScenarioPlanItem[]
+}
+
+export interface TestGroupRunRecord {
+  page_no?: number
+  scenario_index?: number
+  scenario_id?: string
+  deal_round_index?: number
+  deal_round_no?: number
+  status?: string
+  archived_at?: string
+  step_results?: TestGroupStepResult[]
+  current_step?: number
 }
 
 export function fetchTestGroupPlan(groupId: string) {

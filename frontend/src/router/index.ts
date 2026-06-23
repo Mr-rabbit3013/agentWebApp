@@ -22,6 +22,12 @@ const router = createRouter({
           meta: { title: '仪表盘' },
         },
         {
+          path: 'test-history',
+          name: 'TestHistory',
+          component: () => import('@/views/TestHistoryView.vue'),
+          meta: { title: '测试历史' },
+        },
+        {
           path: 'documents',
           name: 'Documents',
           component: () => import('@/views/DocumentsView.vue'),

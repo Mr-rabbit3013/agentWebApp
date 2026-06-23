@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Upload, Document, Refresh, Promotion, Close,
@@ -82,6 +83,9 @@ import {
   type RobotSessionStatusData,
 } from '@/api/robotSessions'
 import { clearSimulatedRobots, fetchDevices, simulateRobots, type ClientDevice } from '@/api/devices'
+
+const route = useRoute()
+const router = useRouter()
 
 const apps = ref<AppIdRule[]>([])
 const selectedAppId = ref('')
@@ -484,8 +488,35 @@ async function loadApps() {
       await loadAppResources()
       await loadChatSession()
       startTestGroupPolling()
+      await tryOpenTestGroupFromQuery()
     }
   } catch { ElMessage.warning('加载应用列表失败') }
+}
+
+async function tryOpenTestGroupFromQuery() {
+  const groupId = String(route.query.testGroupId || '')
+  if (!groupId) return
+
+  const queryAppId = String(route.query.appId || '')
+  if (queryAppId && queryAppId !== selectedAppId.value) {
+    selectedAppId.value = queryAppId
+    selectedApp.value = apps.value.find((a) => a.id === queryAppId) || null
+    await loadAppResources()
+    await loadChatSession()
+    startTestGroupPolling()
+  }
+  if (!selectedAppId.value) return
+
+  try {
+    const { data } = await fetchTestGroups(selectedAppId.value, true)
+    const group = (data || []).find((g) => g.id === groupId)
+    if (group) {
+      openTestGroupDetail(group, 'plan')
+      router.replace({ path: '/test-hall' })
+    }
+  } catch {
+    /* ignore deep-link open failure */
+  }
 }
 
 onMounted(() => {
@@ -1607,6 +1638,9 @@ const testGroupDetailSelectedScenarioId = ref('')
 const testGroupDetailSelectedStepNo = ref(0)
 const testGroupDetailSelectedRoundPageNo = ref(1)
 const testGroupDetailActiveCaseId = ref('')
+const testGroupScriptListRef = ref<HTMLElement | null>(null)
+const testGroupScriptScrollStep = ref(0)
+const testGroupPlanViewGroupId = ref('')
 
 const testGroupPlanCases = computed(() => {
   const plan = testGroupDetailPlan.value
@@ -1668,6 +1702,7 @@ const TEST_GROUP_MAKE_DEAL_RULES =
 const testGroupRuntimeLoading = ref(false)
 const testGroupRuntimeData = ref<TestGroupRuntime | null>(null)
 const testGroupRuntimePollTimer = ref<ReturnType<typeof setInterval> | null>(null)
+const testGroupRuntimePollInFlight = ref(false)
 const testGroupSettingsVisible = ref(false)
 const testGroupSettingsFocusMembers = ref(false)
 const testGroupSettingsLoading = ref(false)
@@ -2365,7 +2400,7 @@ function startTestGroupPolling() {
   stopTestGroupPolling()
   if (!selectedAppId.value) return
   loadTestGroups(true)
-  testGroupPollTimer.value = setInterval(() => loadTestGroups(true), 4000)
+  testGroupPollTimer.value = setInterval(() => loadTestGroups(true), 8000)
 }
 
 function stopTestGroupPolling() {
@@ -2519,12 +2554,6 @@ function stepResultStatusLabel(status: string): string {
   return labels[status] || status || '—'
 }
 
-function isTestGroupStepCurrent(stepNo: number): boolean {
-  const sc = testGroupDetailDisplayScenario.value
-  if (!sc?.is_current || !sc.current_step) return false
-  return stepNo === sc.current_step
-}
-
 function isPlannedScriptSource(source: string): boolean {
   return source === 'scenario' || source === 'play_sequence' || source === 'robot_script'
 }
@@ -2602,6 +2631,73 @@ const testGroupDetailResultSteps = computed(() => {
   if (!scenario?.step_results?.length) return []
   return scenario.step_results
 })
+
+function getTestGroupStepResult(stepNo: number): TestGroupStepResult | null {
+  return testGroupDetailResultSteps.value.find((s) => s.step === stepNo) || null
+}
+
+function isTestGroupStepExecuting(stepNo: number): boolean {
+  const sc = testGroupDetailDisplayScenario.value
+  if (!sc || !stepNo) return false
+  const result = getTestGroupStepResult(stepNo)
+  if (result?.status === 'current') return true
+  if (sc.is_current && sc.current_step === stepNo) return true
+  return false
+}
+
+function testGroupStepItemClass(step: ScenarioTimelineStep): Record<string, boolean> {
+  const result = getTestGroupStepResult(step.step)
+  const status = result?.status || 'pending'
+  const executing = isTestGroupStepExecuting(step.step)
+  return {
+    'test-group-script-item--planned': isPlannedScriptSource(step.source),
+    'test-group-script-item--extension': !isPlannedScriptSource(step.source),
+    current: executing,
+    executing,
+    'status-done': status === 'done',
+    'status-pending': status === 'pending' && !executing,
+    'status-failed': status === 'failed',
+    active: testGroupDetailSelectedStepNo.value === step.step && !executing,
+  }
+}
+
+function scrollTestGroupScriptToStep(stepNo: number) {
+  if (!stepNo) return
+  nextTick(() => {
+    const root = testGroupScriptListRef.value
+    if (!root) return
+    const el = root.querySelector(`[data-script-step="${stepNo}"]`) as HTMLElement | null
+    el?.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' })
+  })
+}
+
+function followTestGroupExecutingStep(stepNo: number, opts?: { forceSelect?: boolean }) {
+  if (!stepNo) return
+  const running =
+    testGroupDetailGroup.value?.status === 'running' &&
+    testGroupDetailDisplayScenario.value?.is_current
+  if (!running && !opts?.forceSelect) return
+  if (stepNo !== testGroupScriptScrollStep.value || opts?.forceSelect) {
+    testGroupScriptScrollStep.value = stepNo
+    scrollTestGroupScriptToStep(stepNo)
+  }
+  testGroupDetailSelectedStepNo.value = stepNo
+}
+
+watch(
+  () => ({
+    step: testGroupDetailDisplayScenario.value?.current_step || 0,
+    running:
+      testGroupDetailVisible.value &&
+      testGroupDetailTab.value === 'plan' &&
+      testGroupDetailGroup.value?.status === 'running' &&
+      !!testGroupDetailDisplayScenario.value?.is_current,
+  }),
+  ({ step, running }) => {
+    if (!running || !step) return
+    followTestGroupExecutingStep(step)
+  },
+)
 
 const testGroupDetailRoleKeys = computed(() => {
   const hands = testGroupDetailDisplayScenario.value?.init_hands || {}
@@ -2718,6 +2814,7 @@ function syncTestGroupDetailRoundPageForScenario(scenarioId: string) {
 function selectTestGroupDetailScenario(scenarioId: string) {
   testGroupDetailSelectedScenarioId.value = scenarioId
   testGroupDetailSelectedStepNo.value = 0
+  testGroupScriptScrollStep.value = 0
   syncTestGroupDetailRoundPageForScenario(scenarioId)
   const sc = testGroupDetailPlan.value?.scenarios.find((s) => s.test_scenario_id === scenarioId)
   if (sc?.test_case_id) testGroupDetailActiveCaseId.value = sc.test_case_id
@@ -2726,6 +2823,7 @@ function selectTestGroupDetailScenario(scenarioId: string) {
 function onTestGroupScenarioRoundPageChange(roundPageNo: number) {
   testGroupDetailSelectedRoundPageNo.value = roundPageNo
   testGroupDetailSelectedStepNo.value = 0
+  testGroupScriptScrollStep.value = 0
 }
 
 function selectTestGroupPlayStep(stepNo: number) {
@@ -2734,11 +2832,11 @@ function selectTestGroupPlayStep(stepNo: number) {
 }
 
 async function loadTestGroupDetailPlan(silent = false) {
-  const group = testGroupDetailGroup.value
-  if (!group) return
+  const groupId = testGroupPlanViewGroupId.value || testGroupDetailGroup.value?.id
+  if (!groupId) return
   if (!silent) testGroupDetailPlanLoading.value = true
   try {
-    const { data } = await fetchTestGroupPlan(group.id)
+    const { data } = await fetchTestGroupPlan(groupId)
     const prevId = testGroupDetailSelectedScenarioId.value
     const prevRound = testGroupDetailSelectedRoundPageNo.value
     testGroupDetailPlan.value = {
@@ -2771,11 +2869,18 @@ async function loadTestGroupDetailPlan(silent = false) {
 function startTestGroupRuntimePolling() {
   stopTestGroupRuntimePolling()
   testGroupRuntimePollTimer.value = setInterval(async () => {
-    await loadTestGroupRuntime(true)
-    if (testGroupDetailTab.value === 'plan') {
-      await loadTestGroupDetailPlan(true)
+    if (testGroupRuntimePollInFlight.value) return
+    testGroupRuntimePollInFlight.value = true
+    try {
+      if (testGroupDetailTab.value === 'runtime') {
+        await loadTestGroupRuntime(true)
+      } else {
+        await loadTestGroupDetailPlan(true)
+      }
+    } finally {
+      testGroupRuntimePollInFlight.value = false
     }
-  }, 3000)
+  }, 5000)
 }
 
 function stopTestGroupRuntimePolling() {
@@ -2810,12 +2915,19 @@ function openTestGroupDetail(group: TestGroup, tab: 'plan' | 'runtime' = 'plan')
   testGroupDetailTab.value = tab
   testGroupDetailVisible.value = true
   testGroupDetailPlan.value = null
+  testGroupPlanViewGroupId.value = group.id
   testGroupDetailSelectedScenarioId.value = ''
   testGroupDetailSelectedStepNo.value = 0
   testGroupDetailSelectedRoundPageNo.value = 1
+  testGroupScriptScrollStep.value = 0
   testGroupRuntimeData.value = null
   stopTestGroupRuntimePolling()
-  loadTestGroupDetailPlan()
+  loadTestGroupDetailPlan().then(() => {
+    const step = testGroupDetailDisplayScenario.value?.current_step || 0
+    if (group.status === 'running' && step > 0) {
+      followTestGroupExecutingStep(step, { forceSelect: true })
+    }
+  })
   if (group.status === 'running') {
     if (tab === 'runtime') loadTestGroupRuntime()
     startTestGroupRuntimePolling()
@@ -2831,6 +2943,12 @@ function onTestGroupDetailTabChange(tab: string | number) {
   if (testGroupDetailGroup.value?.status === 'running') {
     if (name === 'runtime') loadTestGroupRuntime()
     startTestGroupRuntimePolling()
+    if (name === 'plan') {
+      nextTick(() => {
+        const step = testGroupDetailDisplayScenario.value?.current_step || 0
+        if (step > 0) followTestGroupExecutingStep(step, { forceSelect: true })
+      })
+    }
   } else {
     stopTestGroupRuntimePolling()
   }
@@ -2842,6 +2960,8 @@ function closeTestGroupDetail() {
   testGroupDetailGroup.value = null
   testGroupDetailPlan.value = null
   testGroupRuntimeData.value = null
+  testGroupScriptScrollStep.value = 0
+  testGroupPlanViewGroupId.value = ''
   testGroupDetailSelectedScenarioId.value = ''
   testGroupDetailSelectedStepNo.value = 0
   testGroupDetailActiveCaseId.value = ''
@@ -5212,21 +5332,32 @@ async function handleMockRobotRun() {
                         <span class="legend-extension">续出</span>
                       </p>
                       <p v-if="!testGroupDetailFullTimeline.length" class="resource-empty">暂无完整剧本</p>
-                      <ol v-else class="test-group-script-list">
+                      <ol
+                        v-else
+                        ref="testGroupScriptListRef"
+                        class="test-group-script-list"
+                      >
                         <li
                           v-for="step in testGroupDetailFullTimeline"
                           :key="step.id"
+                          :data-script-step="step.step"
                           class="test-group-script-item"
-                          :class="{
-                            'test-group-script-item--planned': isPlannedScriptSource(step.source),
-                            'test-group-script-item--extension': !isPlannedScriptSource(step.source),
-                            current: isTestGroupStepCurrent(step.step),
-                            active: testGroupDetailSelectedStepNo === step.step,
-                          }"
+                          :class="testGroupStepItemClass(step)"
                           @click="selectTestGroupPlayStep(step.step)"
                         >
                           <span class="test-group-script-step">#{{ step.step }}</span>
-                          <span class="test-group-script-tag">{{ fullPlaySourceLabel(step.source) }}</span>
+                          <span
+                            class="test-group-script-tag"
+                            :class="{
+                              current: isTestGroupStepExecuting(step.step),
+                              done: getTestGroupStepResult(step.step)?.status === 'done',
+                              pending: getTestGroupStepResult(step.step)?.status === 'pending',
+                            }"
+                          >{{ fullPlaySourceLabel(step.source) }}</span>
+                          <span
+                            v-if="isTestGroupStepExecuting(step.step)"
+                            class="test-group-script-running-tag"
+                          >执行中</span>
                           <span class="test-group-script-label">{{ timelineStepLabel(step) }}</span>
                         </li>
                       </ol>
@@ -5250,7 +5381,14 @@ async function handleMockRobotRun() {
                         </p>
 
                         <div class="test-group-compare-body">
-                          <template v-if="testGroupDetailSelectedStepResult?.status === 'done' || testGroupDetailSelectedStepResult?.status === 'current'">
+                          <template
+                            v-if="
+                              testGroupDetailSelectedStepResult?.before_screenshot_url
+                              || testGroupDetailSelectedStepResult?.after_screenshot_url
+                              || testGroupDetailSelectedStepResult?.status === 'done'
+                              || testGroupDetailSelectedStepResult?.status === 'current'
+                            "
+                          >
                             <div class="test-group-screenshot-row">
                               <div class="test-group-screenshot-box">
                                 <span class="test-group-screenshot-label">执行前</span>
@@ -6106,7 +6244,7 @@ async function handleMockRobotRun() {
 <style scoped>
 .test-hall {
   display: grid;
-  grid-template-columns: 1fr minmax(520px, 38vw);
+  grid-template-columns: 1fr minmax(480px, 36vw);
   height: calc(100vh - 56px);
   overflow: hidden;
   background: linear-gradient(160deg, #f0f2ff 0%, #fafbff 40%, #f5f7fa 100%);
@@ -8718,6 +8856,7 @@ async function handleMockRobotRun() {
   padding: 6px;
   overflow-y: auto;
   flex: 1;
+  scroll-behavior: smooth;
 }
 
 .test-group-script-item {
@@ -8726,26 +8865,67 @@ async function handleMockRobotRun() {
   border-radius: 6px;
   border: 1px solid transparent;
   font-size: 11px;
-  cursor: default;
+  cursor: pointer;
+  transition:
+    background-color 0.2s ease,
+    border-color 0.2s ease,
+    box-shadow 0.2s ease,
+    opacity 0.2s ease;
 }
 
-.test-group-script-item.current {
-  border-color: #60a5fa;
-  background: #eff6ff;
-  box-shadow: inset 3px 0 0 #2563eb;
+.test-group-script-item.current,
+.test-group-script-item.executing {
+  border-color: #2563eb;
+  background: linear-gradient(90deg, #dbeafe 0%, #eff6ff 100%);
+  box-shadow: 0 0 0 1px #93c5fd, inset 3px 0 0 #2563eb;
+  animation: test-group-step-pulse 1.8s ease-in-out infinite;
+}
+
+.test-group-script-item.executing .test-group-script-step {
+  color: #1d4ed8;
 }
 
 .test-group-script-item.active {
-  border-color: #c7d2fe;
+  border-color: #6366f1;
   background: #eef2ff;
+  box-shadow: inset 0 0 0 1px #6366f1;
 }
 
 .test-group-script-item.status-done {
-  opacity: 0.92;
+  opacity: 0.88;
 }
 
 .test-group-script-item.status-pending {
-  opacity: 0.65;
+  opacity: 0.72;
+}
+
+.test-group-script-item.status-failed {
+  border-color: #fca5a5;
+  background: #fef2f2;
+}
+
+.test-group-script-running-tag {
+  display: inline-block;
+  margin: 0 4px;
+  padding: 0 5px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 16px;
+  color: #1d4ed8;
+  background: #bfdbfe;
+  border-radius: 4px;
+  vertical-align: middle;
+}
+
+@keyframes test-group-step-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 1px #93c5fd, inset 3px 0 0 #2563eb;
+  }
+
+  50% {
+    box-shadow: 0 0 0 2px #60a5fa, inset 3px 0 0 #1d4ed8;
+  }
 }
 
 .test-group-script-step {

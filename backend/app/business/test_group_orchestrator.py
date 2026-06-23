@@ -116,11 +116,30 @@ class TestGroupOrchestrator:
                 await device_ws_manager.disconnect(member.device_id)
                 workers_disconnected += 1
 
-        RobotSessionService(self.db).clear_sessions_for_group(group_id)
-
         settings = _normalize_group_settings(
             group.settings if isinstance(group.settings, dict) else {}
         )
+        active = settings.get("active_round_deal")
+        if isinstance(active, dict):
+            full_seq = list(active.get("full_play_sequence") or [])
+            if full_seq:
+                snap = RobotSessionService.build_play_snapshot(group_id, full_seq)
+                scenario_id = str(active.get("scenario_id") or "")
+                await self.group_svc.archive_current_round(
+                    group_id,
+                    scenario_id=scenario_id,
+                    full_seq=full_seq,
+                    step_results=list(snap.get("step_results") or []),
+                    current_step=int(snap.get("current_step") or 0),
+                    status="failed",
+                )
+                group = await self.group_svc.get_by_id(group_id) or group
+                settings = _normalize_group_settings(
+                    group.settings if isinstance(group.settings, dict) else {}
+                )
+
+        RobotSessionService(self.db).clear_sessions_for_group(group_id)
+
         settings["stop_reason"] = reason or "测试已中断"
         settings["stopped_by_device_id"] = stopped_by_device_id.strip()
         settings["active_sessions"] = []
