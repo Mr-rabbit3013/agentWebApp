@@ -190,6 +190,7 @@ async def report_setup_event(
         message=body.message,
         robot_role_id=body.robot_role_id.strip(),
         device_id=body.device_id.strip(),
+        screenshot_url=body.screenshot_url.strip(),
     )
 
 

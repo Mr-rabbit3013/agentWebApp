@@ -13,6 +13,7 @@ import asyncio
 import json
 import threading
 import queue
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Generator, Literal
 
@@ -48,6 +49,19 @@ _cache_lock = threading.Lock()
 
 RETRIEVAL_K = 4
 MAX_HISTORY = 20
+SCENARIO_BUILD_MAX_WORKERS = 8
+SCENARIO_LLM_RETRIES = 2
+
+
+def _is_retryable_llm_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "timeout" in msg
+        or "timed out" in msg
+        or "429" in msg
+        or "rate limit" in msg
+        or "too many" in msg
+    )
 
 
 def normalize_openai_base_url(base_url: str) -> str:
@@ -228,19 +242,30 @@ class LLMService:
         user_template: str,
         q: queue.Queue,
         label: str,
+        *,
+        retries: int = SCENARIO_LLM_RETRIES,
     ):
         """非流式单次调用，完成后一次性写入队列（用于批量汇总展示）。"""
-        try:
-            llm = self._create_llm(streaming=False)
-            messages: list[BaseMessage] = [
-                SystemMessage(content=system_prompt),
-                HumanMessage(content=user_template),
-            ]
-            resp = llm.invoke(messages)
-            content = resp.content if isinstance(resp.content, str) else str(resp.content or "")
-            q.put((label, content))
-        except Exception as e:
-            q.put(("error", f"[{label}] {str(e)}"))
+        last_err: Exception | None = None
+        attempts = max(1, int(retries))
+        for attempt in range(attempts):
+            try:
+                llm = self._create_llm(streaming=False)
+                messages: list[BaseMessage] = [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=user_template),
+                ]
+                resp = llm.invoke(messages)
+                content = resp.content if isinstance(resp.content, str) else str(resp.content or "")
+                q.put((label, content))
+                return
+            except Exception as e:
+                last_err = e
+                if attempt < attempts - 1 and _is_retryable_llm_error(e):
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                break
+        q.put(("error", f"[{label}] {last_err}"))
 
     def generate_test_cases_parallel(
         self, app_id: str, rules_text: str = "", user_hint: str = ""
@@ -522,25 +547,37 @@ class LLMService:
             return
 
         q: queue.Queue = queue.Queue()
-        max_workers = min(total, 15)
+        max_workers = min(total, SCENARIO_BUILD_MAX_WORKERS)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = [
                 executor.submit(self._complete_one_prompt, sys_p, usr_p, q, label)
                 for sys_p, usr_p, label in build_tasks
             ]
-            completed_tasks = 0
-            while completed_tasks < total:
+            received = 0
+            while received < total:
                 try:
-                    label, value = q.get(timeout=0.2)
+                    label, value = q.get(timeout=1.0)
                 except queue.Empty:
                     if all(f.done() for f in futures):
-                        continue
+                        break
                     continue
-                completed_tasks += 1
+                received += 1
                 if label == "error":
                     yield (label, value)
                 else:
-                    yield ("progress", f"{completed_tasks}/{total}")
+                    yield ("progress", f"{received}/{total}")
+                    yield (label, value)
+
+            while True:
+                try:
+                    label, value = q.get_nowait()
+                except queue.Empty:
+                    break
+                received += 1
+                if label == "error":
+                    yield (label, value)
+                else:
+                    yield ("progress", f"{received}/{total}")
                     yield (label, value)
 
         yield ("done", str(total))

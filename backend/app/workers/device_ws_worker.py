@@ -30,7 +30,12 @@ from app.workers.robot_session_client import (
     normalize_robot_rpc,
 )
 from app.schemas.robot_sessions import ready_game_payload_for_robot
-from app.workers.robot_session_runner import DeviceContext, PendingSession, RobotSessionRunner
+from app.workers.robot_session_runner import (
+    DeviceContext,
+    PendingSession,
+    RobotSessionRunner,
+    _extract_screenshot_url,
+)
 from app.workers.worker_logging import get_worker_log_context, init_worker_logging
 
 
@@ -106,6 +111,13 @@ def _pick_pending_session(client: RobotSessionClient, device_id: str) -> Pending
     )
 
 
+def _screenshot_url_from_env(env: dict[str, Any]) -> str:
+    """Robot RPC envelope → data.screenshot_url。"""
+    data = env.get("data")
+    url = _extract_screenshot_url(data) if data is not None else ""
+    return url or _extract_screenshot_url(env)
+
+
 def _report_setup_event(
         client: RobotSessionClient,
         *,
@@ -115,6 +127,7 @@ def _report_setup_event(
         message: str = "ok",
         robot_role_id: str = "",
         device_id: str = "",
+        screenshot_url: str = "",
 ) -> None:
     if not session_id:
         return
@@ -126,6 +139,7 @@ def _report_setup_event(
             message=message,
             robot_role_id=robot_role_id,
             device_id=device_id,
+            screenshot_url=screenshot_url,
         )
     except Exception:
         pass
@@ -171,6 +185,7 @@ def _try_enter_game(
         message=env.get("message", ""),
     )
     role_id = str(data.get("robot_role_id") or "")
+    screenshot_url = _screenshot_url_from_env(env)
     if env.get("code") != 0:
         _report_setup_event(
             client,
@@ -180,6 +195,7 @@ def _try_enter_game(
             message=str(env.get("message") or "enter_game_hall failed"),
             robot_role_id=role_id,
             device_id=device_id,
+            screenshot_url=screenshot_url,
         )
         client.report_event(
             sid,
@@ -197,6 +213,7 @@ def _try_enter_game(
         message=str(env.get("message") or "ok"),
         robot_role_id=role_id,
         device_id=device_id,
+        screenshot_url=screenshot_url,
     )
     report = client.report_event(sid, phase="init_command")
     _emit(
@@ -266,6 +283,7 @@ def _try_into_room_and_mark(
             message=str(env.get("message") or "into_room failed"),
             robot_role_id=robot_role_id,
             device_id=device_id,
+            screenshot_url=_screenshot_url_from_env(env),
         )
         if session_id:
             client.report_event(
@@ -284,6 +302,7 @@ def _try_into_room_and_mark(
         message=str(env.get("message") or "ok"),
         robot_role_id=robot_role_id,
         device_id=device_id,
+        screenshot_url=_screenshot_url_from_env(env),
     )
     mark_resp = client.mark_into_room_turn_done(device_id, robot_role_id, session_id)
     _emit(
@@ -399,6 +418,7 @@ def _try_ready_game(
         message=env.get("message", ""),
     )
     role_id = str(data.get("robot_role_id") or "")
+    screenshot_url = _screenshot_url_from_env(env)
     if env.get("code") != 0:
         _report_setup_event(
             client,
@@ -408,6 +428,7 @@ def _try_ready_game(
             message=str(env.get("message") or "ready_game failed"),
             robot_role_id=role_id,
             device_id=device_id,
+            screenshot_url=screenshot_url,
         )
         client.report_event(
             sid,
@@ -425,6 +446,7 @@ def _try_ready_game(
         message=str(env.get("message") or "ok"),
         robot_role_id=role_id,
         device_id=device_id,
+        screenshot_url=screenshot_url,
     )
     report = client.report_event(sid, phase="perception_wait")
     _emit(

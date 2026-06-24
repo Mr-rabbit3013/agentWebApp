@@ -17,6 +17,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.schemas.chat import (
     ChatRecordSchema,
@@ -69,6 +70,23 @@ async def _prepare_llm(db: AsyncSession, app_id: str) -> tuple[LLMService, ChatS
             document_texts.extend(chunks)
 
     return LLMService(config=llm_config, document_texts=document_texts), chat_svc
+
+
+async def _prepare_llm_for_generation(db: AsyncSession, app_id: str) -> tuple[LLMService, ChatService]:
+    """场景/用例批量生成：读超时对齐 llm_request_timeout，避免模型配置 60s 过短。"""
+    llm_svc, chat_svc = await _prepare_llm(db, app_id)
+    floor = int(settings.llm_request_timeout or 900)
+    llm_svc.config.request_timeout = max(int(llm_svc.config.request_timeout or 0), floor)
+    return llm_svc, chat_svc
+
+
+def _is_per_tag_scenario_error(message: str) -> bool:
+    """形如 [case_id:tag_id] ... 的为单标签失败，不应中断整次 SSE。"""
+    text = (message or "").strip()
+    if not text.startswith("["):
+        return False
+    inner = text[1:].split("]", 1)[0]
+    return ":" in inner and bool(inner.strip())
 
 
 async def _ensure_session(db: AsyncSession, app_id: str, session_id: Optional[str]):
@@ -213,7 +231,7 @@ async def generate_test_cases(
     三路并行生成测试用例：正向 + 逆向 + 边界
     SSE 事件 type: active/follow/special/done/error
     """
-    llm_svc, _ = await _prepare_llm(db, payload.app_id)
+    llm_svc, _ = await _prepare_llm_for_generation(db, payload.app_id)
 
     # 加载规则
     rule_svc = GameRuleService(db)
@@ -363,7 +381,7 @@ async def generate_test_scenario(
             "card_type_examples": examples,
         })
 
-    llm_svc, _ = await _prepare_llm(db, payload.app_id)
+    llm_svc, _ = await _prepare_llm_for_generation(db, payload.app_id)
     app = await AppIdService(db).get_by_id(payload.app_id)
     app_deck_context = None
     if app:
@@ -405,9 +423,16 @@ async def generate_test_scenario(
         yield f"data: {json.dumps({'type': 'meta', 'total': 0, 'case_count': len(test_cases_payload), 'phase': 'planning'})}\n\n"
 
         while True:
-            kind, value = await q.get()
+            try:
+                kind, value = await asyncio.wait_for(q.get(), timeout=20.0)
+            except asyncio.TimeoutError:
+                yield ": heartbeat\n\n"
+                continue
             if kind == "error":
-                yield f"data: {json.dumps({'type': 'error', 'content': value})}\n\n"
+                if _is_per_tag_scenario_error(str(value)):
+                    yield f"data: {json.dumps({'type': 'tag_error', 'content': value})}\n\n"
+                else:
+                    yield f"data: {json.dumps({'type': 'error', 'content': value})}\n\n"
             elif kind == "meta_total":
                 total_tasks = int(value) if str(value).isdigit() else 0
                 yield f"data: {json.dumps({'type': 'meta', 'total': total_tasks, 'case_count': len(test_cases_payload), 'phase': 'building'})}\n\n"
@@ -455,7 +480,7 @@ async def generate_match_setup(
     根据主角/配角两套操作模版，生成对局前置初始化 JSON（非流式）。
     适用于斗地主、双扣、麻将等——通过 match_setup_config 配置具体操作池。
     """
-    llm_svc, _ = await _prepare_llm(db, payload.app_id)
+    llm_svc, _ = await _prepare_llm_for_generation(db, payload.app_id)
     rule_svc = GameRuleService(db)
     rules = await rule_svc.list_by_app(payload.app_id)
     rules_text_parts: list[str] = []

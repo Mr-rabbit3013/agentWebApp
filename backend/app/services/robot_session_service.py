@@ -23,6 +23,7 @@ from app.business.card_rank_match import (
     sort_card_enums,
 )
 from app.core.config import settings
+from app.core.database import AsyncSessionLocal
 from app.models import ClientDeviceModel, TestScenarioModel
 from app.schemas.deck_config import deck_config_from_app, AppDeckConfig
 from app.schemas.match_setup import dispatch_match_setup_to_robots
@@ -72,6 +73,40 @@ AUTO_COMPARE_SKIPPED = "auto_skipped"
 AUTO_COMPARE_NO_AFFORD = "auto_no_afford"
 AUTO_REASON_SKIPPED = "timeline_skipped"
 AUTO_REASON_NO_AFFORD = "auto_no_afford_skip"
+
+
+def _log_background_task_error(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.exception("robot session background task failed", exc_info=exc)
+
+
+def _schedule_background_task(coro) -> None:
+    """Fire-and-forget 后台任务（独立 DB 会话，不阻塞 Worker RPC）。"""
+    try:
+        task = asyncio.get_running_loop().create_task(coro)
+        task.add_done_callback(_log_background_task_error)
+    except RuntimeError:
+        logger.warning("no running event loop; skipping background task %s", coro)
+
+
+async def _persist_test_group_progress_background(state: RobotSessionState) -> None:
+    async with AsyncSessionLocal() as db:
+        await RobotSessionService(db)._persist_test_group_progress(state)
+
+
+async def _mark_played_background(
+    app_id: str,
+    items: list[dict[str, Any]],
+    scenario_id: str,
+) -> None:
+    if not app_id or not items:
+        return
+    async with AsyncSessionLocal() as db:
+        await CardTypePlayedService(db).mark_played(app_id, items, scenario_id=scenario_id)
+
 
 # 进程内会话缓存（文档 §9；生产可换 Redis）
 _SESSIONS: dict[str, "RobotSessionState"] = {}
@@ -997,6 +1032,7 @@ class RobotSessionService:
         message: str = "ok",
         robot_role_id: str = "",
         device_id: str = "",
+        screenshot_url: str = "",
     ) -> RobotRpcResponse[RobotSessionStatusData]:
         """Worker 上报 enter_game_hall / into_room / ready_game 等进房 RPC 结果。"""
         state = self.require_session(session_id)
@@ -1012,6 +1048,7 @@ class RobotSessionService:
                 session_id=session_id,
                 code=code,
                 message=message,
+                screenshot_url=screenshot_url,
             )
         return RobotRpcResponse(data=state.to_status())
 
@@ -1188,7 +1225,11 @@ class RobotSessionService:
         if state.action_index >= len(state.action_queue):
             return RobotRpcResponse(code=ROBOT_ERR_NO_PENDING_ACTION, message="no_pending_action", data=None)
 
-        stale_skipped = await self._advance_past_stale_queue_heads(state, session_id)
+        stale_skipped = await self._advance_past_stale_queue_heads(
+            state,
+            session_id,
+            persist_progress=False,
+        )
         if stale_skipped:
             logger.info(
                 "robot session %s advanced past %d stale queue item(s) before next-action",
@@ -1218,18 +1259,12 @@ class RobotSessionService:
                 data=None,
             )
 
-        action_id = f"act_{state.session_id}_step_{target_step}"
-
-        skipped = await self._prepare_timeline_before_step(
-            state,
-            target_step=target_step,
-            action_id=action_id,
-        )
-        if skipped:
+        global_skipped = self._sync_global_timeline_skips(state, target_step)
+        if global_skipped:
             logger.info(
-                "robot session %s prepared %d skipped step(s) before next-action step %s",
+                "robot session %s synced %d global skip(s) before next-action step %s",
                 session_id,
-                skipped,
+                global_skipped,
                 target_step,
             )
 
@@ -1309,6 +1344,8 @@ class RobotSessionService:
         self,
         state: RobotSessionState,
         session_id: str,
+        *,
+        persist_progress: bool = True,
     ) -> int:
         """
         跳步或手牌不同步后，跳过队首已落库或当前手牌无法打出的 Throw 步骤。
@@ -1344,7 +1381,7 @@ class RobotSessionService:
                     continue
             break
 
-        if skipped and (state.test_group_id or "").strip():
+        if skipped and persist_progress and (state.test_group_id or "").strip():
             await self._persist_test_group_progress(state)
         return skipped
 
@@ -1354,12 +1391,13 @@ class RobotSessionService:
         *,
         target_step: int,
         action_id: str,
+        persist_progress: bool = True,
     ) -> int:
         """本机队列跳步 + 全局时间轴跳步，并在有变更时落库测试组进度。"""
         own_skipped = self._sync_skipped_actions_before_report(state, action_id)
         global_skipped = self._sync_global_timeline_skips(state, target_step)
         total = own_skipped + global_skipped
-        if total > 0 and (state.test_group_id or "").strip():
+        if total > 0 and persist_progress and (state.test_group_id or "").strip():
             await self._persist_test_group_progress(state)
         return total
 
@@ -1440,6 +1478,7 @@ class RobotSessionService:
             state,
             target_step=reported_step,
             action_id=action_id,
+            persist_progress=False,
         )
         if skipped:
             logger.info(
@@ -1487,13 +1526,12 @@ class RobotSessionService:
                 played_cards,
             )
             if matched_library_items and state.app_id:
-                await CardTypePlayedService(self.db).mark_played(
-                    state.app_id,
-                    [
-                        {"card_type": m["type"], "item_id": m["item_id"]}
-                        for m in matched_library_items
-                    ],
-                    scenario_id=state.scenario_id,
+                played_items = [
+                    {"card_type": m["type"], "item_id": m["item_id"]}
+                    for m in matched_library_items
+                ]
+                _schedule_background_task(
+                    _mark_played_background(state.app_id, played_items, state.scenario_id)
                 )
 
         state.execution_steps.append(step_record)
@@ -1505,7 +1543,7 @@ class RobotSessionService:
         else:
             state.phase = "perception_wait"
 
-        await self._persist_test_group_progress(state)
+        _schedule_background_task(_persist_test_group_progress_background(state))
         state.touch()
         return RobotRpcResponse(
             data=RobotActionResultData(

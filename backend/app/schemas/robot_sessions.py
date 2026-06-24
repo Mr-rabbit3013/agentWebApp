@@ -310,6 +310,7 @@ class RobotSetupEventRequest(BaseModel):
     message: str = "ok"
     robot_role_id: str = ""
     device_id: str = ""
+    screenshot_url: str = ""
 
 
 class RobotPendingSessionData(BaseModel):

@@ -1468,6 +1468,9 @@ function startGenerateScenario() {
           [testCaseId]: { ...prevCase, [variant]: content },
         }
       },
+      onTagError: (message) => {
+        ElMessage.warning(message || '部分边界场景生成失败，可稍后重试该标签')
+      },
       onDone: async () => {
         scenarioGenerating.value = false
         scenarioAbort.value = null

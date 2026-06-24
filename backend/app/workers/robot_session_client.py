@@ -108,6 +108,7 @@ class RobotSessionClient:
         message: str = "ok",
         robot_role_id: str = "",
         device_id: str = "",
+        screenshot_url: str = "",
     ) -> dict[str, Any]:
         return self._request(
             "POST",
@@ -118,6 +119,7 @@ class RobotSessionClient:
                 "message": message,
                 "robot_role_id": robot_role_id,
                 "device_id": device_id,
+                "screenshot_url": screenshot_url,
             },
         )
 

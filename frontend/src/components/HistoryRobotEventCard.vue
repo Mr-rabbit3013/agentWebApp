@@ -87,8 +87,31 @@ function stepLabel() {
       </span>
     </div>
     <div class="history-robot-slot history-robot-slot--shots" :class="{ 'is-skipped': isSkipped() }">
-      <div v-if="ev.isSetup" class="history-robot-skip-shots">
+      <div v-if="ev.isSetup && !ev.afterUrl" class="history-robot-skip-shots">
         <span>进房 RPC 无截图</span>
+      </div>
+      <div v-else-if="ev.isSetup && ev.afterUrl" class="history-event-shots history-event-shots--robot history-event-shots--setup">
+        <div class="history-event-shot history-event-shot--robot history-event-shot--setup-full">
+          <span class="history-event-shot-label">执行截图</span>
+          <div class="history-shot-frame history-shot-frame--robot">
+            <div v-if="snapshotState(ev.id, 'after') === 'loading'" class="history-shot-loading">
+              <span class="history-shot-spinner" />
+              <span class="history-shot-loading-text">加载中</span>
+            </div>
+            <div v-else-if="snapshotState(ev.id, 'after') === 'error'" class="history-shot-error">
+              加载失败
+            </div>
+            <img
+              :ref="(el) => bindSnapshotImg(el as Element, ev.id, 'after')"
+              :src="resolveImageUrl(ev.afterUrl)"
+              alt="执行截图"
+              class="history-shot-img history-shot-img--robot"
+              :class="{ 'is-visible': snapshotState(ev.id, 'after') === 'loaded' }"
+              @load="onSnapshotLoad(ev.id, 'after')"
+              @error="onSnapshotError(ev.id, 'after')"
+            >
+          </div>
+        </div>
       </div>
       <div v-else-if="isSkipped()" class="history-robot-skip-shots">
         <span>跳过步骤无截图</span>
@@ -408,6 +431,14 @@ function stepLabel() {
   flex: 1 0 136px;
   min-height: 136px;
   max-height: 136px;
+}
+
+.history-event-shots--setup {
+  grid-template-columns: 1fr;
+}
+
+.history-event-shot--setup-full {
+  grid-column: 1 / -1;
 }
 
 .history-event-shots--robot {

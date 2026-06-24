@@ -1,4 +1,4 @@
-"""Worker 子进程统一日志：写入项目根目录 logs/，按日期、进程、对局分文件。"""
+"""Worker 子进程统一日志：写入项目根目录 logs/{date}/{HH-MM}/，按进程、对局分文件。"""
 
 from __future__ import annotations
 
@@ -12,8 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, TextIO
 
-_BACKEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-_PROJECT_ROOT = os.path.abspath(os.path.join(_BACKEND_ROOT, ".."))
+from app.core.log_paths import make_log_run_dir, resolve_logs_root
 
 _SAFE_NAME = re.compile(r"[^\w.\-]+", re.UNICODE)
 
@@ -25,22 +24,6 @@ def _sanitize(name: str, *, max_len: int = 64) -> str:
     if not cleaned:
         return "unknown"
     return cleaned[:max_len]
-
-
-def resolve_logs_root(log_dir: str | None = None) -> str:
-    if log_dir and log_dir.strip():
-        root = os.path.abspath(log_dir.strip())
-    else:
-        root = os.path.join(_PROJECT_ROOT, "logs")
-    os.makedirs(root, exist_ok=True)
-    return root
-
-
-def _date_dir(logs_root: str) -> str:
-    day = datetime.now().strftime("%Y-%m-%d")
-    path = os.path.join(logs_root, day)
-    os.makedirs(path, exist_ok=True)
-    return path
 
 
 class _StderrTee:
@@ -82,6 +65,7 @@ class WorkerLogContext:
     device_id: str
     pid: int
     logs_root: str
+    log_run_dir: str
     process_log_path: str
     _process_file: TextIO
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -143,7 +127,7 @@ class WorkerLogContext:
         sid = (session_id or "").strip()
         if not sid:
             return ""
-        day_path = _date_dir(self.logs_root)
+        day_path = self.log_run_dir
         sessions_dir = os.path.join(day_path, "sessions")
         os.makedirs(sessions_dir, exist_ok=True)
         fname = f"{_sanitize(sid)}_{_sanitize(self.device_id)}.log"
@@ -227,8 +211,8 @@ def init_worker_logging(*, device_id: str, log_dir: str | None = None) -> Worker
             return _context
 
         logs_root = resolve_logs_root(log_dir)
-        day_path = _date_dir(logs_root)
-        workers_dir = os.path.join(day_path, "workers")
+        log_run_dir = make_log_run_dir(logs_root)
+        workers_dir = os.path.join(log_run_dir, "workers")
         os.makedirs(workers_dir, exist_ok=True)
 
         pid = os.getpid()
@@ -241,6 +225,7 @@ def init_worker_logging(*, device_id: str, log_dir: str | None = None) -> Worker
             device_id=device_id,
             pid=pid,
             logs_root=logs_root,
+            log_run_dir=log_run_dir,
             process_log_path=process_log_path,
             _process_file=process_file,
         )

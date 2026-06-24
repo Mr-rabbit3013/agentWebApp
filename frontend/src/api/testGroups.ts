@@ -230,6 +230,7 @@ export interface TestGroupSetupEvent {
   session_id?: string
   status: 'done' | 'failed' | string
   message?: string
+  screenshot_url?: string
   source?: string
   recorded_at?: string
 }

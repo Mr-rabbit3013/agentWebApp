@@ -2,6 +2,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy import event
 
 from app.core.config import settings
+from app.core.logging_config import setup_api_database_logging
+
+setup_api_database_logging()
 
 engine = create_async_engine(
     settings.database_url,

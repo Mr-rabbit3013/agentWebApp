@@ -26,7 +26,7 @@ export interface ScenarioBoundaryTag {
 }
 
 export interface StreamEvent {
-  type: 'thinking' | 'answer' | 'active' | 'follow' | 'special' | 'scenario' | 'progress' | 'meta' | 'planner' | 'done' | 'error'
+  type: 'thinking' | 'answer' | 'active' | 'follow' | 'special' | 'scenario' | 'progress' | 'meta' | 'planner' | 'done' | 'error' | 'tag_error'
   content?: string
   variant?: string
   test_case_id?: string
@@ -148,6 +148,7 @@ export function streamGenerateScenario(
     onPlanner?: (testCaseId: string, tags: ScenarioBoundaryTag[]) => void
     onProgress?: (completed: number, total: number) => void
     onScenario: (testCaseId: string, variant: string, content: string) => void
+    onTagError?: (message: string) => void
     onDone: () => void
     onError: (err: string) => void
   },
@@ -196,6 +197,8 @@ export function streamGenerateScenario(
               handlers.onProgress?.(evt.completed, evt.total)
             } else if (evt.type === 'scenario' && evt.content && evt.test_case_id) {
               handlers.onScenario(evt.test_case_id, evt.variant || 'tag_1', evt.content)
+            } else if (evt.type === 'tag_error' && evt.content) {
+              handlers.onTagError?.(evt.content)
             } else if (evt.type === 'done') handlers.onDone()
             else if (evt.type === 'error') handlers.onError(evt.content || '')
           } catch { /* skip */ }

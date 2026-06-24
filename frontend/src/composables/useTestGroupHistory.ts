@@ -127,7 +127,7 @@ function buildSetupHistoryEvents(
       status: ev.status,
       compareResult: '',
       beforeUrl: '',
-      afterUrl: '',
+      afterUrl: ev.screenshot_url || '',
       autoSkipped: false,
       skipReason: '',
       isSetup: true,

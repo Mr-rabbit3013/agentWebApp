@@ -577,6 +577,7 @@ class TestGroupService:
         session_id: str = "",
         code: int = 0,
         message: str = "ok",
+        screenshot_url: str = "",
     ) -> None:
         """记录进房/准备等 RPC 事件到 active_round_deal.setup_events。"""
         group = await self.get_by_id(group_id)
@@ -594,6 +595,7 @@ class TestGroupService:
         actor_key = str(actor or "").strip()
         session_key = str(session_id or "").strip()
         status = "done" if int(code or 0) == 0 else "failed"
+        shot = str(screenshot_url or "").strip()
         for ev in events:
             if (
                 str(ev.get("method") or "") == method_key
@@ -603,22 +605,25 @@ class TestGroupService:
                 ev["status"] = status
                 ev["message"] = str(message or "")
                 ev["device_id"] = device_id.strip() or str(ev.get("device_id") or "")
+                if shot:
+                    ev["screenshot_url"] = shot
                 ev["recorded_at"] = _fmt_dt(_utcnow())
                 break
         else:
-            events.append(
-                {
-                    "order": SETUP_EVENT_ORDER.get(method_key, 99),
-                    "method": method_key,
-                    "actor": actor_key,
-                    "device_id": device_id.strip(),
-                    "session_id": session_key,
-                    "status": status,
-                    "message": str(message or ""),
-                    "source": "setup",
-                    "recorded_at": _fmt_dt(_utcnow()),
-                }
-            )
+            row: dict[str, Any] = {
+                "order": SETUP_EVENT_ORDER.get(method_key, 99),
+                "method": method_key,
+                "actor": actor_key,
+                "device_id": device_id.strip(),
+                "session_id": session_key,
+                "status": status,
+                "message": str(message or ""),
+                "source": "setup",
+                "recorded_at": _fmt_dt(_utcnow()),
+            }
+            if shot:
+                row["screenshot_url"] = shot
+            events.append(row)
         events.sort(key=lambda e: (int(e.get("order") or 99), str(e.get("actor") or "")))
         active["setup_events"] = events
         cfg["active_round_deal"] = active
@@ -1181,6 +1186,7 @@ class TestGroupService:
                         page_init_hands = dict(active_deal.get("init_hands") or {})
                         page_bottom = list(active_deal.get("bottom_cards") or [])
                         page_banker = active_deal.get("banker")
+                        page_setup_events = list(active_deal.get("setup_events") or [])
                     elif preview_full_seq:
                         page_full_seq = list(preview_full_seq)
                         page_init_hands = dict(preview_init_hands)
@@ -1193,7 +1199,6 @@ class TestGroupService:
                         snap = RobotSessionService.build_play_snapshot(group_id, page_full_seq)
                         page_current_step = int(snap.get("current_step") or 0)
                         page_step_results = list(snap.get("step_results") or [])
-                    page_setup_events = list(active_deal.get("setup_events") or [])
                     page_status = "running"
                 else:
                     planned = self._apply_planned_scenario_page(
