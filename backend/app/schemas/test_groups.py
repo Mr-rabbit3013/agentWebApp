@@ -74,12 +74,31 @@ class TestGroupOut(BaseModel):
 
 class TestGroupManualCreateRequest(BaseModel):
     app_id: str = Field(..., description="应用内部 ID（app_ids.id）")
-    device_ids: List[str] = Field(..., min_length=1, description="选中的机器人 device_id，数量须等于 App role_count")
+    device_ids: List[str] = Field(
+        default_factory=list,
+        description="（兼容）按选择顺序分配 role_id；与 members 二选一",
+    )
+    members: Optional[List[TestGroupMemberInput]] = Field(
+        None,
+        description="显式 role_id ↔ device_id 绑定，发牌与对局均按此座位",
+    )
     name: str = Field("", description="可选测试组名称")
 
     @model_validator(mode="after")
-    def _unique_devices(self) -> "TestGroupManualCreateRequest":
+    def _validate_binding(self) -> "TestGroupManualCreateRequest":
+        if self.members:
+            ids = [m.device_id.strip() for m in self.members]
+            roles = [m.role_id for m in self.members]
+            if any(not x for x in ids):
+                raise ValueError("members 中 device_id 不能为空")
+            if len(set(ids)) != len(ids):
+                raise ValueError("device_id 不能重复绑定")
+            if len(set(roles)) != len(roles):
+                raise ValueError("role_id 不能重复绑定")
+            return self
         ids = [d.strip() for d in self.device_ids if d and d.strip()]
+        if not ids:
+            raise ValueError("请提供 members 或 device_ids")
         if len(ids) != len(set(ids)):
             raise ValueError("device_ids 不能包含重复设备")
         self.device_ids = ids

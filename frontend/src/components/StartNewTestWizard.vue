@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { Close } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import type { AppIdRule } from '@/api/appIds'
 import { fetchAppIdRules } from '@/api/appIds'
@@ -21,6 +20,11 @@ import {
   savedScenarioPlaySteps,
   timelineStepLabel,
 } from '@/utils/testGroupPlan'
+import {
+  manualGroupMembersPayload,
+  manualGroupRoleIds,
+  useManualGroupRoleBinding,
+} from '@/composables/useManualGroupRoleBinding'
 
 const props = defineProps<{
   modelValue: boolean
@@ -50,7 +54,6 @@ const manualGroupDevices = ref<ClientDevice[]>([])
 const manualGroupKeyword = ref('')
 const manualGroupStatusFilter = ref('')
 const manualGroupSimFilter = ref<'all' | 'simulated' | 'real'>('all')
-const manualGroupSelectedIds = ref<string[]>([])
 
 const scenarioLibraryLoading = ref(false)
 const scenarioLibrary = ref<AppScenarioLibraryItem[]>([])
@@ -96,10 +99,17 @@ const filteredManualGroupDevices = computed(() => {
   })
 })
 
-const manualGroupSelectedDevices = computed(() =>
-  manualGroupSelectedIds.value
-    .map((id) => manualGroupDevices.value.find((d) => d.device_id === id))
-    .filter(Boolean) as ClientDevice[],
+const {
+  manualGroupRoleMembers,
+  resetManualGroupRoleMembers,
+  manualGroupDeviceOptionsForRole,
+  manualGroupRoleBindingComplete,
+  roleIdForDevice,
+} = useManualGroupRoleBinding(
+  manualGroupRoleCount,
+  manualGroupDevices,
+  manualGroupAssignedDeviceIds,
+  deviceEffectiveConnectionStatus,
 )
 
 const scenarioPickerCases = computed(() => {
@@ -209,44 +219,10 @@ function deviceEffectiveConnectionStatus(device: ClientDevice) {
   return device.connection_status || device.status || 'offline'
 }
 
-function isManualGroupDeviceDisabled(device: ClientDevice) {
+function isManualGroupDeviceUnavailable(device: ClientDevice) {
   if (manualGroupAssignedDeviceIds.value.has(device.device_id)) return true
   const st = deviceEffectiveConnectionStatus(device)
-  if (!['connected', 'connecting'].includes(st)) return true
-  if (
-    manualGroupSelectedIds.value.length >= manualGroupRoleCount.value
-    && !manualGroupSelectedIds.value.includes(device.device_id)
-  ) {
-    return true
-  }
-  return false
-}
-
-function toggleManualGroupDevice(deviceId: string, checked: boolean) {
-  if (checked) {
-    if (manualGroupSelectedIds.value.includes(deviceId)) return
-    if (manualGroupSelectedIds.value.length >= manualGroupRoleCount.value) {
-      ElMessage.warning(`最多选择 ${manualGroupRoleCount.value} 台机器人`)
-      return
-    }
-    manualGroupSelectedIds.value = [...manualGroupSelectedIds.value, deviceId]
-  } else {
-    manualGroupSelectedIds.value = manualGroupSelectedIds.value.filter((id) => id !== deviceId)
-  }
-}
-
-function onManualGroupRowClick(device: ClientDevice) {
-  if (isManualGroupDeviceDisabled(device) && !manualGroupSelectedIds.value.includes(device.device_id)) {
-    return
-  }
-  toggleManualGroupDevice(
-    device.device_id,
-    !manualGroupSelectedIds.value.includes(device.device_id),
-  )
-}
-
-function removeManualGroupSelection(deviceId: string) {
-  manualGroupSelectedIds.value = manualGroupSelectedIds.value.filter((id) => id !== deviceId)
+  return !['connected', 'connecting'].includes(st)
 }
 
 function pickerCaseSelectedCount(caseId: string): number {
@@ -357,7 +333,7 @@ function resetWizard() {
   manualGroupKeyword.value = ''
   manualGroupStatusFilter.value = ''
   manualGroupSimFilter.value = 'all'
-  manualGroupSelectedIds.value = []
+  resetManualGroupRoleMembers()
   scenarioKeyword.value = ''
   scenarioFilterStatus.value = ''
   scenarioPickerActiveCaseId.value = ''
@@ -388,15 +364,15 @@ async function handleCreateGroup() {
     ElMessage.warning('请选择测试应用')
     return
   }
-  if (manualGroupSelectedIds.value.length !== manualGroupRoleCount.value) {
-    ElMessage.warning(`请选择 ${manualGroupRoleCount.value} 台机器人`)
+  if (!manualGroupRoleBindingComplete.value) {
+    ElMessage.warning(`请为角色位 0~${manualGroupRoleCount.value - 1} 各指定一台机器人`)
     return
   }
   stepLoading.value = true
   try {
     const { data: group } = await createTestGroupManually({
       app_id: selectedAppId.value,
-      device_ids: [...manualGroupSelectedIds.value],
+      members: manualGroupMembersPayload(manualGroupRoleCount.value, manualGroupRoleMembers.value),
     })
     createdGroup.value = group
     ElMessage.success(`测试组「${group.name}」已创建`)
@@ -478,7 +454,7 @@ watch(
 )
 
 watch(selectedAppId, () => {
-  manualGroupSelectedIds.value = []
+  resetManualGroupRoleMembers()
 })
 </script>
 
@@ -512,8 +488,35 @@ watch(selectedAppId, () => {
       </div>
 
       <p v-if="selectedApp" class="manual-group-picker-hint">
-        需要选择 {{ manualGroupRoleCount }} 台机器人 · 按选择顺序分配绑定编号 0~{{ manualGroupRoleCount - 1 }}
+        为角色位 0~{{ manualGroupRoleCount - 1 }} 各指定一台机器人，发牌与对局均按此座位绑定
       </p>
+
+      <div class="manual-group-role-bindings">
+        <div class="manual-group-role-bindings-head">
+          <span>角色位绑定</span>
+        </div>
+        <div
+          v-for="roleId in manualGroupRoleIds(manualGroupRoleCount)"
+          :key="roleId"
+          class="manual-group-role-row"
+        >
+          <span class="manual-group-role-label">机器人 {{ roleId }}</span>
+          <el-select
+            v-model="manualGroupRoleMembers[roleId]"
+            placeholder="选择设备"
+            filterable
+            clearable
+            class="manual-group-role-select"
+          >
+            <el-option
+              v-for="d in manualGroupDeviceOptionsForRole(roleId)"
+              :key="d.device_id"
+              :label="`${d.device_name || d.device_id} (${d.device_id})`"
+              :value="d.device_id"
+            />
+          </el-select>
+        </div>
+      </div>
 
       <div class="manual-group-picker-toolbar">
         <el-input
@@ -537,44 +540,20 @@ watch(selectedAppId, () => {
         </el-radio-group>
       </div>
 
-      <div v-if="manualGroupSelectedDevices.length" class="manual-group-selected-panel">
-        <div class="manual-group-selected-head">
-          <span>已选 {{ manualGroupSelectedIds.length }}/{{ manualGroupRoleCount }}</span>
-          <span class="manual-group-selected-tip">按选择顺序分配 role_id</span>
-        </div>
-        <ul class="manual-group-selected-list">
-          <li v-for="(device, idx) in manualGroupSelectedDevices" :key="device.device_id">
-            <code>{{ idx }}</code>
-            <span class="manual-group-selected-name">{{ device.device_name || device.device_id }}</span>
-            <span class="manual-group-selected-id">{{ device.device_id }}</span>
-            <button type="button" class="manual-group-remove-btn" @click="removeManualGroupSelection(device.device_id)">
-              <el-icon><Close /></el-icon>
-            </button>
-          </li>
-        </ul>
-      </div>
-
       <div class="manual-group-list-head">
         <span>可选机器人（{{ filteredManualGroupDevices.length }}）</span>
       </div>
 
       <div v-if="filteredManualGroupDevices.length" class="manual-group-list">
-        <label
+        <div
           v-for="device in filteredManualGroupDevices"
           :key="device.device_id"
           class="manual-group-row"
           :class="{
-            selected: manualGroupSelectedIds.includes(device.device_id),
-            disabled: isManualGroupDeviceDisabled(device) && !manualGroupSelectedIds.includes(device.device_id),
+            selected: roleIdForDevice(device.device_id) !== null,
+            disabled: isManualGroupDeviceUnavailable(device),
           }"
-          @click="onManualGroupRowClick(device)"
         >
-          <el-checkbox
-            :model-value="manualGroupSelectedIds.includes(device.device_id)"
-            :disabled="isManualGroupDeviceDisabled(device) && !manualGroupSelectedIds.includes(device.device_id)"
-            @update:model-value="(v: boolean) => toggleManualGroupDevice(device.device_id, v)"
-            @click.stop
-          />
           <div class="manual-group-row-main">
             <div class="manual-group-row-title">
               <span class="manual-group-name">{{ device.device_name || device.device_id }}</span>
@@ -583,11 +562,15 @@ watch(selectedAppId, () => {
                 v-if="manualGroupAssignedDeviceIds.has(device.device_id)"
                 class="manual-group-tag manual-group-tag--busy"
               >已编组</span>
+              <span
+                v-else-if="roleIdForDevice(device.device_id) !== null"
+                class="manual-group-tag manual-group-tag--role"
+              >角色 {{ roleIdForDevice(device.device_id) }}</span>
               <span class="manual-group-status">{{ deviceEffectiveConnectionStatus(device) }}</span>
             </div>
             <p class="manual-group-meta">{{ device.device_id }} · {{ device.ip || '—' }}</p>
           </div>
-        </label>
+        </div>
       </div>
       <p v-else-if="!manualGroupDevicesLoading" class="manual-group-empty">
         {{ manualGroupDevices.length ? '无匹配机器人，请调整筛选条件' : '暂无已注册机器人' }}
@@ -762,10 +745,10 @@ watch(selectedAppId, () => {
         <el-button
           type="primary"
           :loading="stepLoading"
-          :disabled="manualGroupSelectedIds.length !== manualGroupRoleCount || !selectedAppId"
+          :disabled="!manualGroupRoleBindingComplete || !selectedAppId"
           @click="handleCreateGroup"
         >
-          创建编组并继续（{{ manualGroupSelectedIds.length }}/{{ manualGroupRoleCount }}）
+          创建编组并继续
         </el-button>
       </template>
       <template v-else-if="step === 1">

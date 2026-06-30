@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional
 
 from app.core.config import settings
+from app.core.log_paths import ensure_log_run_dir, LOG_RUN_DIR_ENV, resolve_logs_root
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,8 @@ def _worker_subprocess_env() -> dict[str, str]:
     path_sep = ";" if _IS_WINDOWS else ":"
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = workers_dir if not existing else f"{workers_dir}{path_sep}{existing}"
+    log_run_dir = ensure_log_run_dir(resolve_logs_root(settings.worker_logs_path))
+    env[LOG_RUN_DIR_ENV] = log_run_dir
     return env
 
 

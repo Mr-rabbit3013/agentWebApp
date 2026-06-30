@@ -173,10 +173,11 @@ async def manual_create_test_group(
     body: TestGroupManualCreateRequest,
     db: AsyncSession = Depends(get_db),
 ) -> TestGroupOut:
-    """手动选择机器人编组，按选择顺序分配绑定编号。"""
+    """手动选择机器人编组，按 members 或 device_ids 绑定角色位 0..N-1。"""
     group = await TestGroupOrchestrator(db).manual_create(
         body.app_id,
-        body.device_ids,
+        device_ids=body.device_ids if body.device_ids else None,
+        members=[m.model_dump() for m in body.members] if body.members else None,
         name=body.name.strip(),
     )
     refreshed = await TestGroupService(db).get_by_id(group.id)

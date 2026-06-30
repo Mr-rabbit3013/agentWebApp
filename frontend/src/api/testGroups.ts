@@ -78,7 +78,8 @@ export function fetchAppScenarioLibrary(appId: string) {
 
 export function createTestGroupManually(data: {
   app_id: string
-  device_ids: string[]
+  device_ids?: string[]
+  members?: { role_id: number; device_id: string }[]
   name?: string
 }) {
   return http.post<TestGroup>('/test-groups/manual-create', data)

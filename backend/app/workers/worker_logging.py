@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, TextIO
 
-from app.core.log_paths import make_log_run_dir, resolve_logs_root
+from app.core.log_paths import ensure_log_run_dir, resolve_logs_root
 
 _SAFE_NAME = re.compile(r"[^\w.\-]+", re.UNICODE)
 
@@ -211,7 +211,7 @@ def init_worker_logging(*, device_id: str, log_dir: str | None = None) -> Worker
             return _context
 
         logs_root = resolve_logs_root(log_dir)
-        log_run_dir = make_log_run_dir(logs_root)
+        log_run_dir = ensure_log_run_dir(logs_root)
         workers_dir = os.path.join(log_run_dir, "workers")
         os.makedirs(workers_dir, exist_ok=True)
 

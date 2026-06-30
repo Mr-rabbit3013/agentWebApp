@@ -3,8 +3,22 @@
 from app.business.card_library_deal import (
     build_full_deal_from_scenario,
     expand_library_cards_to_deal_ids,
+    expand_required_enums_to_deal_ids,
 )
-from app.core.automation_enums import card_enum_to_make_deal_id
+from app.core.automation_enums import card_enum_to_make_deal_id, make_deal_id_to_card_enum
+from app.business.card_rank_match import card_enum_to_rank_token
+
+
+def test_expand_required_enums_duplicate_rank():
+    """重复 Card_RQ 应展开为两张不同花色的 Q。"""
+    used: set[int] = set()
+    ids = expand_required_enums_to_deal_ids(
+        ["Card_RQ", "Card_BQ", "Card_RQ"],
+        used,
+    )
+    assert len(ids) == 3
+    ranks = [card_enum_to_rank_token(make_deal_id_to_card_enum(i)) for i in ids]
+    assert ranks.count("Q") == 3
 
 
 def test_expand_single_4_satisfied_by_existing_hand():
@@ -28,8 +42,8 @@ def test_expand_couple_4_with_one_in_hand():
     assert r4 not in ids
 
 
-def test_chair_seat_swaps_robot_1_and_2():
-    """三人局：机器人 1/2 发牌写入 Chair2/Chair1（对坐倒序）。"""
+def test_chair_seat_matches_robot_role():
+    """三人局：机器人 0/1/2 与 Chair0/Chair1/Chair2 一一对应。"""
     scenario = {
         "backend_payload": {
             "init_hands": {
@@ -49,9 +63,9 @@ def test_chair_seat_swaps_robot_1_and_2():
     payload, _meta = build_full_deal_from_scenario(scenario, app_id="test", played_item_ids=set())
     r5 = str(card_enum_to_make_deal_id("Card_R5"))
     r4 = str(card_enum_to_make_deal_id("Card_R4"))
-    assert r5 in payload["Chair2"].split("|")
-    assert r4 in payload["Chair1"].split("|")
-    assert payload["Banker"] == 2  # 机器人 1 地主 → Chair2
+    assert r5 in payload["Chair1"].split("|")
+    assert r4 in payload["Chair2"].split("|")
+    assert payload["Banker"] == 1  # 机器人 1 地主 → Chair1
 
 
 def test_build_deal_when_required_already_has_rank_for_library():

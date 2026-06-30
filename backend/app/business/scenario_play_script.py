@@ -302,15 +302,19 @@ def _cards_played_by_actor(steps: list[dict[str, Any]], actor: str) -> list[str]
 
 
 def _remove_cards(hand: list[str], cards: list[str]) -> list[str]:
-
-    remaining = list(hand)
-
-    for card in cards:
-
-        if card in remaining:
-
+    """从手牌扣牌；场景步骤牌面枚举可能与发牌花色不一致，按点数匹配。"""
+    if not cards:
+        return list(hand)
+    picked = assign_combo_enums_from_hand(list(hand), cards)
+    if picked:
+        remaining = list(hand)
+        for card in picked:
             remaining.remove(card)
-
+        return remaining
+    remaining = list(hand)
+    for card in cards:
+        if card in remaining:
+            remaining.remove(card)
     return remaining
 
 
@@ -986,6 +990,21 @@ def build_full_play_script(
 
 
     full_seq = normalized_base + extension
+
+    if payload:
+        from app.business.scenario_throw_validate import reconcile_play_sequence_with_hands
+
+        init_hands = {
+            str(role): hand_enums_from_deal_payload(payload, str(role), role_count=role_count)
+            for role in (fill_meta.get("roles") or {}).keys()
+        }
+        if not init_hands:
+            init_hands = {
+                str(r): hand_enums_from_deal_payload(payload, str(r), role_count=role_count)
+                for r in range(role_count)
+            }
+        full_seq = reconcile_play_sequence_with_hands(full_seq, init_hands)
+        extension = [s for s in full_seq if s.get("source") == "library_followup"]
 
     return {
 

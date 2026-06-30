@@ -220,6 +220,11 @@ class RobotPerceptionData(BaseModel):
     is_current_turn_role: bool = False
     current_turn: str = ""
     next_phase: SessionPhase = "perception_wait"
+    queue_head_step: int = 0
+    waiting_global_step: int = 0
+    unplayable_step: int = 0
+    missing_cards: List[str] = Field(default_factory=list)
+    fail_reason: str = ""
 
 
 class ScenarioStepRef(BaseModel):

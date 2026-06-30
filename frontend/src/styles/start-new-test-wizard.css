@@ -436,6 +436,48 @@
   flex-shrink: 0;
 }
 
+.manual-group-role-bindings {
+  margin-bottom: 14px;
+  padding: 12px;
+  border: 1px solid #e0e7ff;
+  border-radius: 8px;
+  background: #f8faff;
+}
+
+.manual-group-role-bindings-head {
+  font-size: 12px;
+  font-weight: 600;
+  color: #4338ca;
+  margin-bottom: 10px;
+}
+
+.manual-group-role-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.manual-group-role-row:last-child {
+  margin-bottom: 0;
+}
+
+.manual-group-role-label {
+  min-width: 72px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #4338ca;
+}
+
+.manual-group-role-select {
+  flex: 1;
+}
+
+.manual-group-tag--role {
+  color: #4338ca;
+  background: #eef2ff;
+}
+
 .manual-group-selected-panel {
   margin-bottom: 12px;
   padding: 10px 12px;

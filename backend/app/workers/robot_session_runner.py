@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -17,6 +18,8 @@ from app.workers.robot_session_client import (
     envelope_ok,
     normalize_robot_rpc,
 )
+
+_log = logging.getLogger(__name__)
 
 
 EmitFn = Callable[..., None]
@@ -68,6 +71,55 @@ _SCENE_CARD_RANKS = frozenset({"3", "4", "5", "6", "7", "8", "9", "X", "J", "Q",
 _SCENE_JOKER_TOKENS = frozenset({"L", "B"})
 
 
+def _perc_data_summary(data: dict[str, Any]) -> str:
+    if not data:
+        return "empty"
+    parts = [
+        f"need_action={data.get('need_action')}",
+        f"next_phase={data.get('next_phase')}",
+        f"is_current_turn_role={data.get('is_current_turn_role')}",
+        f"current_turn={data.get('current_turn')}",
+    ]
+    if data.get("queue_head_step"):
+        parts.append(f"queue_head_step={data.get('queue_head_step')}")
+    if data.get("waiting_global_step"):
+        parts.append(f"waiting_global_step={data.get('waiting_global_step')}")
+    if data.get("unplayable_step"):
+        parts.append(f"unplayable_step={data.get('unplayable_step')}")
+    if data.get("missing_cards"):
+        parts.append(f"missing_cards={data.get('missing_cards')}")
+    if data.get("fail_reason"):
+        parts.append(f"fail_reason={data.get('fail_reason')}")
+    return " ".join(parts)
+
+
+def _json_for_log(value: Any, *, max_len: int = 3000) -> str:
+    try:
+        text = json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        text = repr(value)
+    if len(text) > max_len:
+        return text[: max_len - 3] + "..."
+    return text
+
+
+def _log_turn_start_api(
+    step: str,
+    *,
+    session_id: str,
+    robot_role_id: str,
+    resp: Any,
+) -> None:
+    """出牌链路 HTTP/RPC 返回值（完整 envelope，便于 worker 日志排错）。"""
+    _log.info(
+        "turn_start api %s session=%s role=%s resp=%s",
+        step,
+        session_id,
+        robot_role_id,
+        _json_for_log(resp),
+    )
+
+
 def card_enum_to_scene_token(card: str) -> str:
     """Backend Card_* / 牌库 token → Robot 牌面编码（3~9, X, J, Q, K, A, 2, L, B）。"""
     key = (card or "").strip()
@@ -94,6 +146,62 @@ def card_enum_to_scene_token(card: str) -> str:
         return normalized
 
     return key
+
+
+def scene_token_to_card_enum(token: str) -> str:
+    """感知牌面编码 → Backend Card 枚举（兜底出牌落库用）。"""
+    t = (token or "").strip().upper()
+    if t == "L":
+        return "Card_BL"
+    if t == "B":
+        return "Card_RB"
+    if t == "X":
+        return "Card_RX"
+    if t in _SCENE_CARD_RANKS:
+        return f"Card_R{t}"
+    return f"Card_{t}" if t else "Card_R3"
+
+
+def first_perception_scene_token(event: ReversalEvent) -> str | None:
+    """从 TURN_START 感知 extra 取 my_hand 第一张牌（无则 cards 列表首项）。"""
+    classified = event.extra.get("classified_cards")
+    if isinstance(classified, dict):
+        my_hand = classified.get("my_hand") or []
+        if my_hand:
+            token = str(my_hand[0]).strip().upper()
+            if token:
+                return token
+    raw_cards = event.extra.get("cards") or []
+    if raw_cards:
+        token = str(raw_cards[0]).strip().upper()
+        if token:
+            return token
+    return None
+
+
+def build_perception_fallback_action(
+    session_id: str,
+    event: ReversalEvent,
+    perc_data: dict[str, Any],
+) -> dict[str, Any] | None:
+    """剧本/手牌不一致时，用感知第一张手牌构造兜底出牌动作。"""
+    token = first_perception_scene_token(event)
+    if not token:
+        return None
+    step = int(
+        perc_data.get("queue_head_step")
+        or perc_data.get("unplayable_step")
+        or 0
+    )
+    action_id = f"act_{session_id}_step_{step}" if step else f"act_{session_id}_fallback"
+    return {
+        "action_id": action_id,
+        "step": step,
+        "command": "Btn_Throw",
+        "cards": [scene_token_to_card_enum(token)],
+        "fallback_from_perception": True,
+        "scene_token": token,
+    }
 
 
 def cards_to_scene_encoding(cards: list[str]) -> str:
@@ -385,6 +493,12 @@ class RobotSessionRunner:
         def _on_done(done_future: Future) -> None:
             try:
                 result_resp = done_future.result()
+                _log_turn_start_api(
+                    "POST /actions/result",
+                    session_id=session_id,
+                    robot_role_id=str(result_body.get("robot_role_id") or ""),
+                    resp=result_resp,
+                )
                 self.emit(
                     "session",
                     session_id=session_id,
@@ -547,6 +661,12 @@ class RobotSessionRunner:
                     robot_role_id,
                     event,
                 )
+                _log.info(
+                    "EVENT_GAME_TURN_START handled session=%s role=%s keep_running=%s",
+                    session_id,
+                    robot_role_id,
+                    keep_running,
+                )
                 self._notify_reversal_handled(session_id)
 
             elif res_id == EVENT_GAME_OVER:
@@ -605,16 +725,40 @@ class RobotSessionRunner:
             raw=event.raw,
         )
         perc_resp = self.client.report_perception(session_id, perc_body)
+        _log_turn_start_api(
+            "POST /perception",
+            session_id=session_id,
+            robot_role_id=robot_role_id,
+            resp=perc_resp,
+        )
         if not envelope_ok(perc_resp):
+            code = perc_resp.get("code", 2003)
+            message = str(perc_resp.get("message") or "report perception failed")
+            _log.warning(
+                "turn_start perception HTTP failed session=%s role=%s action=%s code=%s message=%s",
+                session_id,
+                robot_role_id,
+                event.action_type,
+                code,
+                message,
+            )
             self.emit(
                 "session",
                 session_id=session_id,
                 phase="failed",
-                code=perc_resp.get("code", 2003),
-                message=str(perc_resp.get("message") or "report perception failed"),
+                code=code,
+                message=message,
             )
             return False, {}
-        return True, envelope_data(perc_resp) or {}
+        perc_data = envelope_data(perc_resp) or {}
+        _log.info(
+            "turn_start perception OK session=%s role=%s action=%s %s",
+            session_id,
+            robot_role_id,
+            event.action_type,
+            _perc_data_summary(perc_data),
+        )
+        return True, perc_data
 
     def _handle_game_over(self, session_id: str, robot_role_id: str, event: ReversalEvent) -> bool:
         ok, perc_data = self._report_perception_for_event(session_id, robot_role_id, event)
@@ -689,36 +833,145 @@ class RobotSessionRunner:
         """
         # 等待上一轮动作结果落库完成，避免与 get_next_action 跳步逻辑冲突
         self._wait_pending_action_persist(session_id)
+        _log.info(
+            "turn_start begin session=%s role=%s event=%s cards=%d",
+            session_id,
+            robot_role_id,
+            event.action_type,
+            len(event.extra.get("cards") or []),
+        )
 
         # 1. 上报感知（必须同步：需 need_action / next_phase 才能决定是否出牌）
         ok, perc_data = self._report_perception_for_event(session_id, robot_role_id, event)
         if not ok:
-            return False
-
-        next_phase = str(perc_data.get("next_phase") or "perception_wait")
-        if next_phase == "completed":
-            self._report_event(session_id, phase="completed")
-            return False
-        if next_phase == "failed":
-            return False
-        if not perc_data.get("need_action"):
-            return True
-
-        # 2. 获取本步应出牌/事件
-        action_resp = self.client.get_next_action(session_id, robot_role_id)
-        if not envelope_ok(action_resp):
-            if int(action_resp.get("code", 0)) == 2004:
-                return True
-            self._report_event(
+            _log.warning(
+                "turn_start exit: perception_not_ok session=%s role=%s",
                 session_id,
-                phase="failed",
-                code=int(action_resp.get("code") or 2004),
-                message=str(action_resp.get("message") or "get next-action failed"),
+                robot_role_id,
             )
             return False
 
+        next_phase = str(perc_data.get("next_phase") or "perception_wait")
+        need_action = bool(perc_data.get("need_action"))
+        if next_phase == "completed":
+            _log.info(
+                "turn_start exit: next_phase=completed session=%s role=%s %s",
+                session_id,
+                robot_role_id,
+                _perc_data_summary(perc_data),
+            )
+            self._report_event(session_id, phase="completed")
+            return False
+
+        fail_reason = str(perc_data.get("fail_reason") or "")
+        if fail_reason or next_phase == "failed":
+            if self._try_perception_fallback_play(
+                session_id,
+                robot_role_id,
+                event,
+                perc_data,
+                reason=fail_reason or next_phase,
+            ):
+                return True
+            if next_phase == "failed":
+                _log.warning(
+                    "turn_start exit: next_phase=failed session=%s role=%s %s",
+                    session_id,
+                    robot_role_id,
+                    _perc_data_summary(perc_data),
+                )
+                return False
+            _log.info(
+                "turn_start exit: unplayable fallback skipped session=%s role=%s %s",
+                session_id,
+                robot_role_id,
+                _perc_data_summary(perc_data),
+            )
+            return True
+
+        if not need_action:
+            _log.info(
+                "turn_start exit: need_action=false session=%s role=%s %s "
+                "(skip get_next_action, wait next reversal)",
+                session_id,
+                robot_role_id,
+                _perc_data_summary(perc_data),
+            )
+            return True
+
+        _log.info(
+            "turn_start proceed get_next_action session=%s role=%s %s",
+            session_id,
+            robot_role_id,
+            _perc_data_summary(perc_data),
+        )
+
+        # 2. 获取本步应出牌/事件
+        action_resp = self.client.get_next_action(session_id, robot_role_id)
+        _log_turn_start_api(
+            "GET /next-action",
+            session_id=session_id,
+            robot_role_id=robot_role_id,
+            resp=action_resp,
+        )
+        if not envelope_ok(action_resp):
+            code = int(action_resp.get("code", 0))
+            message = str(action_resp.get("message") or "get next-action failed")
+            if code == 2004:
+                _log.info(
+                    "turn_start exit: get_next_action code=2004 (no action) session=%s role=%s message=%s",
+                    session_id,
+                    robot_role_id,
+                    message,
+                )
+                return True
+            if self._try_perception_fallback_play(
+                session_id,
+                robot_role_id,
+                event,
+                perc_data,
+                reason=message,
+            ):
+                return True
+            if code == 2005:
+                _log.warning(
+                    "turn_start exit: unplayable action (no fallback) session=%s role=%s message=%s",
+                    session_id,
+                    robot_role_id,
+                    message,
+                )
+                return True
+            _log.warning(
+                "turn_start exit: get_next_action failed session=%s role=%s code=%s message=%s",
+                session_id,
+                robot_role_id,
+                code,
+                message,
+            )
+            self._report_event(
+                session_id,
+                phase="perception_wait",
+                code=code or 2004,
+                message=message,
+            )
+            return True
+
         action = envelope_data(action_resp)
         if not action:
+            if self._try_perception_fallback_play(
+                session_id,
+                robot_role_id,
+                event,
+                perc_data,
+                reason="empty next-action data",
+            ):
+                return True
+            _log.info(
+                "turn_start exit: get_next_action empty data session=%s role=%s resp=%s",
+                session_id,
+                robot_role_id,
+                json.dumps(action_resp, ensure_ascii=False)[:500],
+            )
             return True
 
         self.emit(
@@ -733,9 +986,46 @@ class RobotSessionRunner:
 
         # 3~4. 转化 payload → execute_scene_action → report_action_result（device_id=本机注册 ID）
         if not self._execute_action(session_id, robot_role_id, action, event):
+            _log.warning(
+                "turn_start exit: execute_action failed session=%s role=%s action_id=%s command=%s",
+                session_id,
+                robot_role_id,
+                action.get("action_id"),
+                action.get("command"),
+            )
             return False
 
+        _log.info(
+            "turn_start done session=%s role=%s action_id=%s command=%s",
+            session_id,
+            robot_role_id,
+            action.get("action_id"),
+            action.get("command"),
+        )
         return True
+
+    def _try_perception_fallback_play(
+        self,
+        session_id: str,
+        robot_role_id: str,
+        event: ReversalEvent,
+        perc_data: dict[str, Any],
+        *,
+        reason: str = "",
+    ) -> bool:
+        """剧本不可出时，用感知 my_hand 首牌兜底出牌，避免 TURN_START 空转。"""
+        action = build_perception_fallback_action(session_id, event, perc_data)
+        if not action:
+            return False
+        _log.warning(
+            "turn_start perception fallback play session=%s role=%s reason=%s token=%s action_id=%s",
+            session_id,
+            robot_role_id,
+            reason,
+            action.get("scene_token"),
+            action.get("action_id"),
+        )
+        return self._execute_action(session_id, robot_role_id, action, event)
 
     def _execute_action(
         self,
@@ -773,6 +1063,12 @@ class RobotSessionRunner:
             params=[payload_json],
             emit_method="execute_scene_action",
         )
+        _log_turn_start_api(
+            "RPC execute_scene_action",
+            session_id=session_id,
+            robot_role_id=robot_role_id,
+            resp=exec_env,
+        )
 
         exec_data = exec_env.get("data") if isinstance(exec_env.get("data"), dict) else {}
         after_snapshot = _build_after_snapshot_from_execute(exec_env)
@@ -792,10 +1088,18 @@ class RobotSessionRunner:
         if exec_env.get("code") != 0:
             result_body["error"] = str(exec_env.get("message") or "execute failed")
 
+        rpc_failed = int(exec_env.get("code") or 0) != 0
         self._submit_action_result_persist(
             session_id,
             action_id,
             result_body,
             executed_action=str(rpc_payload.get("action") or ""),
         )
-        return exec_env.get("code") == 0
+        if rpc_failed:
+            _log.warning(
+                "execute_scene_action RPC failed session=%s action_id=%s (result queued, session continues): %s",
+                session_id,
+                action_id,
+                result_body.get("error") or exec_env.get("message"),
+            )
+        return True

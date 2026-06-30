@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
 
 from app.core.automation_enums import (
     MAKE_DEAL_DECK_SIZE,
@@ -223,6 +223,62 @@ def combo_enums_for_library_item(combo_deal_ids: list[int], cards_str: str) -> l
     if combo_deal_ids:
         return [make_deal_id_to_card_enum(int(i)) for i in combo_deal_ids]
     return library_cards_str_to_card_enums(cards_str)
+
+
+def expand_required_enums_to_deal_ids(
+    card_enums: Sequence[str],
+    used: set[int],
+    *,
+    deck_count: int = 1,
+) -> list[int]:
+    """
+    将场景必要牌 Card_* 列表展开为造牌 ID，保留同点数多张（如两个 Card_RQ → 两张 Q）。
+
+    单枚举 Card_RQ / Card_BQ 仅映射一个花色；重复出现时会从该 rank 的牌池取不同 ID。
+    """
+    from app.core.automation_enums import card_enum_to_make_deal_id
+
+    result: list[int] = []
+    rank_usage: dict[str, int] = {}
+
+    for raw in card_enums:
+        key = str(raw or "").strip()
+        if not key:
+            continue
+        try:
+            primary = card_enum_to_make_deal_id(key, deck=1 if deck_count < 2 else 2)
+        except ValueError:
+            continue
+
+        rank = _deal_id_to_rank(primary)
+        if not rank:
+            result.append(primary)
+            continue
+
+        idx = rank_usage.get(rank, 0)
+        pool = _rank_to_deck_ids(rank, deck_count)
+        chosen: int | None = None
+        occupied = used | set(result)
+        if primary not in occupied:
+            chosen = primary
+        elif idx < len(pool):
+            for cid in pool[idx:]:
+                if cid not in occupied:
+                    chosen = cid
+                    break
+        if chosen is None:
+            for cid in pool:
+                if cid not in occupied:
+                    chosen = cid
+                    break
+        if chosen is None:
+            raise ValueError(
+                f"必要牌 {key!r}（rank {rank}）在已分配牌中已无可用牌号"
+            )
+        result.append(chosen)
+        rank_usage[rank] = idx + 1
+
+    return result
 
 
 def expand_library_cards_to_deal_ids(
@@ -537,7 +593,15 @@ def build_full_deal_from_scenario(
     role_required: dict[str, tuple[list[str], list[int]]] = {}
     for role in params.role_keys:
         required_enums = [str(c) for c in (init_hands.get(role) or init_hands.get(f"Chair{role}") or [])]
-        required_ids = card_enums_to_make_deal_ids(required_enums) if required_enums else []
+        required_ids = (
+            expand_required_enums_to_deal_ids(
+                required_enums,
+                used_ids,
+                deck_count=params.deck_count,
+            )
+            if required_enums
+            else []
+        )
         role_required[role] = (required_enums, required_ids)
 
     for role in params.role_keys:
@@ -577,7 +641,10 @@ def build_full_deal_from_scenario(
                 }
             )
 
-        hand_ids = list(dict.fromkeys(required_ids + [c for c in combo_ids if c not in required_ids]))
+        hand_ids = list(required_ids)
+        for c in combo_ids:
+            if c not in hand_ids:
+                hand_ids.append(c)
         hand_ids = _fill_to_size(hand_ids, params.hand_size, used_ids, params.full_deck_ids)
         used_ids.update(hand_ids)
         chair_seat = robot_role_to_chair_seat(role, params.role_count)
@@ -643,6 +710,7 @@ def build_full_deal_from_scenario(
         "Banker": banker_chair,
         "roomId": room_id,
     }
+
     return payload, fill_meta
 
 

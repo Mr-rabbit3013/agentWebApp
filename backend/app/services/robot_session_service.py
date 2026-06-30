@@ -480,6 +480,16 @@ def _build_global_timeline_skipped_record(step: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _execution_step_counts_globally(rec: dict[str, Any]) -> bool:
+    """本机 execution_steps 记录是否计入全局已完成步骤。"""
+    if not rec.get("auto_skipped"):
+        return True
+    command = str(rec.get("command") or "")
+    if command in ("Btn_Throw", "Throw"):
+        return False
+    return True
+
+
 def _collect_group_completed_step_nos(test_group_id: str) -> set[int]:
     """汇总测试组内各会话已落库或已标记跳过的全局步骤号。"""
     gid = test_group_id.strip()
@@ -490,6 +500,8 @@ def _collect_group_completed_step_nos(test_group_id: str) -> set[int]:
         if (session.test_group_id or "").strip() != gid:
             continue
         for rec in session.execution_steps:
+            if not _execution_step_counts_globally(rec):
+                continue
             step_no = int(rec.get("step") or 0)
             if step_no:
                 done.add(step_no)
@@ -520,6 +532,8 @@ def _completed_global_steps(state: RobotSessionState) -> set[int]:
     gid = (state.test_group_id or "").strip()
     done = _collect_group_completed_step_nos(gid) if gid else set()
     for rec in state.execution_steps:
+        if not _execution_step_counts_globally(rec):
+            continue
         sn = int(rec.get("step") or 0)
         if sn:
             done.add(sn)
@@ -554,9 +568,9 @@ def _global_step_blocker(state: RobotSessionState, target_step: int) -> int | No
     """
     若 target_step 之前仍有阻塞性未完成步骤，返回最小 step 号。
 
-    - 任意 Throw 未完成：全员阻塞
+    - 他人 Throw 未完成：配角全员阻塞；主角在对应 Worker 仍排队执该步时阻塞
     - 配角机器人：任意未完成步骤均阻塞（禁止抢跑）
-    - 主角：本角色未完成步、紧邻的他人步骤（last_done+1）阻塞；远端他人 Pass 由 skip 补记
+    - 主角：本角色未完成步、紧邻的他人步骤（last_done+1）阻塞；远端他人 Pass/Throw 由 skip 补记
     """
     full_seq = state.full_play_sequence
     if not full_seq or target_step <= 0:
@@ -584,6 +598,9 @@ def _global_step_blocker(state: RobotSessionState, target_step: int) -> int | No
         cmd = _global_step_command(step)
 
         if _is_throw_command(cmd):
+            if is_protagonist and actor != my_role:
+                if not _another_session_pending_global_step(gid, sn, actor):
+                    continue
             return sn
 
         if not is_protagonist:
@@ -627,6 +644,45 @@ def _can_global_skip_pass_step(
 
     cmd = _global_step_command(step)
     if _is_throw_command(cmd) or not _is_passive_command(cmd):
+        return False
+
+    gid = (state.test_group_id or "").strip()
+    if _another_session_pending_global_step(gid, sn, actor):
+        return False
+
+    return True
+
+
+def _can_global_skip_stale_throw_step(
+    state: RobotSessionState,
+    step: dict[str, Any],
+    *,
+    target_step: int,
+    completed: set[int],
+) -> bool:
+    """
+    主角推进时，是否可将「他人 Throw 已在局内发生、但未落库」补记为全局跳过。
+
+    对应 Worker 仍将 step 作为队首待执行时不跳过。
+    """
+    if not isinstance(step, dict):
+        return False
+    sn = int(step.get("step") or 0)
+    if sn <= 0 or sn >= target_step or sn in completed:
+        return False
+
+    my_role = str(state.robot_role_id)
+    if my_role != str(state.scene_role_id or my_role):
+        return False
+    if _actor_for_global_step(state.full_play_sequence, target_step) != my_role:
+        return False
+
+    actor = str(step.get("actor") or "")
+    if actor == my_role:
+        return False
+
+    cmd = _global_step_command(step)
+    if not _is_throw_command(cmd):
         return False
 
     gid = (state.test_group_id or "").strip()
@@ -682,6 +738,33 @@ def _sync_passive_skips_before_own_turn_start(state: RobotSessionState, target_s
     skipped = 0
     for step in sorted(full_seq, key=lambda x: int(x.get("step") or 0)):
         if not _can_skip_passive_before_own_turn_start(
+            state,
+            step,
+            target_step=target_step,
+            completed=completed,
+        ):
+            continue
+        step_no = int(step.get("step") or 0)
+        if step_no in state.timeline_skipped_steps:
+            continue
+        state.timeline_skipped_steps[step_no] = _build_global_timeline_skipped_record(step)
+        completed.add(step_no)
+        skipped += 1
+    return skipped
+
+
+def _sync_stale_global_throws_before_own_turn_start(state: RobotSessionState, target_step: int) -> int:
+    """TURN_START 触发：补记目标步之前他人已在局内完成的 Throw 为全局跳过。"""
+    if target_step <= 0:
+        return 0
+    full_seq = state.full_play_sequence
+    if not full_seq:
+        return 0
+
+    completed = _completed_global_steps(state)
+    skipped = 0
+    for step in sorted(full_seq, key=lambda x: int(x.get("step") or 0)):
+        if not _can_global_skip_stale_throw_step(
             state,
             step,
             target_step=target_step,
@@ -1158,41 +1241,70 @@ class RobotSessionService:
             "",
         )
 
+        queue_head_step = 0
+        waiting_global_step = 0
+        unplayable_step = 0
+        missing_cards: list[str] = []
+        fail_reason = ""
+
+        if has_pending:
+            head = state.action_queue[state.action_index]
+            queue_head_step = int(head.get("step") or state.action_index + 1)
+
+        if (
+            has_pending
+            and action_type == "EVENT_GAME_TURN_START"
+            and is_my_turn
+            and _actor_for_global_step(state.full_play_sequence, queue_head_step)
+            == str(state.robot_role_id)
+        ):
+            passive_skipped = _sync_passive_skips_before_own_turn_start(state, queue_head_step)
+            throw_skipped = _sync_stale_global_throws_before_own_turn_start(state, queue_head_step)
+            if passive_skipped or throw_skipped:
+                logger.info(
+                    "robot session %s TURN_START: auto-skipped %d passive + %d throw step(s) before %s",
+                    session_id,
+                    passive_skipped,
+                    throw_skipped,
+                    queue_head_step,
+                )
+
         if need_action and has_pending:
             head = state.action_queue[state.action_index]
-            head_step = int(head.get("step") or state.action_index + 1)
+            head_step = queue_head_step
+            head_command = str(head.get("command") or "")
+            head_cards = [str(c) for c in (head.get("cards") or [])]
+
             blocker = self._global_step_blocker_for_state(state, head_step)
             if blocker is not None:
                 need_action = False
+                waiting_global_step = blocker
                 logger.info(
                     "robot session %s perception blocked: waiting global step %s before %s",
                     session_id,
                     blocker,
                     head_step,
                 )
-
-        if (
-            not need_action
-            and has_pending
-            and action_type == "EVENT_GAME_TURN_START"
-            and is_my_turn
-        ):
-            head = state.action_queue[state.action_index]
-            head_step = int(head.get("step") or state.action_index + 1)
-            if _actor_for_global_step(state.full_play_sequence, head_step) == str(state.robot_role_id):
-                skipped = _sync_passive_skips_before_own_turn_start(state, head_step)
-                if skipped:
-                    logger.info(
-                        "robot session %s TURN_START: auto-skipped %d passive step(s) before %s",
-                        session_id,
-                        skipped,
-                        head_step,
+            elif head_command == "Btn_Throw" and head_cards:
+                missing_cards = _missing_throw_cards(head_cards, state.current_hand)
+                if missing_cards:
+                    fail_reason = (
+                        f"unplayable_throw_step_{head_step}: missing ranks {missing_cards}"
                     )
-                    blocker = self._global_step_blocker_for_state(state, head_step)
-                    if blocker is None:
-                        need_action = True
+                    state.last_error = fail_reason
+                    need_action = False
+                    unplayable_step = head_step
+                    logger.error(
+                        "robot session %s perception unplayable throw step %s: missing %s",
+                        session_id,
+                        head_step,
+                        missing_cards,
+                    )
 
-        if need_action:
+        if fail_reason:
+            state.phase = "perception_wait"
+            next_phase = "perception_wait"
+        elif need_action:
             state.phase = "action_execute"
             next_phase = "action_execute"
         else:
@@ -1207,6 +1319,11 @@ class RobotSessionService:
                 is_current_turn_role=is_my_turn,
                 current_turn=current_turn,
                 next_phase=next_phase,  # type: ignore[arg-type]
+                queue_head_step=queue_head_step,
+                waiting_global_step=waiting_global_step,
+                unplayable_step=unplayable_step,
+                missing_cards=missing_cards,
+                fail_reason=fail_reason,
             )
         )
 
@@ -1273,6 +1390,27 @@ class RobotSessionService:
 
         action = state.action_queue[state.action_index]
         target_step = int(action.get("step") or state.action_index + 1)
+        command = str(action.get("command") or "")
+        action_cards = [str(c) for c in (action.get("cards") or [])]
+        if command == "Btn_Throw" and action_cards:
+            missing = _missing_throw_cards(action_cards, state.current_hand)
+            if missing:
+                fail_msg = f"unplayable_throw_step_{target_step}: missing ranks {missing}"
+                state.last_error = fail_msg
+                state.phase = "perception_wait"
+                state.touch()
+                logger.error(
+                    "robot session %s next-action unplayable throw step %s: missing %s",
+                    session_id,
+                    target_step,
+                    missing,
+                )
+                return RobotRpcResponse(
+                    code=ROBOT_ERR_ACTION_FAILED,
+                    message=fail_msg,
+                    data=None,
+                )
+
         action_id = f"act_{state.session_id}_step_{target_step}"
         state.pending_action_id = action_id
         state.current_step = target_step
@@ -1311,9 +1449,9 @@ class RobotSessionService:
 
     def _sync_global_timeline_skips(self, state: RobotSessionState, target_step: int) -> int:
         """
-        将全局出牌序列中、目标步骤之前尚未落库的其他机器人 Pass/NoAfford 补记为跳过。
+        将全局出牌序列中、目标步骤之前尚未落库的其他机器人步骤补记为跳过。
 
-        永不跳过任何 Throw；不跳过仍有 Worker 排队等待执行的步骤。
+        含 Pass/NoAfford 与「Worker 已不再排队执该步」的他人 Throw；仍排队执该步的不跳过。
         """
         if target_step <= 0:
             return 0
@@ -1325,14 +1463,20 @@ class RobotSessionService:
 
         skipped = 0
         for step in sorted(full_seq, key=lambda x: int(x.get("step") or 0)):
-            if not _can_global_skip_pass_step(
+            step_no = int(step.get("step") or 0)
+            can_skip = _can_global_skip_pass_step(
                 state,
                 step,
                 target_step=target_step,
                 completed=completed,
-            ):
+            ) or _can_global_skip_stale_throw_step(
+                state,
+                step,
+                target_step=target_step,
+                completed=completed,
+            )
+            if not can_skip:
                 continue
-            step_no = int(step.get("step") or 0)
             if step_no in state.timeline_skipped_steps:
                 continue
             state.timeline_skipped_steps[step_no] = _build_global_timeline_skipped_record(step)
@@ -1348,7 +1492,9 @@ class RobotSessionService:
         persist_progress: bool = True,
     ) -> int:
         """
-        跳步或手牌不同步后，跳过队首已落库或当前手牌无法打出的 Throw 步骤。
+        跳步后跳过队首已在 execution_steps 中落库的步骤。
+
+        不可出的 Throw 不再静默跳过（由 perception / next-action 显式失败）。
         """
         completed = _completed_step_nos(state)
         skipped = 0
@@ -1361,24 +1507,6 @@ class RobotSessionService:
                 state.action_index += 1
                 skipped += 1
                 continue
-
-            command = str(action.get("command") or "")
-            action_cards = [str(c) for c in (action.get("cards") or [])]
-            if command == "Btn_Throw" and action_cards:
-                missing = _missing_throw_cards(action_cards, state.current_hand)
-                if missing:
-                    logger.info(
-                        "robot session %s skip unplayable step %s: missing ranks %s",
-                        session_id,
-                        step_no,
-                        missing,
-                    )
-                    state.execution_steps.append(_build_skipped_step_record(action))
-                    if step_no:
-                        completed.add(step_no)
-                    state.action_index += 1
-                    skipped += 1
-                    continue
             break
 
         if skipped and persist_progress and (state.test_group_id or "").strip():
@@ -1460,15 +1588,8 @@ class RobotSessionService:
             return RobotRpcResponse(code=ROBOT_ERR_INVALID_BINDING, message="invalid role binding", data=None)
 
         status = str(body.get("status") or "success")
-        if status != "success":
-            state.phase = "failed"
-            state.last_error = str(body.get("error") or "action failed")
-            state.touch()
-            return RobotRpcResponse(
-                code=ROBOT_ERR_ACTION_FAILED,
-                message=state.last_error,
-                data=RobotActionResultData(action_id=action_id, recorded=False, session_phase="failed"),
-            )
+        action_failed = status != "success"
+        error_msg = str(body.get("error") or "action failed") if action_failed else ""
 
         reported_step = _step_no_from_action_id(action_id) or int(state.current_step or 0)
         if not reported_step and state.action_index < len(state.action_queue):
@@ -1503,19 +1624,26 @@ class RobotSessionService:
         record_step = int(action_meta.get("step") or state.current_step or played_idx + 1)
         state.current_step = record_step
 
+        compare_result = str(body.get("compare_result") or ("fail" if action_failed else "pass"))
         exec_step = ExecutionStepRecord(
             step=record_step,
             before=json.dumps(body.get("before_snapshot") or {}, ensure_ascii=False),
             after=json.dumps(body.get("after_snapshot") or {}, ensure_ascii=False),
-            compare_result=str(body.get("compare_result") or "pass"),
+            compare_result=compare_result,
         )
         step_record = exec_step.model_dump()
+        if action_failed:
+            step_record["error"] = error_msg
         if isinstance(body.get("robot_raw"), dict):
             step_record["robot_raw"] = body["robot_raw"]
         fallback_cards = list(action_meta.get("cards") or [])
         played_cards = _cards_for_action_result(body, fallback_cards)
         matched_library_items: list[dict[str, Any]] = []
-        if played_cards and str(action_meta.get("command") or "") == "Btn_Throw":
+        if (
+            not action_failed
+            and played_cards
+            and str(action_meta.get("command") or "") == "Btn_Throw"
+        ):
             state.current_hand = sort_card_enums(_remove_cards_from_hand(state.current_hand, played_cards))
             card_type = str(action_meta.get("card_type") or "")
             minor_raw = action_meta.get("minor_size")
@@ -1537,22 +1665,32 @@ class RobotSessionService:
         state.execution_steps.append(step_record)
         state.action_index += 1
         state.pending_action_id = None
+        state.last_error = error_msg if action_failed else ""
 
         if state.action_index >= len(state.action_queue):
             state.phase = "completed"
         else:
             state.phase = "perception_wait"
 
+        if action_failed:
+            logger.warning(
+                "robot session %s action %s failed (recorded, session continues): %s",
+                session_id,
+                action_id,
+                error_msg,
+            )
+
         _schedule_background_task(_persist_test_group_progress_background(state))
         state.touch()
         return RobotRpcResponse(
+            message=error_msg if action_failed else "ok",
             data=RobotActionResultData(
                 action_id=action_id,
                 recorded=True,
                 session_phase=state.phase,  # type: ignore[arg-type]
                 execution_step=exec_step,
                 current_hand=sort_card_enums(list(state.current_hand)),
-                played_cards=played_cards,
+                played_cards=played_cards if not action_failed else [],
                 matched_library_items=matched_library_items,
             )
         )

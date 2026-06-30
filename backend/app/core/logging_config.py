@@ -6,7 +6,7 @@ import logging
 import os
 
 from app.core.config import settings
-from app.core.log_paths import make_log_run_dir, resolve_logs_root
+from app.core.log_paths import ensure_log_run_dir, resolve_logs_root
 
 _DB_LOGGERS = (
     "sqlalchemy.engine",
@@ -33,7 +33,7 @@ def setup_api_database_logging() -> str | None:
         return None
 
     logs_root = resolve_logs_root(settings.worker_logs_path)
-    _api_log_run_dir = make_log_run_dir(logs_root)
+    _api_log_run_dir = ensure_log_run_dir(logs_root)
     api_dir = os.path.join(_api_log_run_dir, "api")
     os.makedirs(api_dir, exist_ok=True)
     log_path = os.path.join(api_dir, "database.log")

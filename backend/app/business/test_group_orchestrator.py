@@ -598,30 +598,47 @@ class TestGroupOrchestrator:
     async def manual_create(
         self,
         app_id: str,
-        device_ids: list[str],
+        *,
+        device_ids: list[str] | None = None,
+        members: list[dict] | None = None,
         name: str = "",
     ) -> TestGroupModel:
-        """手动选定机器人编组，按选择顺序分配 role_id 0..role_count-1。"""
+        """手动选定机器人编组，按 members 或 device_ids 绑定 role_id 0..role_count-1。"""
         app = await self.app_svc.get_by_id(app_id)
         if not app:
             raise HTTPException(status_code=404, detail="应用不存在")
 
         role_count = max(2, min(9, app.role_count or 3))
-        if len(device_ids) != role_count:
+        if members:
+            sorted_members = sorted(members, key=lambda m: m["role_id"])
+            role_ids = [m["role_id"] for m in sorted_members]
+            device_id_list = [m["device_id"].strip() for m in sorted_members]
+            expected_roles = list(range(role_count))
+            if sorted(role_ids) != expected_roles:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"角色位须为 0~{role_count - 1} 各绑定一台机器人",
+                )
+            role_bindings = [(m["role_id"], m["device_id"].strip()) for m in sorted_members]
+        else:
+            device_id_list = list(device_ids or [])
+            role_bindings = list(enumerate(device_id_list))
+
+        if len(device_id_list) != role_count:
             raise HTTPException(
                 status_code=400,
                 detail=f"请选择 {role_count} 台机器人（当前 App 需要 {role_count} 台）",
             )
 
         assigned_ids = await self.group_svc.get_globally_assigned_device_ids()
-        for did in device_ids:
+        for did in device_id_list:
             if did in assigned_ids:
                 raise HTTPException(status_code=400, detail=f"机器人 {did} 已在其他活跃测试组中")
 
         all_devices = await self.group_svc.get_connected_devices_ordered()
         device_map = {d.device_id: d for d in all_devices}
         device_svc = DeviceService(self.db)
-        for did in device_ids:
+        for did in device_id_list:
             if did in device_map:
                 continue
             device = await device_svc.get_by_device_id(did)
@@ -629,13 +646,13 @@ class TestGroupOrchestrator:
                 device.status in ("connected", "connecting") or is_simulated_device(device)
             ):
                 device_map[did] = device
-        missing = [did for did in device_ids if did not in device_map]
+        missing = [did for did in device_id_list if did not in device_map]
         if missing:
             raise HTTPException(status_code=400, detail=f"机器人不可用或未在线：{', '.join(missing)}")
 
         group = await self.group_svc.create_group(app_id, role_count, name=name)
         join_order_base = len(assigned_ids)
-        for role_id, device_id in enumerate(device_ids):
+        for role_id, device_id in role_bindings:
             device = device_map[device_id]
             await self.group_svc.add_member(
                 group_id=group.id,

@@ -229,27 +229,19 @@ def make_deal_id_to_card_enum(card_id: int) -> str:
 
 
 def robot_role_to_chair_seat(role: str | int, role_count: int = 3) -> int:
-    """机器人编号 → 造牌服务 Chair 座位号（三人局 1/2 对坐倒序）。"""
+    """机器人编号 → 造牌服务 Chair 座位号（chairN 与 role N 一一对应）。"""
     try:
-        r = int(str(role).strip())
+        return int(str(role).strip())
     except (TypeError, ValueError):
         return 0
-    rc = max(2, min(9, int(role_count or 3)))
-    if rc == 3 and r in (1, 2):
-        return 3 - r
-    return r
 
 
 def chair_seat_to_robot_role(chair_seat: str | int, role_count: int = 3) -> int:
     """造牌服务 Chair 座位号 → 机器人编号。"""
     try:
-        c = int(str(chair_seat).strip())
+        return int(str(chair_seat).strip())
     except (TypeError, ValueError):
         return 0
-    rc = max(2, min(9, int(role_count or 3)))
-    if rc == 3 and c in (1, 2):
-        return 3 - c
-    return c
 
 
 def init_hands_to_make_deal_chairs(
@@ -260,7 +252,7 @@ def init_hands_to_make_deal_chairs(
     """
     将 backend_payload.init_hands（key 为 \"0\"|\"1\"|\"2\"）转为 Chair0/1/2 造牌字段。
 
-    三人局时机器人 1/2 与 Chair1/Chair2 对坐倒序映射。
+    chairN 与机器人 role N 一一对应。
     返回 {\"Chair0\": \"1|14|27|...\", ...}
     """
     chair_keys = ("0", "1", "2")
