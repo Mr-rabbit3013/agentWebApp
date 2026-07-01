@@ -4,7 +4,20 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.services.robot_session_service import (
+    NextRoundGateState,
+    RobotSessionService,
+    _NEXT_ROUND_GATES,
+    _is_session_protagonist,
+    _next_round_gate_key,
+)
 from app.services.test_group_service import TestGroupService
+
+
+def test_is_session_protagonist():
+    assert _is_session_protagonist(SimpleNamespace(robot_role_id="0", scene_role_id="0"))
+    assert not _is_session_protagonist(SimpleNamespace(robot_role_id="1", scene_role_id="0"))
+    assert not _is_session_protagonist(SimpleNamespace(robot_role_id="2", scene_role_id="1"))
 
 
 def _group(**kwargs):
@@ -70,3 +83,25 @@ def test_active_round_deal_matches_current_indices():
     )
     assert svc.active_round_deal_matches(group, "sc-b") is True
     assert svc.active_round_deal_matches(group, "sc-a") is False
+
+
+def test_ensure_next_round_gate_resets_on_scenario_change():
+    svc = RobotSessionService(db=None)  # type: ignore[arg-type]
+    gid = "tg-gate-reset"
+    key = _next_round_gate_key(gid)
+    _NEXT_ROUND_GATES[key] = NextRoundGateState(
+        gate_key=key,
+        role_count=3,
+        current_turn=2,
+        deal_ready=True,
+        transition_from_scenario_id="sc-a",
+    )
+    try:
+        state = SimpleNamespace(test_group_id=gid, role_count=3, scenario_id="sc-b")
+        gate = svc._ensure_next_round_gate(state)  # type: ignore[arg-type]
+        assert gate is not None
+        assert gate.transition_from_scenario_id == "sc-b"
+        assert gate.current_turn == 0
+        assert gate.deal_ready is False
+    finally:
+        _NEXT_ROUND_GATES.pop(key, None)

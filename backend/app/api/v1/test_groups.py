@@ -360,6 +360,7 @@ async def get_test_group_plan(
                 verify_points=s.get("verify_points") if isinstance(s.get("verify_points"), list) else [],
                 full_play_sequence=s.get("full_play_sequence") if isinstance(s.get("full_play_sequence"), list) else [],
                 banker=s.get("banker"),
+                protagonist_robot_id=str(s.get("protagonist_robot_id") or ""),
                 init_hands=s.get("init_hands") if isinstance(s.get("init_hands"), dict) else {},
                 bottom_cards=s.get("bottom_cards") if isinstance(s.get("bottom_cards"), list) else [],
                 current_step=int(s.get("current_step") or 0),

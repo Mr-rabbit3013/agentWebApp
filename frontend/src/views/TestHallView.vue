@@ -55,6 +55,11 @@ import {
   type TestGroupRuntime,
   type TestGroupRoomSettings,
 } from '@/api/testGroups'
+import TestGroupHistoryPanel from '@/components/TestGroupHistoryPanel.vue'
+import { buildHistoryRecordsForView, resolveScenarioProtagonistId } from '@/utils/testGroupHistoryRecords'
+import {
+  timelineStepLabel as playTimelineStepLabel,
+} from '@/utils/testGroupPlan'
 import {
   fetchMakeDealConfig,
   previewMakeDeal,
@@ -2579,11 +2584,25 @@ const testGroupDetailDisplayScenario = computed(() => {
     banker: page.banker ?? sc.banker,
     current_step: page.current_step || 0,
     step_results: page.step_results || [],
+    setup_events: page.setup_events || [],
     is_current: page.is_current,
     round_page_status: page.status,
     deal_round_no: page.deal_round_no,
   }
 })
+
+const testGroupDetailProtagonistRole = computed(() =>
+  resolveScenarioProtagonistId(testGroupDetailActiveScenario.value),
+)
+
+const testGroupDetailHistoryRecords = computed(() =>
+  buildHistoryRecordsForView(
+    testGroupDetailPlan.value,
+    testGroupDetailActiveScenario.value,
+    testGroupDetailSelectedRoundPageNo.value,
+    testGroupDetailDisplayScenario.value,
+  ),
+)
 
 const testGroupDetailFullTimeline = computed(() => {
   const scenario = testGroupDetailDisplayScenario.value
@@ -5256,6 +5275,7 @@ async function handleMockRobotRun() {
                           机器人 {{ role }}
                           <code class="test-group-device-id">{{ roleDeviceId(role) }}</code>
                           <span v-if="role === testGroupDetailBankerRole && !testGroupDetailIsPlannedDealView" class="test-group-landlord-tag">地主</span>
+                          <span v-if="role === testGroupDetailProtagonistRole" class="test-group-protagonist-tag">主角</span>
                           <span class="test-group-hand-count">
                             {{ testGroupDetailRoleBaseHand(role).length
                             }}<template
@@ -5338,7 +5358,7 @@ async function handleMockRobotRun() {
                             v-if="isTestGroupStepExecuting(step.step)"
                             class="test-group-script-running-tag"
                           >执行中</span>
-                          <span class="test-group-script-label">{{ timelineStepLabel(step) }}</span>
+                          <span class="test-group-script-label">{{ playTimelineStepLabel(step, testGroupDetailProtagonistRole) }}</span>
                         </li>
                       </ol>
                     </section>
@@ -5447,6 +5467,12 @@ async function handleMockRobotRun() {
                       <p v-else class="test-group-step-preview-hint">点击左侧出牌步骤查看对比与出牌</p>
                     </section>
                   </div>
+
+                  <TestGroupHistoryPanel
+                    :plan="testGroupDetailPlan"
+                    :group="testGroupDetailGroup"
+                    :records="testGroupDetailHistoryRecords"
+                  />
                 </div>
               </div>
             </template>
@@ -8840,6 +8866,16 @@ async function handleMockRobotRun() {
   background: #fef3c7;
   color: #b45309;
   font-weight: 500;
+}
+
+.test-group-protagonist-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #ede9fe;
+  color: #7c3aed;
+  font-weight: 600;
+  border: 1px solid #c4b5fd;
 }
 
 .test-group-hand-count {

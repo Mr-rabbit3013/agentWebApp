@@ -194,6 +194,7 @@ export interface TestGroupScenarioPlanItem {
   verify_points: string[]
   full_play_sequence: Record<string, unknown>[]
   banker: number | null
+  protagonist_robot_id?: string
   init_hands: Record<string, string[]>
   bottom_cards: string[]
   current_step: number
@@ -263,6 +264,11 @@ export interface TestGroupRunRecord {
   deal_round_no?: number
   status?: string
   archived_at?: string
+  banker?: number | null
+  protagonist_robot_id?: string
+  init_hands?: Record<string, string[]>
+  bottom_cards?: string[]
+  full_play_sequence?: Record<string, unknown>[]
   step_results?: TestGroupStepResult[]
   setup_events?: TestGroupSetupEvent[]
   current_step?: number

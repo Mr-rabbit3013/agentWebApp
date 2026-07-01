@@ -44,6 +44,8 @@ from app.schemas.robot_sessions import (
     RobotReadyGameData,
     RobotIntoRoomTurnMarkData,
     RobotIntoRoomTurnQueryData,
+    RobotNextRoundTurnMarkData,
+    RobotNextRoundTurnQueryData,
     RobotMockEnterTestMatchData,
     RobotMockMakeDealBrief,
     RobotMockTestGroupBrief,
@@ -134,11 +136,46 @@ class ReadyRoomGateState:
     current_turn: int = 0
 
 
+@dataclass
+class NextRoundGateState:
+    """测试组续局 start_next_round 顺序闸门（按 role_id 0→1→2… 串行）。"""
+
+    gate_key: str
+    role_count: int
+    current_turn: int = 0
+    deal_ready: bool = False
+    transition_from_scenario_id: str = ""
+
+
 _READY_GATES: dict[str, ReadyRoomGateState] = {}
+_NEXT_ROUND_GATES: dict[str, NextRoundGateState] = {}
+
+_NEXT_ROUND_LOCKS: dict[str, asyncio.Lock] = {}
 
 
 def _ready_gate_key_for_group(test_group_id: str) -> str:
     return f"tg:{test_group_id.strip()}:entry"
+
+
+def _next_round_gate_key(test_group_id: str) -> str:
+    return f"tg:{test_group_id.strip()}:next_round"
+
+
+def _next_round_lock_key(test_group_id: str) -> str:
+    return f"tg:{test_group_id.strip()}:next_round"
+
+
+def _get_next_round_lock(test_group_id: str) -> asyncio.Lock:
+    key = _next_round_lock_key(test_group_id)
+    lock = _NEXT_ROUND_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _NEXT_ROUND_LOCKS[key] = lock
+    return lock
+
+
+def _is_session_protagonist(state: "RobotSessionState") -> bool:
+    return str(state.robot_role_id) == str(state.scene_role_id or state.robot_role_id)
 
 
 def _utcnow_str() -> str:
@@ -1803,6 +1840,72 @@ class RobotSessionService:
             if s.device_id == device_id and s.phase not in ("completed", "failed")
         ]
 
+    async def _ensure_peer_next_round_sessions(
+        self,
+        *,
+        group_id: str,
+        protagonist_device_id: str,
+        completed_scenario_id: str,
+        next_scenario_id: str,
+        next_scenario: TestScenarioModel | None,
+        cached_full_seq: list[dict[str, Any]] | None,
+        cached_deal_payload: dict[str, Any] | None,
+    ) -> None:
+        """主角续局成功后，为测试组内其余成员创建 init_command 续局会话。"""
+        tg_svc = TestGroupService(self.db)
+        group = await tg_svc.get_by_id(group_id)
+        if not group:
+            return
+        for member in sorted(list(group.members or []), key=lambda m: int(m.role_id or 0)):
+            device_id = str(member.device_id or "").strip()
+            role_id = str(member.role_id)
+            if not device_id or device_id == protagonist_device_id.strip():
+                continue
+            existing = [
+                s
+                for s in self.list_pending_for_device(device_id)
+                if s.phase == "init_command" and str(s.scenario_id) == str(next_scenario_id)
+            ]
+            if existing:
+                continue
+            peer_state: RobotSessionState | None = None
+            for s in _SESSIONS.values():
+                if (
+                    s.device_id == device_id
+                    and s.test_group_id == group_id
+                    and str(s.scenario_id) == str(completed_scenario_id)
+                ):
+                    peer_state = s
+                    break
+            if not peer_state:
+                continue
+            start_resp = await self.start_session(
+                device_id=device_id,
+                scenario_id=next_scenario_id,
+                robot_role_id=role_id,
+                game_device_id=peer_state.game_device_id,
+                mock_mode=peer_state.mock_mode,
+                skip_connection_check=True,
+                test_group_id=group_id,
+                scenario=next_scenario,
+                full_play_sequence=cached_full_seq,
+                deal_payload=cached_deal_payload,
+            )
+            if start_resp.code != 0 or not start_resp.data:
+                logger.warning(
+                    "next-round peer session failed group=%s device=%s role=%s: %s",
+                    group_id,
+                    device_id,
+                    role_id,
+                    start_resp.message,
+                )
+                continue
+            new_state = self.require_session(start_resp.data.session_id)
+            if new_state:
+                await self._refresh_session_role_binding(new_state)
+                new_state.phase = "init_command"
+                new_state.touch()
+
     async def prepare_next_round(
         self,
         session_id: str,
@@ -1810,7 +1913,7 @@ class RobotSessionService:
         device_id: str = "",
         trigger_make_deal: bool = True,
     ) -> RobotRpcResponse[RobotNextRoundData]:
-        """一局结束后：推进测试组到下一场景并创建新的 enter_game 会话。"""
+        """一局结束后：主角推进测试组、造牌；配角等待造牌完成后统一创建续局会话。"""
         state = self.require_session(session_id)
         if not state:
             return RobotRpcResponse(
@@ -1832,6 +1935,7 @@ class RobotSessionService:
             state.touch()
 
         completed_scenario_id = state.scenario_id
+        is_protagonist = _is_session_protagonist(state)
         tg_svc = TestGroupService(self.db)
         group = await tg_svc.find_running_group_for_device(resolved_device_id)
         if not group:
@@ -1843,30 +1947,29 @@ class RobotSessionService:
                 )
             )
 
-        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
-        round_already_advanced = (
-            str(cfg.get("last_completed_scenario_id") or "").strip() == completed_scenario_id.strip()
-        )
         archive_snapshot: dict[str, Any] | None = None
+        make_deal_brief = RobotMockMakeDealBrief()
+        next_scenario: TestScenarioModel | None = None
+        next_scenario_id = ""
+        scenario_title = ""
 
-        if not round_already_advanced:
-            logger.info(
-                "robot session %s next-round: advancing test group %s after scenario %s",
-                session_id,
-                group.id,
-                completed_scenario_id,
-            )
+        async def _sync_archive_if_needed() -> None:
+            if archive_snapshot:
+                await tg_svc.archive_completed_round_snapshot(**archive_snapshot)
+
+        def _build_archive_snapshot(cur_group) -> dict[str, Any]:
+            cfg = _normalize_group_settings(cur_group.settings if isinstance(cur_group.settings, dict) else {})
             active_deal = (
-                (group.settings or {}).get("active_round_deal")
-                if isinstance(group.settings, dict)
+                (cur_group.settings or {}).get("active_round_deal")
+                if isinstance(cur_group.settings, dict)
                 else None
             )
             full_seq = list((active_deal or {}).get("full_play_sequence") or [])
-            if not full_seq and state.init_command:
-                full_seq = list(state.init_command.full_play_sequence or [])
-            snap = self.build_play_snapshot(group.id, full_seq) if full_seq else {"step_results": [], "current_step": 0}
-            archive_snapshot = {
-                "group_id": group.id,
+            if not full_seq:
+                full_seq = list(state.full_play_sequence or [])
+            snap = self.build_play_snapshot(cur_group.id, full_seq) if full_seq else {"step_results": [], "current_step": 0}
+            return {
+                "group_id": cur_group.id,
                 "scenario_id": completed_scenario_id,
                 "scenario_index": int(cfg.get("scenario_round_index") or 0),
                 "deal_round_index": int(cfg.get("deal_round_index") or 0),
@@ -1876,68 +1979,112 @@ class RobotSessionService:
                 "current_step": int(snap.get("current_step") or 0),
                 "status": "failed" if state.phase == "failed" else "completed",
             }
-            group = await tg_svc.get_by_id(group.id) or group
-            next_info = await tg_svc.resolve_next_scenario(group, completed_scenario_id)
+
+        if is_protagonist:
+            async with _get_next_round_lock(group.id):
+                group = await tg_svc.get_by_id(group.id) or group
+                cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+                round_already_advanced = (
+                    str(cfg.get("last_completed_scenario_id") or "").strip() == completed_scenario_id.strip()
+                )
+                if not round_already_advanced:
+                    logger.info(
+                        "robot session %s next-round: protagonist advancing test group %s after scenario %s",
+                        session_id,
+                        group.id,
+                        completed_scenario_id,
+                    )
+                    archive_snapshot = _build_archive_snapshot(group)
+                    group = await tg_svc.get_by_id(group.id) or group
+                    next_info = await tg_svc.resolve_next_scenario(group, completed_scenario_id)
+                else:
+                    logger.info(
+                        "robot session %s next-round: protagonist reusing advanced test group %s",
+                        session_id,
+                        group.id,
+                    )
+                    group = await tg_svc.get_by_id(group.id) or group
+                    next_info = tg_svc.peek_active_scenario(group)
+
+                if not next_info:
+                    return RobotRpcResponse(
+                        data=RobotNextRoundData(
+                            has_next=False,
+                            previous_session_id=session_id,
+                            completed_scenario_id=completed_scenario_id,
+                            test_group_id=group.id,
+                            test_group_completed=group.status == "completed",
+                        )
+                    )
+
+                next_scenario_id, scenario_title = next_info
+
+                if trigger_make_deal and not tg_svc.active_round_deal_matches(group, next_scenario_id):
+                    try:
+                        next_scenario = await self._load_scenario(next_scenario_id)
+                        room_cfg = group.settings if isinstance(group.settings, dict) else {}
+                        make_deal_brief = await self.trigger_make_deal_for_scenario(
+                            next_scenario,
+                            room_id=room_cfg.get("room_id"),
+                            razz_value=room_cfg.get("razz_value"),
+                            banker=room_cfg.get("banker"),
+                            test_group_id=group.id,
+                        )
+                        if not make_deal_brief.success:
+                            await _sync_archive_if_needed()
+                            return RobotRpcResponse(
+                                code=ROBOT_ERR_NEXT_ROUND,
+                                message=make_deal_brief.message or "make deal failed for next scenario",
+                                data=None,
+                            )
+                    except Exception as exc:
+                        await _sync_archive_if_needed()
+                        return RobotRpcResponse(
+                            code=ROBOT_ERR_NEXT_ROUND,
+                            message=str(exc),
+                            data=None,
+                        )
+                elif trigger_make_deal:
+                    make_deal_brief = RobotMockMakeDealBrief(success=True, message="reused active round deal")
         else:
             logger.info(
-                "robot session %s next-round: reusing advanced test group %s (scenario %s already completed)",
+                "robot session %s next-round: supporting role %s skipped (protagonist handles deal)",
                 session_id,
-                group.id,
-                completed_scenario_id,
+                state.robot_role_id,
             )
-            group = await tg_svc.get_by_id(group.id) or group
-            next_info = tg_svc.peek_active_scenario(group)
-        if not next_info:
+            pending_next = [
+                s
+                for s in self.list_pending_for_device(resolved_device_id)
+                if s.phase == "init_command" and s.test_group_id == group.id
+            ]
+            if pending_next:
+                ps = pending_next[0]
+                return RobotRpcResponse(
+                    data=RobotNextRoundData(
+                        has_next=True,
+                        previous_session_id=session_id,
+                        next_session_id=ps.session_id,
+                        next_scenario_id=ps.scenario_id,
+                        completed_scenario_id=completed_scenario_id,
+                        test_group_id=group.id,
+                        make_deal=RobotMockMakeDealBrief(
+                            success=True,
+                            message="reused session created by protagonist",
+                        ),
+                    )
+                )
             return RobotRpcResponse(
                 data=RobotNextRoundData(
                     has_next=False,
                     previous_session_id=session_id,
                     completed_scenario_id=completed_scenario_id,
                     test_group_id=group.id,
-                    test_group_completed=group.status == "completed",
                 )
             )
 
-        next_scenario_id, scenario_title = next_info
-
-        make_deal_brief = RobotMockMakeDealBrief()
-        next_scenario: TestScenarioModel | None = None
+        group = await tg_svc.get_by_id(group.id) or group
         cached_full_seq: list[dict[str, Any]] | None = None
         cached_deal_payload: dict[str, Any] | None = None
-
-        async def _sync_archive_if_needed() -> None:
-            if archive_snapshot:
-                await tg_svc.archive_completed_round_snapshot(**archive_snapshot)
-
-        if trigger_make_deal and not tg_svc.active_round_deal_matches(group, next_scenario_id):
-            try:
-                next_scenario = await self._load_scenario(next_scenario_id)
-                room_cfg = group.settings if isinstance(group.settings, dict) else {}
-                make_deal_brief = await self.trigger_make_deal_for_scenario(
-                    next_scenario,
-                    room_id=room_cfg.get("room_id"),
-                    razz_value=room_cfg.get("razz_value"),
-                    banker=room_cfg.get("banker"),
-                    test_group_id=group.id,
-                )
-                if not make_deal_brief.success:
-                    await _sync_archive_if_needed()
-                    return RobotRpcResponse(
-                        code=ROBOT_ERR_NEXT_ROUND,
-                        message=make_deal_brief.message or "make deal failed for next scenario",
-                        data=None,
-                    )
-            except Exception as exc:
-                await _sync_archive_if_needed()
-                return RobotRpcResponse(
-                    code=ROBOT_ERR_NEXT_ROUND,
-                    message=str(exc),
-                    data=None,
-                )
-        elif trigger_make_deal:
-            make_deal_brief = RobotMockMakeDealBrief(success=True, message="reused active round deal")
-
-        group = await tg_svc.get_by_id(group.id) or group
         active_round = (
             (group.settings or {}).get("active_round_deal")
             if isinstance(group.settings, dict)
@@ -1972,12 +2119,27 @@ class RobotSessionService:
         if archive_snapshot:
             asyncio.create_task(_archive_completed_round_background(archive_snapshot))
 
-        # 续局：Robot 已在桌内，跳过 enter_game/into_room，由 Worker 仅执行 ready_game
         new_state = self.require_session(start_resp.data.session_id)
         if new_state:
             await self._refresh_session_role_binding(new_state)
             new_state.phase = "init_command"
             new_state.touch()
+
+        await self._ensure_peer_next_round_sessions(
+            group_id=group.id,
+            protagonist_device_id=resolved_device_id,
+            completed_scenario_id=completed_scenario_id,
+            next_scenario_id=next_scenario_id,
+            next_scenario=next_scenario,
+            cached_full_seq=cached_full_seq,
+            cached_deal_payload=cached_deal_payload,
+        )
+
+        self._open_next_round_gate(
+            group.id,
+            state.role_count,
+            completed_scenario_id=completed_scenario_id,
+        )
 
         return RobotRpcResponse(
             data=RobotNextRoundData(
@@ -2269,6 +2431,244 @@ class RobotSessionService:
                 next_turn_role=next_turn,
                 role_count=gate.role_count,
                 message="ok" if next_turn >= 0 else "all roles entered",
+            )
+        )
+
+    def _pick_next_round_gate_session(
+        self,
+        device_id: str,
+        session_id: str = "",
+    ) -> RobotSessionState | None:
+        sid = session_id.strip()
+        if sid:
+            state = self.require_session(sid)
+            if state and state.device_id == device_id.strip():
+                return state
+        items = [
+            s
+            for s in _SESSIONS.values()
+            if s.device_id == device_id.strip() and s.phase in ("completed", "failed")
+        ]
+        if not items:
+            return None
+        items.sort(key=lambda s: s.updated_at or "", reverse=True)
+        return items[0]
+
+    def _ensure_next_round_gate(self, state: RobotSessionState) -> NextRoundGateState | None:
+        gid = (state.test_group_id or "").strip()
+        if not gid:
+            return None
+        key = _next_round_gate_key(gid)
+        gate = _NEXT_ROUND_GATES.get(key)
+        rc = max(1, int(state.role_count or 1))
+        completed_sid = str(state.scenario_id or "").strip()
+        if (
+            gate is None
+            or gate.transition_from_scenario_id != completed_sid
+            or gate.current_turn >= gate.role_count
+        ):
+            gate = NextRoundGateState(
+                gate_key=key,
+                role_count=rc,
+                current_turn=0,
+                deal_ready=False,
+                transition_from_scenario_id=completed_sid,
+            )
+            _NEXT_ROUND_GATES[key] = gate
+            logger.info(
+                "next round gate armed: %s role_count=%s from_scenario=%s",
+                key,
+                rc,
+                completed_sid,
+            )
+        return gate
+
+    @staticmethod
+    def _open_next_round_gate(
+        test_group_id: str,
+        role_count: int,
+        *,
+        completed_scenario_id: str = "",
+    ) -> None:
+        """主角造牌/续局 session 就绪后，开放 0 号角色进入下一局。"""
+        gid = test_group_id.strip()
+        if not gid:
+            return
+        key = _next_round_gate_key(gid)
+        rc = max(1, int(role_count or 1))
+        completed_sid = str(completed_scenario_id or "").strip()
+        gate = _NEXT_ROUND_GATES.get(key)
+        if gate is None:
+            gate = NextRoundGateState(
+                gate_key=key,
+                role_count=rc,
+                current_turn=0,
+                deal_ready=False,
+                transition_from_scenario_id=completed_sid,
+            )
+            _NEXT_ROUND_GATES[key] = gate
+        gate.role_count = rc
+        gate.deal_ready = True
+        gate.current_turn = 0
+        if completed_sid:
+            gate.transition_from_scenario_id = completed_sid
+        logger.info(
+            "next round gate open: %s role_count=%s from_scenario=%s",
+            key,
+            rc,
+            completed_sid,
+        )
+
+    @staticmethod
+    def clear_next_round_gate_for_group(test_group_id: str) -> None:
+        gid = test_group_id.strip()
+        if not gid:
+            return
+        _NEXT_ROUND_GATES.pop(_next_round_gate_key(gid), None)
+
+    def query_next_round_turn(
+        self,
+        device_id: str,
+        robot_role_id: str,
+        session_id: str = "",
+    ) -> RobotRpcResponse[RobotNextRoundTurnQueryData]:
+        """Worker 轮询：当前角色是否可执行 start_next_round 进入下一局。"""
+        state = self._pick_next_round_gate_session(device_id.strip(), session_id)
+        if not state:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_SESSION_NOT_FOUND,
+                message="no completed session for next-round gate",
+                data=None,
+            )
+
+        try:
+            role_int = int(str(robot_role_id).strip())
+        except ValueError:
+            return RobotRpcResponse(code=ROBOT_ERR_INVALID_BINDING, message="invalid robot_role_id", data=None)
+
+        if str(role_int) != str(state.robot_role_id):
+            return RobotRpcResponse(
+                code=ROBOT_ERR_INVALID_BINDING,
+                message=f"robot_role_id mismatch, session expects {state.robot_role_id}",
+                data=None,
+            )
+
+        gate = self._ensure_next_round_gate(state)
+        if gate is None:
+            return RobotRpcResponse(
+                data=RobotNextRoundTurnQueryData(
+                    can_proceed=True,
+                    current_turn_role=role_int,
+                    robot_role_id=str(role_int),
+                    role_count=1,
+                    gate_id="",
+                    deal_ready=True,
+                    message="solo session, no gate",
+                )
+            )
+
+        can_proceed = gate.deal_ready and role_int == gate.current_turn
+        waiting = max(0, role_int - gate.current_turn) if role_int > gate.current_turn else 0
+        if not gate.deal_ready:
+            msg = "等待主角造牌与续局 session 就绪"
+        elif can_proceed:
+            msg = "可以进入下一局"
+        else:
+            msg = f"等待角色 {gate.current_turn} 先进入下一局"
+        return RobotRpcResponse(
+            data=RobotNextRoundTurnQueryData(
+                can_proceed=can_proceed,
+                current_turn_role=gate.current_turn,
+                robot_role_id=str(role_int),
+                role_count=gate.role_count,
+                gate_id=gate.gate_key,
+                deal_ready=gate.deal_ready,
+                message=msg,
+                waiting_ahead=waiting,
+            )
+        )
+
+    def mark_next_round_turn_done(
+        self,
+        device_id: str,
+        robot_role_id: str,
+        session_id: str = "",
+    ) -> RobotRpcResponse[RobotNextRoundTurnMarkData]:
+        """Worker start_next_round 成功后上报，放行下一顺位角色。"""
+        state: RobotSessionState | None = None
+        sid = session_id.strip()
+        if sid:
+            state = self.require_session(sid)
+        if not state:
+            state = self._pick_next_round_gate_session(device_id.strip())
+        if not state:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_SESSION_NOT_FOUND,
+                message="no session for next-round gate mark",
+                data=None,
+            )
+
+        if sid and sid != state.session_id:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_INVALID_BINDING,
+                message="session_id mismatch",
+                data=None,
+            )
+
+        try:
+            role_int = int(str(robot_role_id).strip())
+        except ValueError:
+            return RobotRpcResponse(code=ROBOT_ERR_INVALID_BINDING, message="invalid robot_role_id", data=None)
+
+        if str(role_int) != str(state.robot_role_id):
+            return RobotRpcResponse(
+                code=ROBOT_ERR_INVALID_BINDING,
+                message=f"robot_role_id mismatch, session expects {state.robot_role_id}",
+                data=None,
+            )
+
+        gate = self._ensure_next_round_gate(state)
+        if gate is None:
+            return RobotRpcResponse(
+                data=RobotNextRoundTurnMarkData(
+                    marked=True,
+                    next_turn_role=-1,
+                    role_count=1,
+                    message="solo session, no gate",
+                )
+            )
+
+        if role_int < gate.current_turn:
+            return RobotRpcResponse(
+                data=RobotNextRoundTurnMarkData(
+                    marked=True,
+                    next_turn_role=gate.current_turn,
+                    role_count=gate.role_count,
+                    message="already marked",
+                )
+            )
+
+        if role_int != gate.current_turn:
+            return RobotRpcResponse(
+                code=ROBOT_ERR_INVALID_BINDING,
+                message=f"not your turn, waiting for role {gate.current_turn}",
+                data=None,
+            )
+
+        gate.current_turn += 1
+        next_turn = gate.current_turn if gate.current_turn < gate.role_count else -1
+        logger.info(
+            "next round gate mark: %s role=%s next_turn=%s",
+            gate.gate_key,
+            role_int,
+            next_turn,
+        )
+        return RobotRpcResponse(
+            data=RobotNextRoundTurnMarkData(
+                marked=True,
+                next_turn_role=next_turn,
+                role_count=gate.role_count,
+                message="ok" if next_turn >= 0 else "all roles entered next round",
             )
         )
 
@@ -2753,6 +3153,7 @@ class RobotSessionService:
         for sid in removed:
             _SESSIONS.pop(sid, None)
         RobotSessionService.clear_ready_room_gate_for_group(gid)
+        RobotSessionService.clear_next_round_gate_for_group(gid)
         return len(removed)
 
     @staticmethod

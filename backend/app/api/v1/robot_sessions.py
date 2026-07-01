@@ -26,6 +26,9 @@ from app.schemas.robot_sessions import (
     RobotIntoRoomTurnMarkData,
     RobotIntoRoomTurnMarkRequest,
     RobotIntoRoomTurnQueryData,
+    RobotNextRoundTurnMarkData,
+    RobotNextRoundTurnMarkRequest,
+    RobotNextRoundTurnQueryData,
     RobotRpcResponse,
     RobotSessionEventRequest,
     RobotSetupEventRequest,
@@ -87,6 +90,7 @@ async def list_pending_sessions(
                 device_id=s.device_id,
                 scenario_id=s.scenario_id,
                 robot_role_id=s.robot_role_id,
+                scene_role_id=s.scene_role_id,
                 game_device_id=s.game_device_id,
                 phase=s.phase,  # type: ignore[arg-type]
             )
@@ -145,13 +149,41 @@ async def mark_into_room_turn_done(
     )
 
 
+@router.get("/next-round-turn", response_model=RobotRpcResponse[RobotNextRoundTurnQueryData])
+async def query_next_round_turn(
+    device_id: str = Query(..., description="机器人设备 ID"),
+    robot_role_id: str = Query(..., description="本机绑定角色编号 0..N-1"),
+    session_id: str = Query("", description="刚结束的对局 session_id"),
+    db: AsyncSession = Depends(get_db),
+) -> RobotRpcResponse[RobotNextRoundTurnQueryData]:
+    """Worker 查询是否轮到本角色执行 start_next_round（测试组内按 0→1→2 串行）。"""
+    return _svc(db).query_next_round_turn(
+        device_id.strip(),
+        robot_role_id.strip(),
+        session_id.strip(),
+    )
+
+
+@router.post("/next-round-turn/done", response_model=RobotRpcResponse[RobotNextRoundTurnMarkData])
+async def mark_next_round_turn_done(
+    body: RobotNextRoundTurnMarkRequest,
+    db: AsyncSession = Depends(get_db),
+) -> RobotRpcResponse[RobotNextRoundTurnMarkData]:
+    """Worker start_next_round 成功后上报，放行下一顺位机器人。"""
+    return _svc(db).mark_next_round_turn_done(
+        body.device_id.strip(),
+        body.robot_role_id.strip(),
+        body.session_id.strip(),
+    )
+
+
 @router.post("/{session_id}/next-round", response_model=RobotRpcResponse[RobotNextRoundData])
 async def prepare_next_round(
     session_id: str,
     body: RobotNextRoundRequest,
     db: AsyncSession = Depends(get_db),
 ) -> RobotRpcResponse[RobotNextRoundData]:
-    """Worker 一局结束后：推进测试组下一场景并创建新 enter_game 会话。"""
+    """Worker 一局结束后：主角推进下一场景并造牌，配角阻塞至造牌完成后创建续局会话。"""
     return await _svc(db).prepare_next_round(
         session_id,
         device_id=body.device_id.strip(),

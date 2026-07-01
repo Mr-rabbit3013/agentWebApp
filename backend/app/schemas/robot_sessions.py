@@ -193,6 +193,32 @@ class RobotIntoRoomTurnMarkData(BaseModel):
     message: str = ""
 
 
+class RobotNextRoundTurnQueryData(BaseModel):
+    """Worker 查询是否轮到本角色执行 start_next_round 进入下一局。"""
+
+    can_proceed: bool = False
+    current_turn_role: int = 0
+    robot_role_id: str = ""
+    role_count: int = 0
+    gate_id: str = ""
+    deal_ready: bool = False
+    message: str = ""
+    waiting_ahead: int = 0
+
+
+class RobotNextRoundTurnMarkRequest(BaseModel):
+    device_id: str = Field(..., description="机器人设备 ID")
+    robot_role_id: str = Field(..., description="本机绑定角色编号 0..N-1")
+    session_id: str = Field("", description="刚结束的对局 session_id，用于校验")
+
+
+class RobotNextRoundTurnMarkData(BaseModel):
+    marked: bool = False
+    next_turn_role: int = Field(-1, description="下一顺位角色；-1 表示全员已完成")
+    role_count: int = 0
+    message: str = ""
+
+
 class ReversalRaw(BaseModel):
     viewId: str = ""
     resId: str = ""
@@ -323,6 +349,7 @@ class RobotPendingSessionData(BaseModel):
     device_id: str
     scenario_id: str
     robot_role_id: str
+    scene_role_id: str = ""
     game_device_id: str = ""
     phase: SessionPhase = "enter_game"
 
@@ -331,7 +358,10 @@ class RobotNextRoundRequest(BaseModel):
     """Worker 一局结束后请求开启下一场景测试。"""
 
     device_id: str = Field("", description="Worker 设备 ID，空则使用会话绑定设备")
-    trigger_make_deal: bool = Field(True, description="是否为下一场景调用造牌")
+    trigger_make_deal: bool = Field(
+        True,
+        description="是否等待/触发下一场景造牌（仅当前局主角实际调用造牌接口）",
+    )
 
 
 class RobotMockMakeDealBrief(BaseModel):

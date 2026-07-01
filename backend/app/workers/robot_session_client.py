@@ -93,6 +93,40 @@ class RobotSessionClient:
             },
         )
 
+    def query_next_round_turn(
+        self,
+        device_id: str,
+        robot_role_id: str,
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "device_id": device_id,
+            "robot_role_id": robot_role_id,
+        }
+        if session_id.strip():
+            params["session_id"] = session_id.strip()
+        return self._request(
+            "GET",
+            "/robot-sessions/next-round-turn",
+            params=params,
+        )
+
+    def mark_next_round_turn_done(
+        self,
+        device_id: str,
+        robot_role_id: str,
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/robot-sessions/next-round-turn/done",
+            json_body={
+                "device_id": device_id,
+                "robot_role_id": robot_role_id,
+                "session_id": session_id,
+            },
+        )
+
     def start_next_round(self, session_id: str, device_id: str, *, trigger_make_deal: bool = True) -> dict[str, Any]:
         return self._request(
             "POST",

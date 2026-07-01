@@ -240,6 +240,7 @@ class TestGroupScenarioPlanItem(BaseModel):
     verify_points: List[str] = Field(default_factory=list)
     full_play_sequence: List[dict] = Field(default_factory=list)
     banker: Optional[int] = None
+    protagonist_robot_id: str = ""
     init_hands: dict[str, List[str]] = Field(default_factory=dict)
     bottom_cards: List[str] = Field(default_factory=list)
     current_step: int = 0

@@ -3,6 +3,7 @@ import { computed, ref, toRef, watch } from 'vue'
 import type { TestGroup, TestGroupRunRecord } from '@/api/testGroups'
 import { useTestGroupDetail } from '@/composables/useTestGroupDetail'
 import TestGroupHistoryPanel from '@/components/TestGroupHistoryPanel.vue'
+import { buildHistoryRecordsForView } from '@/utils/testGroupHistoryRecords'
 import {
   formatCardTypePlanLabel,
   SESSION_PHASE_LABELS,
@@ -38,6 +39,7 @@ const {
   displayScenario,
   scenarioRoundPageCount,
   bankerRole,
+  protagonistRole,
   bottomCards,
   isPlannedDealView,
   roleKeys,
@@ -52,39 +54,14 @@ const {
   onTabChange,
 } = useTestGroupDetail(innerGroup, visible)
 
-const historyRecords = computed((): TestGroupRunRecord[] => {
-  const p = plan.value
-  const sc = activeScenario.value
-  const page = selectedRoundPageNo.value
-  if (!p) return []
-
-  const archived = (p.run_records || []).filter(Boolean) as TestGroupRunRecord[]
-  if (sc != null) {
-    const scenarioIdx = sc.order_index
-    const roundIdx = page - 1
-    const matched = archived.filter((r) => {
-      const si = r.scenario_index ?? -1
-      const ri = r.deal_round_index ?? 0
-      return si === scenarioIdx && ri === roundIdx
-    })
-    if (matched.length) return matched
-  }
-
-  const ds = displayScenario.value
-  if (ds?.step_results?.length || ds?.setup_events?.length) {
-    return [{
-      scenario_index: sc?.order_index,
-      deal_round_index: page - 1,
-      deal_round_no: page,
-      status: ds.is_current ? 'running' : (sc?.is_completed ? 'completed' : 'running'),
-      step_results: ds.step_results,
-      setup_events: ds.setup_events,
-    }]
-  }
-
-  if (archived.length) return archived
-  return []
-})
+const historyRecords = computed((): TestGroupRunRecord[] =>
+  buildHistoryRecordsForView(
+    plan.value,
+    activeScenario.value,
+    selectedRoundPageNo.value,
+    displayScenario.value,
+  ),
+)
 
 const dialogTitle = computed(() => innerGroup.value?.name || '测试组详情')
 
@@ -305,6 +282,7 @@ watch(
                         <div class="test-group-deal-role">
                           机器人 {{ role }}
                           <code class="test-group-device-id">{{ roleDeviceId(role) }}</code>
+                          <span v-if="role === protagonistRole" class="test-group-protagonist-tag">主角</span>
                         </div>
                         <div class="mock-robot-hand-chips">
                           <span

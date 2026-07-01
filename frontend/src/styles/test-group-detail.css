@@ -149,6 +149,17 @@
 
 .test-group-deal-banker { font-size: 12px; color: #1d4ed8; }
 
+.test-group-protagonist-tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  color: #7c3aed;
+  background: #ede9fe;
+  border: 1px solid #c4b5fd;
+}
+
 .test-group-deal-hands-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

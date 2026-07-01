@@ -122,19 +122,22 @@ export function hasStepCards(cards: unknown): boolean {
   return String(cards).trim().length > 0
 }
 
-export function timelineStepLabel(step: ScenarioTimelineStep): string {
+export function timelineStepLabel(step: ScenarioTimelineStep, protagonistId?: string): string {
   if (step.source === 'robot_script') {
     const rid = step.raw.robot_id != null ? String(step.raw.robot_id) : ''
     const who = rid ? `机器人${rid}` : '被测机器人'
     return `${who} · ${formatAutomationBtn(step.command)}`
   }
+  const pid = protagonistId != null && String(protagonistId).trim() !== '' ? String(protagonistId) : ''
+  let actorKey = step.actor ?? ''
+  if (actorKey === 'robot' && pid) actorKey = pid
   const actorLabels: Record<string, string> = {
     '0': '机器人0',
     '1': '机器人1',
     '2': '机器人2',
-    robot: '被测机器人',
+    robot: pid ? `主角(机器人${pid})` : '被测机器人',
   }
-  const who = actorLabels[step.actor ?? ''] || (step.actor ? `机器人${step.actor}` : '出牌')
+  const who = actorLabels[actorKey] || (actorKey ? (actorKey === pid ? `主角(机器人${pid})` : `机器人${actorKey}`) : '出牌')
   return `${who} · ${formatAutomationBtn(step.action)}`
 }
 

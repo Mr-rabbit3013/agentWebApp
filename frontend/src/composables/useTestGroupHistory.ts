@@ -2,6 +2,7 @@ import { computed, ref, type Ref } from 'vue'
 import type { TestGroup, TestGroupPlan, TestGroupRunRecord, TestGroupRoleDevice, TestGroupSetupEvent, TestGroupStepResult } from '@/api/testGroups'
 import { formatAutomationBtn } from '@/constants/automationEnums'
 import { SETUP_METHOD_LABELS } from '@/utils/testGroupPlan'
+import { protagonistForRunRecord, resolveScenarioProtagonistId } from '@/utils/testGroupHistoryRecords'
 
 export const ROBOT_COLORS: Record<string, string> = {
   '0': '#6366f1',
@@ -44,11 +45,16 @@ export type SnapshotLoadState = 'loading' | 'loaded' | 'error'
 export function buildRobotProfiles(
   plan: TestGroupPlan | null,
   group: TestGroup | null,
+  protagonistKey?: string,
 ): RobotProfile[] {
   const roleDevices = plan?.role_devices || {}
   const keys = new Set<string>()
   Object.keys(roleDevices).forEach((k) => keys.add(k))
   for (const m of group?.members || []) keys.add(String(m.role_id))
+
+  const activeScenario = plan?.scenarios?.find((s) => s.is_current)
+    || plan?.scenarios?.[plan?.scenario_round_index ?? 0]
+  const pid = protagonistKey ?? resolveScenarioProtagonistId(activeScenario)
 
   return Array.from(keys)
     .sort((a, b) => Number(a) - Number(b))
@@ -57,7 +63,7 @@ export function buildRobotProfiles(
       const member = group?.members?.find((m) => String(m.role_id) === key)
       return {
         key,
-        label: `机器人 ${key}`,
+        label: key === pid ? `机器人 ${key}（主角）` : `机器人 ${key}`,
         deviceId: rd?.device_id || member?.device_id || '',
         deviceName: rd?.device_name || member?.device_name || '',
         color: ROBOT_COLORS[key] || '#64748b',
@@ -77,7 +83,11 @@ function fallbackRobot(actorKey: string, robots: RobotProfile[]): RobotProfile {
   }
 }
 
-function resolveActorKey(step: TestGroupStepResult, robots: RobotProfile[]): string {
+function resolveActorKey(
+  step: TestGroupStepResult,
+  robots: RobotProfile[],
+  protagonistKey: string,
+): string {
   const deviceId = String(step.device_id || '').trim()
   if (deviceId) {
     const byDevice = robots.find((r) => r.deviceId === deviceId)
@@ -85,9 +95,9 @@ function resolveActorKey(step: TestGroupStepResult, robots: RobotProfile[]): str
   }
   const actor = String(step.actor || '').trim()
   if (/^\d+$/.test(actor)) return actor
-  if (actor === 'robot' && robots.length) {
-    const scripted = robots.find((r) => String(step.source) === 'robot_script' && r.key === '0')
-    return scripted?.key || robots[0].key
+  if (actor === 'robot') {
+    const found = robots.find((r) => r.key === protagonistKey)
+    return found?.key || protagonistKey || robots[0]?.key || '0'
   }
   return actor || 'unknown'
 }
@@ -141,14 +151,16 @@ export function buildRecordEvents(
   record: TestGroupRunRecord,
   recordIndex: number,
   robots: RobotProfile[],
+  plan: TestGroupPlan | null = null,
 ): HistoryEvent[] {
+  const protagonistKey = protagonistForRunRecord(record, plan)
   const setupEvents = buildSetupHistoryEvents(record, recordIndex, robots)
   const steps = (record.step_results || [])
     .filter(shouldShowStep)
     .sort((a, b) => a.step - b.step)
 
   const playEvents = steps.map((step) => {
-    const actorKey = resolveActorKey(step, robots)
+    const actorKey = resolveActorKey(step, robots, protagonistKey)
     const robot = fallbackRobot(actorKey, robots)
     return {
       id: `${recordIndex}-${step.step}-${actorKey}`,
@@ -311,7 +323,7 @@ export function useTestGroupHistory(
   }
 
   function eventsForRecord(record: TestGroupRunRecord, recordIndex: number): HistoryEvent[] {
-    return buildRecordEvents(record, recordIndex, robotProfiles.value)
+    return buildRecordEvents(record, recordIndex, robotProfiles.value, plan.value)
   }
 
   function eventsForRobot(record: TestGroupRunRecord, recordIndex: number, robotKey: string): HistoryEvent[] {

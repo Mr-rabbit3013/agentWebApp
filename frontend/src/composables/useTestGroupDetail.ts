@@ -14,8 +14,10 @@ import {
   buildFullPlayTimeline,
   extractStepPlayedCards,
   isPlannedScriptSource,
+  timelineStepLabel,
   type ScenarioTimelineStep,
 } from '@/utils/testGroupPlan'
+import { resolveScenarioProtagonistId } from '@/utils/testGroupHistoryRecords'
 import { formatAutomationBtn } from '@/constants/automationEnums'
 
 export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<boolean>) {
@@ -111,6 +113,8 @@ export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<bo
     const banker = displayScenario.value?.banker
     return banker != null && banker !== '' ? String(banker) : ''
   })
+
+  const protagonistRole = computed(() => resolveScenarioProtagonistId(activeScenario.value))
 
   const bottomCards = computed(() => sortCardEnums(displayScenario.value?.bottom_cards || []))
 
@@ -421,6 +425,7 @@ export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<bo
     scenarioRoundPageCount,
     fullTimeline,
     bankerRole,
+    protagonistRole,
     bottomCards,
     isPlannedDealView,
     roleKeys,

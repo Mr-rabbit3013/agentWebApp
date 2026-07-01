@@ -1156,12 +1156,16 @@ class TestGroupService:
 
             planned_hands = self._planned_hands_from_scenario_json(sj, role_count)
             planned_play_seq = self._planned_play_sequence_from_scenario(sj)
-            from app.business.card_library_deal import resolve_banker_for_scenario
+            from app.business.card_library_deal import (
+                protagonist_robot_id_from_scenario,
+                resolve_banker_for_scenario,
+            )
 
             banker_fallback = group_settings.get("banker")
             if banker_fallback is None:
                 banker_fallback = settings.make_deal_banker
             planned_banker = resolve_banker_for_scenario(sj, banker_fallback)
+            protagonist_robot_id = protagonist_robot_id_from_scenario(sj)
 
             preview_full_seq: list[dict] = []
             preview_init_hands: dict[str, list[str]] = {}
@@ -1362,6 +1366,7 @@ class TestGroupService:
                     "verify_points": verify_points,
                     "full_play_sequence": scenario_full_seq,
                     "banker": scenario_banker,
+                    "protagonist_robot_id": protagonist_robot_id,
                     "init_hands": scenario_init_hands,
                     "bottom_cards": scenario_bottom,
                     "current_step": scenario_current_step,

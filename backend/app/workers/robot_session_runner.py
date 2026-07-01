@@ -250,7 +250,8 @@ class PendingSession:
     device_id: str
     scenario_id: str
     robot_role_id: str
-    game_device_id: str
+    scene_role_id: str = ""
+    game_device_id: str = ""
     phase: str = "enter_game"
 
 
