@@ -15,6 +15,7 @@ import sys
 import time
 from typing import Any, Callable
 
+import httpx
 from engine_core import cloud_rpa_context
 from engine_api.remote.remote_controller import invoke_native_method
 
@@ -72,6 +73,12 @@ def _parse_args() -> argparse.Namespace:
         type=float,
         default=120.0,
         help="wait_for_user_reversal 超时（秒）",
+    )
+    p.add_argument(
+        "--next-round-timeout",
+        type=float,
+        default=120.0,
+        help="POST /next-round 超时（秒，含造牌与落库）",
     )
     p.add_argument(
         "--game-device-id",
@@ -466,7 +473,26 @@ def _try_start_next_round(
         session_id: str,
 ) -> bool:
     """POST /next-round 开启下一场景 → invoke_native_method(start_next_round) 通知 Robot。"""
-    resp = client.start_next_round(session_id, device_id)
+    try:
+        resp = client.start_next_round(session_id, device_id)
+    except httpx.TimeoutException:
+        _emit(
+            "invoke",
+            method="start_next_round",
+            code=2006,
+            message=f"next-round HTTP timeout after {client.next_round_timeout}s",
+            previous_session_id=session_id,
+        )
+        return False
+    except httpx.HTTPError as exc:
+        _emit(
+            "invoke",
+            method="start_next_round",
+            code=2006,
+            message=f"next-round HTTP error: {exc}",
+            previous_session_id=session_id,
+        )
+        return False
     data = envelope_data(resp) if envelope_ok(resp) else {}
     if not isinstance(data, dict):
         data = {}
@@ -565,7 +591,10 @@ def main() -> int:
         role=device_ctx.role,
     )
 
-    client = RobotSessionClient(args.api_base_url)
+    client = RobotSessionClient(
+        args.api_base_url,
+        next_round_timeout=args.next_round_timeout,
+    )
 
     try:
         from engine_core.app import async_main_with_websocket
@@ -588,100 +617,103 @@ def main() -> int:
         # 轮询 pending → run_session：init → 感知循环
         active_session_id: str | None = None
 
+        cloud_rpa_context.RPC_TIMEOUT = 30000.0
+        cloud_rpa_context.WAIT_TIMEOUT = 30000.0
+        cloud_rpa_context.FIND_TIMEOUT = 30000.0
+
         while running:
-            if not active_session_id:
-                pending = _pick_pending_session(client, device_ctx.device_id)
-                if not pending or not pending.session_id:
-                    time.sleep(max(0.5, args.pending_poll_sec))
+            try:
+                if not active_session_id:
+                    pending = _pick_pending_session(client, device_ctx.device_id)
+                    if not pending or not pending.session_id:
+                        time.sleep(max(0.5, args.pending_poll_sec))
+                        continue
+
+                    if not pending.game_device_id:
+                        pending.game_device_id = device_ctx.extra.get("game_device_id", "")
+
+                    # 首局：enter_game → into_room → ready_game
+                    if pending.phase == "enter_game":
+                        if not _try_enter_game(
+                                client,
+                                device_id=device_ctx.device_id,
+                        ):
+                            time.sleep(max(0.5, args.pending_poll_sec))
+                            continue
+                        if not _try_into_room_flow(
+                                client,
+                                device_id=device_ctx.device_id,
+                                robot_role_id=pending.robot_role_id,
+                                session_id=pending.session_id,
+                                running=lambda: running,
+                                poll_sec=args.pending_poll_sec,
+                        ):
+                            time.sleep(max(0.5, args.pending_poll_sec))
+                            continue
+                        if not _try_ready_game(
+                                client,
+                                device_id=device_ctx.device_id,
+                                session_id=pending.session_id,
+                                include_room_id=False,
+                        ):
+                            time.sleep(max(0.5, args.pending_poll_sec))
+                            continue
+                    # 续局 / 重试：已在房间内，仅 ready_game（不进厅、不进房）
+                    elif pending.phase == "init_command":
+                        if not _try_ready_game(
+                                client,
+                                device_id=device_ctx.device_id,
+                                session_id=pending.session_id,
+                                include_room_id=False,
+                        ):
+                            time.sleep(max(0.5, args.pending_poll_sec))
+                            continue
+                    elif pending.phase not in ("perception_wait", "action_execute"):
+                        time.sleep(max(0.5, args.pending_poll_sec))
+                        continue
+
+                    _emit("status", "connected")
+                    _emit(
+                        "device",
+                        status="connected",
+                        device_id=device_ctx.device_id,
+                        target_id=device_ctx.target_id,
+                        ws_url=device_ctx.ws_url,
+                        role=device_ctx.role,
+                        api_base_url=args.api_base_url,
+                    )
+                    active_session_id = pending.session_id
+                    _emit(
+                        "session",
+                        session_id=pending.session_id,
+                        phase=pending.phase,
+                        code=0,
+                        message="session picked",
+                        scenario_id=pending.scenario_id,
+                        robot_role_id=pending.robot_role_id,
+                    )
+                    log_ctx.begin_session(
+                        pending.session_id,
+                        scenario_id=pending.scenario_id,
+                        robot_role_id=pending.robot_role_id,
+                    )
+                    try:
+                        runner.run_session(pending, running=lambda: running)
+                    finally:
+                        log_ctx.end_session()
+                    # 牌局结束：通知 Robot 开下一局场景（后端创建 init_command 续局会话）
+                    _try_start_next_round(
+                        client,
+                        device_id=device_ctx.device_id,
+                        session_id=pending.session_id,
+                    )
+                    active_session_id = None
                     continue
-
-                cloud_rpa_context.RPC_TIMEOUT = 30000.0
-                cloud_rpa_context.WAIT_TIMEOUT = 30000.0
-                cloud_rpa_context.FIND_TIMEOUT = 30000.0
-
-                if not pending.game_device_id:
-                    pending.game_device_id = device_ctx.extra.get("game_device_id", "")
-
-                # 首局 enter_game：进厅 → 按顺位 into_room → ready_game
-                need_enter = pending.phase == "enter_game"
-                if need_enter:
-                    if not _try_enter_game(
-                            client,
-                            device_id=device_ctx.device_id,
-                    ):
-                        time.sleep(max(0.5, args.pending_poll_sec))
-                        continue
-                    if not _try_into_room_flow(
-                            client,
-                            device_id=device_ctx.device_id,
-                            robot_role_id=pending.robot_role_id,
-                            session_id=pending.session_id,
-                            running=lambda: running,
-                            poll_sec=args.pending_poll_sec,
-                    ):
-                        time.sleep(max(0.5, args.pending_poll_sec))
-                        continue
-                    if not _try_ready_game(
-                            client,
-                            device_id=device_ctx.device_id,
-                            session_id=pending.session_id,
-                            include_room_id=False,
-                    ):
-                        time.sleep(max(0.5, args.pending_poll_sec))
-                        continue
-                elif pending.phase == "init_command":
-                    if not _try_ready_game(
-                            client,
-                            device_id=device_ctx.device_id,
-                            session_id=pending.session_id,
-                            include_room_id=False,
-                    ):
-                        time.sleep(max(0.5, args.pending_poll_sec))
-                        continue
-
-                _emit("status", "connected")
-                _emit(
-                    "device",
-                    status="connected",
-                    device_id=device_ctx.device_id,
-                    target_id=device_ctx.target_id,
-                    ws_url=device_ctx.ws_url,
-                    role=device_ctx.role,
-                    api_base_url=args.api_base_url,
-                )
-                active_session_id = pending.session_id
-                _emit(
-                    "session",
-                    session_id=pending.session_id,
-                    phase=pending.phase,
-                    code=0,
-                    message="session picked",
-                    scenario_id=pending.scenario_id,
-                    robot_role_id=pending.robot_role_id,
-                )
-                log_ctx.begin_session(
-                    pending.session_id,
-                    scenario_id=pending.scenario_id,
-                    robot_role_id=pending.robot_role_id,
-                )
-                try:
-                    runner.run_session(pending, running=lambda: running)
-                finally:
-                    log_ctx.end_session()
-                # 牌局结束：通知 Robot 开下一局场景（后端同时创建 perception_wait 续局会话）
-                _try_start_next_round(
-                    client,
-                    device_id=device_ctx.device_id,
-                    session_id=pending.session_id,
-                )
-                active_session_id = None
-                continue
-
-            time.sleep(0.2)
-
+                time.sleep(0.2)
+            except BaseException as e:
+                _emit("status", str(e))
     except BaseException as exc:
         _emit("status", "error", str(exc))
-        return 1
     finally:
         _emit("status", "disconnected")
 

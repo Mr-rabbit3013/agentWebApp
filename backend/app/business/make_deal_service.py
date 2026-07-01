@@ -100,7 +100,8 @@ def build_play_script_preview_from_payload(
 async def post_make_deal_start(payload: dict[str, Any]) -> dict[str, Any]:
     """转发至外部造牌服务 POST /api/makedeal/start。"""
     url = settings.make_deal_api_url
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    timeout = float(settings.make_deal_http_timeout_sec or 90.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
         response = await client.post(
             url,
             headers={"Content-Type": "application/json"},

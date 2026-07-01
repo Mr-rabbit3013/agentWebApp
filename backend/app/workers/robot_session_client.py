@@ -14,9 +14,16 @@ def utcnow_iso() -> str:
 
 
 class RobotSessionClient:
-    def __init__(self, base_url: str, *, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout: float = 30.0,
+        next_round_timeout: float | None = None,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self.next_round_timeout = next_round_timeout if next_round_timeout is not None else max(timeout, 120.0)
 
     def _request(
         self,
@@ -25,9 +32,11 @@ class RobotSessionClient:
         *,
         params: dict[str, Any] | None = None,
         json_body: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         url = f"{self.base_url}{path}"
-        with httpx.Client(timeout=self.timeout) as client:
+        effective_timeout = self.timeout if timeout is None else timeout
+        with httpx.Client(timeout=effective_timeout) as client:
             resp = client.request(method, url, params=params, json=json_body)
             resp.raise_for_status()
             data = resp.json()
@@ -80,6 +89,7 @@ class RobotSessionClient:
             "POST",
             f"/robot-sessions/{session_id}/next-round",
             json_body={"device_id": device_id, "trigger_make_deal": trigger_make_deal},
+            timeout=self.next_round_timeout,
         )
 
     def get_status(self, session_id: str) -> dict[str, Any]:

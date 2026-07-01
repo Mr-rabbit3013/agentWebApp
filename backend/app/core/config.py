@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     robot_session_api_base: str = "http://127.0.0.1:8000/api/v1"
     robot_session_pending_poll_sec: float = 2.0
     robot_session_perception_timeout_sec: float = 120.0
+    robot_session_next_round_timeout_sec: float = 120.0
     robot_mock_default_scenario_id: str = ""
 
     # Worker 子进程日志目录（相对项目根目录 AgentWebApp/）
@@ -59,6 +60,7 @@ class Settings(BaseSettings):
 
     # 造牌服务（POST /api/makedeal/start）
     make_deal_api_url: str = "http://192.168.102.53:5000/api/makedeal/start"
+    make_deal_http_timeout_sec: float = 90.0
     make_deal_room_id: int = 14492
     make_deal_razz_value: int = 12
     make_deal_banker: int = 1

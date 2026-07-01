@@ -626,87 +626,89 @@ class RobotSessionRunner:
         robot_role_id = pending.robot_role_id
 
         while running():
-            event = wait_reversal_event(timeout_seconds=self.perception_timeout)
-            if event is None:
-                self.emit("reversal", session_id=session_id, code=2003, message="reversal timeout")
-                continue
+            try:
+                event = wait_reversal_event(timeout_seconds=self.perception_timeout)
+                if event is None:
+                    self.emit("reversal", session_id=session_id, code=2003, message="reversal timeout")
+                    continue
 
-            res_id = event.action_type
-            text = event.action_text
-            robot_id = event.robot_id
-
-            self.emit(
-                "reversal",
-                session_id=session_id,
-                action_type=res_id,
-                action_view=event.action_view,
-                robot_id=robot_id,
-                code=0,
-            )
-
-            keep_running = True
-
-            if res_id == EVENT_GAME_TURN_START:
-                data = _load_reversal_data(text)
-                cards = data.get("cards", [])
-                screenshot_url = data.get("screenshot_url", "")
-                event.extra.update(data)
-                event.extra["cards"] = cards
-                event.extra["screenshot_url"] = screenshot_url
-                event.extra["is_current_turn_role"] = True
-                event.extra["current_turn"] = robot_role_id
-                event.extra["robot_role_id"] = robot_role_id
-                keep_running = self._handle_turn_start(
-                    session_id,
-                    robot_role_id,
-                    event,
-                )
-                _log.info(
-                    "EVENT_GAME_TURN_START handled session=%s role=%s keep_running=%s",
-                    session_id,
-                    robot_role_id,
-                    keep_running,
-                )
-                self._notify_reversal_handled(session_id)
-
-            elif res_id == EVENT_GAME_OVER:
-                keep_running = self._handle_game_over(session_id, robot_role_id, event)
-                self._notify_reversal_handled(session_id)
-                break
-            elif res_id == EVENT_GAME_HOSTED:
-                data = _load_reversal_data(text)
-                status = data.get("hosted_status", "")
-                event.extra.update(data)
-                keep_running = self._handle_game_hosted(session_id, event, status=status)
-
-            elif res_id == EVENT_GAME_RECOGNITION_ERROR:
-                data = _load_reversal_data(text)
-                error = data.get("error") or event.action_text
-                screenshot_url = data.get("screenshot_url", "")
-                event.extra.update(data)
+                res_id = event.action_type
+                text = event.action_text
+                robot_id = event.robot_id
                 self.emit(
                     "reversal",
                     session_id=session_id,
                     action_type=res_id,
-                    screenshot_url=screenshot_url,
-                    code=2003,
-                    message=str(error),
-                )
-                keep_running = self._handle_recognition_error(session_id, robot_role_id, event)
-
-            elif res_id == RES_BUSY:
-                message = text.get("message") if isinstance(text, dict) else text
-                self.emit(
-                    "reversal",
-                    session_id=session_id,
-                    action_type=res_id,
+                    action_view=event.action_view,
+                    robot_id=robot_id,
                     code=0,
-                    message=str(message or "system busy"),
                 )
+                keep_running = True
+                if res_id == EVENT_GAME_TURN_START:
+                    data = _load_reversal_data(text)
+                    cards = data.get("cards", [])
+                    screenshot_url = data.get("screenshot_url", "")
+                    event.extra.update(data)
+                    event.extra["cards"] = cards
+                    event.extra["screenshot_url"] = screenshot_url
+                    event.extra["is_current_turn_role"] = True
+                    event.extra["current_turn"] = robot_role_id
+                    event.extra["robot_role_id"] = robot_role_id
+                    keep_running = self._handle_turn_start(
+                        session_id,
+                        robot_role_id,
+                        event,
+                    )
+                    _log.info(
+                        "EVENT_GAME_TURN_START handled session=%s role=%s keep_running=%s",
+                        session_id,
+                        robot_role_id,
+                        keep_running,
+                    )
+                    self._notify_reversal_handled(session_id)
+                elif res_id == EVENT_GAME_OVER:
+                    keep_running = self._handle_game_over(session_id, robot_role_id, event)
+                    self._notify_reversal_handled(session_id)
+                    break
+                elif res_id == EVENT_GAME_HOSTED:
+                    data = _load_reversal_data(text)
+                    status = data.get("hosted_status", "")
+                    event.extra.update(data)
+                    keep_running = self._handle_game_hosted(session_id, event, status=status)
 
-            else:
-                keep_running = self._handle_generic_perception(session_id, robot_role_id, event)
-
+                elif res_id == EVENT_GAME_RECOGNITION_ERROR:
+                    data = _load_reversal_data(text)
+                    error = data.get("error") or event.action_text
+                    screenshot_url = data.get("screenshot_url", "")
+                    event.extra.update(data)
+                    self.emit(
+                        "reversal",
+                        session_id=session_id,
+                        action_type=res_id,
+                        screenshot_url=screenshot_url,
+                        code=2003,
+                        message=str(error),
+                    )
+                    keep_running = self._handle_recognition_error(session_id, robot_role_id, event)
+                elif res_id == RES_BUSY:
+                    message = text.get("message") if isinstance(text, dict) else text
+                    self.emit(
+                        "reversal",
+                        session_id=session_id,
+                        action_type=res_id,
+                        code=0,
+                        message=str(message or "system busy"),
+                    )
+                else:
+                    keep_running = self._handle_generic_perception(session_id, robot_role_id, event)
+            except Exception as e:
+                self.emit(
+                    "run_session_error",
+                    session_id=session_id,
+                    code=0,
+                    message=str(e or "system busy"),
+                )
+                continue
             time.sleep(0.05)
 
     def _report_perception_for_event(

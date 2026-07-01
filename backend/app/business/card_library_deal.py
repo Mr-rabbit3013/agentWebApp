@@ -602,14 +602,11 @@ def build_full_deal_from_scenario(
             if required_enums
             else []
         )
-        role_required[role] = (required_enums, required_ids)
-
-    for role in params.role_keys:
-        required_enums, required_ids = role_required[role]
         for cid in required_ids:
             if cid in used_ids:
                 raise ValueError(f"机器人 {role} 必要牌与其他角色重复: {cid}")
         used_ids.update(required_ids)
+        role_required[role] = (required_enums, required_ids)
 
     for role in params.role_keys:
         required_enums, required_ids = role_required[role]

@@ -108,3 +108,28 @@ def test_build_deal_skips_unexpandable_library_item():
         played_item_ids=played,
     )
     assert payload["Chair0"]
+
+
+def test_build_deal_distinct_required_ids_across_roles_same_rank_enum():
+    """多角色 init_hands 同为 Card_BQ 时，应按点数分配到不同造牌 ID，避免下一局造牌失败。"""
+    scenario = {
+        "backend_payload": {
+            "init_hands": {
+                "0": ["Card_BQ"],
+                "1": ["Card_BQ"],
+                "2": ["Card_R4"],
+            }
+        },
+        "play_sequence": [
+            {"actor": "0", "action": "Btn_Throw", "cards": ["Card_BQ"], "card_type": "single"},
+            {"actor": "1", "action": "Btn_Throw", "cards": ["Card_BQ"], "card_type": "single"},
+            {"actor": "2", "action": "Btn_Throw", "cards": ["Card_R4"], "card_type": "single"},
+        ],
+        "card_type_plan": {"type": "single", "minor_size": 0},
+        "protagonist_robot_id": "0",
+    }
+    payload, _meta = build_full_deal_from_scenario(scenario, app_id="test", played_item_ids=set())
+    chair0 = set(payload["Chair0"].split("|"))
+    chair1 = set(payload["Chair1"].split("|"))
+    assert chair0.isdisjoint(chair1)
+    assert len(set(payload["Total"].split("|"))) == 54

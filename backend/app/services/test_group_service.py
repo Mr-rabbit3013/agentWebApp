@@ -691,6 +691,66 @@ class TestGroupService:
         group.updated_at = _utcnow()
         await self.db.commit()
 
+    async def archive_completed_round_snapshot(
+        self,
+        group_id: str,
+        *,
+        scenario_id: str,
+        scenario_index: int,
+        deal_round_index: int,
+        active_deal: dict[str, Any] | None = None,
+        full_seq: list[dict[str, Any]] | None = None,
+        step_results: list[dict[str, Any]] | None = None,
+        current_step: int = 0,
+        status: str = "completed",
+    ) -> None:
+        """将已完成轮次写入 run_records（显式索引，可在推进下一场景后异步落库）。"""
+        group = await self.get_by_id(group_id)
+        if not group:
+            return
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        rounds_per = _rounds_per_scenario(cfg)
+        active = dict(active_deal) if isinstance(active_deal, dict) else {}
+        page_no = _scenario_round_page_no(deal_round_index)
+        record = {
+            "page_no": page_no,
+            "scenario_index": int(scenario_index),
+            "scenario_id": scenario_id.strip(),
+            "deal_round_index": int(deal_round_index),
+            "deal_round_no": int(deal_round_index) + 1,
+            "rounds_per_scenario": rounds_per,
+            "status": status,
+            "archived_at": _fmt_dt(_utcnow()),
+            "banker": active.get("banker"),
+            "init_hands": active.get("init_hands") if isinstance(active.get("init_hands"), dict) else {},
+            "bottom_cards": list(active.get("bottom_cards") or []),
+            "full_play_sequence": list(full_seq or active.get("full_play_sequence") or []),
+            "step_results": list(step_results or active.get("step_results") or []),
+            "setup_events": list(active.get("setup_events") or []),
+            "current_step": int(current_step or 0),
+        }
+        run_records = [
+            r
+            for r in (cfg.get("run_records") or [])
+            if isinstance(r, dict)
+            and not (
+                int(r.get("scenario_index") or -1) == int(scenario_index)
+                and int(r.get("deal_round_index") or -1) == int(deal_round_index)
+            )
+        ]
+        run_records.append(record)
+        run_records.sort(
+            key=lambda r: (
+                int(r.get("scenario_index") or 0),
+                int(r.get("deal_round_index") or 0),
+            )
+        )
+        cfg["run_records"] = run_records
+        cfg.pop("active_round_deal", None)
+        group.settings = cfg
+        group.updated_at = _utcnow()
+        await self.db.commit()
+
     async def sync_active_round_progress(
         self,
         group_id: str,

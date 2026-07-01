@@ -69,6 +69,19 @@ from app.services.test_group_service import TestGroupService, _normalize_group_s
 
 logger = logging.getLogger(__name__)
 
+
+async def _archive_completed_round_background(payload: dict[str, Any]) -> None:
+    """异步落库已完成轮次，避免阻塞 next-round 响应。"""
+    try:
+        async with AsyncSessionLocal() as db:
+            await TestGroupService(db).archive_completed_round_snapshot(**payload)
+    except Exception:
+        logger.exception(
+            "background archive round failed group=%s scenario=%s",
+            payload.get("group_id"),
+            payload.get("scenario_id"),
+        )
+
 AUTO_COMPARE_SKIPPED = "auto_skipped"
 AUTO_COMPARE_NO_AFFORD = "auto_no_afford"
 AUTO_REASON_SKIPPED = "timeline_skipped"
@@ -995,9 +1008,15 @@ class RobotSessionService:
         mock_mode: bool = False,
         skip_connection_check: bool = False,
         test_group_id: str = "",
+        scenario: TestScenarioModel | None = None,
+        full_play_sequence: list[dict[str, Any]] | None = None,
+        deal_payload: dict[str, Any] | None = None,
     ) -> RobotRpcResponse[RobotSessionStartData]:
         device = await self._load_device(device_id)
-        scenario = await self._load_scenario(scenario_id)
+        if scenario is None:
+            scenario = await self._load_scenario(scenario_id)
+        elif str(scenario.id) != str(scenario_id):
+            scenario = await self._load_scenario(scenario_id)
         app = await AppIdService(self.db).get_by_id(scenario.app_id)
         role_count = int(app.role_count or 3) if app else 3
 
@@ -1025,7 +1044,11 @@ class RobotSessionService:
         gid = _new_session_id()
         gdevice = await self._resolve_game_device_id(device, game_device_id)
 
-        full_seq, deal_payload = await self._build_play_preview(scenario, test_group_id=test_group_id.strip())
+        if full_play_sequence is not None:
+            full_seq = list(full_play_sequence)
+            deal_pl = dict(deal_payload) if isinstance(deal_payload, dict) else {}
+        else:
+            full_seq, deal_pl = await self._build_play_preview(scenario, test_group_id=test_group_id.strip())
         action_queue = build_action_queue_for_role(sj, robot_role_id, full_play_sequence=full_seq)
         init_cmd = build_init_command_for_role(
             sj,
@@ -1035,7 +1058,7 @@ class RobotSessionService:
         )
         scene_role_id = init_cmd.scene_role_id or scene_role_id
         current_hand = _resolve_current_hand_at_start(
-            payload=deal_payload,
+            payload=deal_pl,
             robot_role_id=str(robot_role_id),
             init_command=init_cmd,
         )
@@ -1768,6 +1791,7 @@ class RobotSessionService:
         round_already_advanced = (
             str(cfg.get("last_completed_scenario_id") or "").strip() == completed_scenario_id.strip()
         )
+        archive_snapshot: dict[str, Any] | None = None
 
         if not round_already_advanced:
             logger.info(
@@ -1785,14 +1809,17 @@ class RobotSessionService:
             if not full_seq and state.init_command:
                 full_seq = list(state.init_command.full_play_sequence or [])
             snap = self.build_play_snapshot(group.id, full_seq) if full_seq else {"step_results": [], "current_step": 0}
-            await tg_svc.archive_current_round(
-                group.id,
-                scenario_id=completed_scenario_id,
-                full_seq=full_seq,
-                step_results=list(snap.get("step_results") or []),
-                current_step=int(snap.get("current_step") or 0),
-                status="failed" if state.phase == "failed" else "completed",
-            )
+            archive_snapshot = {
+                "group_id": group.id,
+                "scenario_id": completed_scenario_id,
+                "scenario_index": int(cfg.get("scenario_round_index") or 0),
+                "deal_round_index": int(cfg.get("deal_round_index") or 0),
+                "active_deal": dict(active_deal) if isinstance(active_deal, dict) else {},
+                "full_seq": full_seq,
+                "step_results": list(snap.get("step_results") or []),
+                "current_step": int(snap.get("current_step") or 0),
+                "status": "failed" if state.phase == "failed" else "completed",
+            }
             group = await tg_svc.get_by_id(group.id) or group
             next_info = await tg_svc.resolve_next_scenario(group, completed_scenario_id)
         else:
@@ -1818,24 +1845,34 @@ class RobotSessionService:
         next_scenario_id, scenario_title = next_info
 
         make_deal_brief = RobotMockMakeDealBrief()
+        next_scenario: TestScenarioModel | None = None
+        cached_full_seq: list[dict[str, Any]] | None = None
+        cached_deal_payload: dict[str, Any] | None = None
+
+        async def _sync_archive_if_needed() -> None:
+            if archive_snapshot:
+                await tg_svc.archive_completed_round_snapshot(**archive_snapshot)
+
         if trigger_make_deal and not tg_svc.active_round_deal_matches(group, next_scenario_id):
             try:
-                scenario = await self._load_scenario(next_scenario_id)
+                next_scenario = await self._load_scenario(next_scenario_id)
                 room_cfg = group.settings if isinstance(group.settings, dict) else {}
                 make_deal_brief = await self.trigger_make_deal_for_scenario(
-                    scenario,
+                    next_scenario,
                     room_id=room_cfg.get("room_id"),
                     razz_value=room_cfg.get("razz_value"),
                     banker=room_cfg.get("banker"),
                     test_group_id=group.id,
                 )
                 if not make_deal_brief.success:
+                    await _sync_archive_if_needed()
                     return RobotRpcResponse(
                         code=ROBOT_ERR_NEXT_ROUND,
                         message=make_deal_brief.message or "make deal failed for next scenario",
                         data=None,
                     )
             except Exception as exc:
+                await _sync_archive_if_needed()
                 return RobotRpcResponse(
                     code=ROBOT_ERR_NEXT_ROUND,
                     message=str(exc),
@@ -1843,6 +1880,18 @@ class RobotSessionService:
                 )
         elif trigger_make_deal:
             make_deal_brief = RobotMockMakeDealBrief(success=True, message="reused active round deal")
+
+        group = await tg_svc.get_by_id(group.id) or group
+        active_round = (
+            (group.settings or {}).get("active_round_deal")
+            if isinstance(group.settings, dict)
+            else None
+        )
+        if isinstance(active_round, dict) and str(active_round.get("scenario_id") or "") == str(next_scenario_id):
+            cached_full_seq = list(active_round.get("full_play_sequence") or [])
+            deal_raw = active_round.get("make_deal_payload")
+            if isinstance(deal_raw, dict) and deal_raw:
+                cached_deal_payload = deal_raw
 
         start_resp = await self.start_session(
             device_id=resolved_device_id,
@@ -1852,22 +1901,25 @@ class RobotSessionService:
             mock_mode=state.mock_mode,
             skip_connection_check=True,
             test_group_id=group.id,
+            scenario=next_scenario,
+            full_play_sequence=cached_full_seq,
+            deal_payload=cached_deal_payload,
         )
         if start_resp.code != 0 or not start_resp.data:
+            await _sync_archive_if_needed()
             return RobotRpcResponse(
                 code=start_resp.code or ROBOT_ERR_NEXT_ROUND,
                 message=start_resp.message or "start next session failed",
                 data=None,
             )
 
-        # 续局：Robot 已在桌内，跳过 enter_game/ready_game，直接进入出牌感知阶段
+        if archive_snapshot:
+            asyncio.create_task(_archive_completed_round_background(archive_snapshot))
+
+        # 续局：Robot 已在桌内，跳过 enter_game/into_room，由 Worker 仅执行 ready_game
         new_state = self.require_session(start_resp.data.session_id)
         if new_state:
-            init_cmd = await self._rebuild_init_command(new_state)
-            if init_cmd:
-                new_state.init_command = init_cmd
-                new_state.scene_role_id = init_cmd.scene_role_id or new_state.scene_role_id
-            new_state.phase = "perception_wait"
+            new_state.phase = "init_command"
             new_state.touch()
 
         return RobotRpcResponse(

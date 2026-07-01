@@ -263,6 +263,8 @@ class DeviceWsManager:
             str(settings.robot_session_pending_poll_sec),
             "--perception-timeout",
             str(settings.robot_session_perception_timeout_sec),
+            "--next-round-timeout",
+            str(settings.robot_session_next_round_timeout_sec),
         ]
         if settings.rpa_logger_switch:
             cmd.append("--logger-switch")
