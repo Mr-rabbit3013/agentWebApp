@@ -50,11 +50,20 @@ class RobotSessionClient:
     def get_enter_game(self, device_id: str) -> dict[str, Any]:
         return self._request("GET", "/robot-sessions/enter-game", params={"device_id": device_id})
 
-    def get_ready_game(self, device_id: str, *, include_room_id: bool = False) -> dict[str, Any]:
+    def get_ready_game(
+        self,
+        device_id: str,
+        *,
+        include_room_id: bool = False,
+        session_id: str = "",
+    ) -> dict[str, Any]:
+        params: dict[str, Any] = {"device_id": device_id, "include_room_id": include_room_id}
+        if session_id.strip():
+            params["session_id"] = session_id.strip()
         return self._request(
             "GET",
             "/robot-sessions/ready-game",
-            params={"device_id": device_id, "include_room_id": include_room_id},
+            params=params,
         )
 
     def query_into_room_turn(

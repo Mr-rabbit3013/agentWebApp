@@ -68,6 +68,9 @@ def _should_reconnect_on_startup(dev) -> bool:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ensure_log_run_dir(resolve_logs_root(settings.worker_logs_path))
+    from app.core.logging_config import setup_api_makedeal_logging
+
+    setup_api_makedeal_logging()
     await _ensure_schema_columns()
 
     # 可选：启动时重连（默认关闭；worker 由 POST /devices/register 按需拉起）

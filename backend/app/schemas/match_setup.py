@@ -128,9 +128,15 @@ def dispatch_match_setup_to_robots(
     返回 { robot_id: [动作步骤, ...] }，各配角获得相同的 supporting_actions 副本。
     """
     cfg = normalize_match_setup_config(match_setup_config) or MatchSetupConfig()
-    ref = setup_output.get("config_ref") or {}
-    protagonist_id = str(ref.get("protagonist_robot_id") or cfg.protagonist_robot_id)
-    supporting_ids = ref.get("supporting_robot_ids") or cfg.supporting_robot_ids
+    ref = setup_output.get("config_ref") or setup_output.get("config") or {}
+    if not isinstance(ref, dict):
+        ref = {}
+    if match_setup_config is not None:
+        protagonist_id = str(cfg.protagonist_robot_id)
+        supporting_ids = list(cfg.supporting_robot_ids or [])
+    else:
+        protagonist_id = str(ref.get("protagonist_robot_id") or cfg.protagonist_robot_id)
+        supporting_ids = ref.get("supporting_robot_ids") or cfg.supporting_robot_ids
     if not isinstance(supporting_ids, list):
         supporting_ids = [str(supporting_ids)]
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import httpx
@@ -97,18 +98,42 @@ def build_play_script_preview_from_payload(
     return {"payload": payload, "fill_meta": fill_meta, "play_script": play_script}
 
 
-async def post_make_deal_start(payload: dict[str, Any]) -> dict[str, Any]:
+async def post_make_deal_start(
+    payload: dict[str, Any],
+    *,
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """转发至外部造牌服务 POST /api/makedeal/start。"""
+    from app.core.logging_config import log_make_deal_request, log_make_deal_response
+
     url = settings.make_deal_api_url
     timeout = float(settings.make_deal_http_timeout_sec or 90.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        response = await client.post(
+    log_make_deal_request(url=url, payload=payload, context=context)
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.post(
+                url,
+                headers={"Content-Type": "application/json"},
+                json=payload,
+            )
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError(f"造牌服务响应不是 JSON 对象: {data!r}")
+            log_make_deal_response(
+                url=url,
+                response=data,
+                context=context,
+                success=bool(data.get("success")),
+            )
+            return data
+    except Exception as exc:
+        from app.core.logging_config import get_makedeal_logger
+
+        get_makedeal_logger().error(
+            "POST %s failed | context=%s | error=%s",
             url,
-            headers={"Content-Type": "application/json"},
-            json=payload,
+            json.dumps(context or {}, ensure_ascii=False, default=str),
+            exc,
         )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict):
-            raise ValueError(f"造牌服务响应不是 JSON 对象: {data!r}")
-        return data
+        raise

@@ -181,7 +181,17 @@ async def start_make_deal(
             deck_config=deck_cfg,
             role_count=role_count,
         )
-        remote = await post_make_deal_start(payload)
+        remote = await post_make_deal_start(
+            payload,
+            context={
+                "source": "api/v1/makedeal/start",
+                "test_scenario_id": body.test_scenario_id,
+                "razz_value": body.razz_value if body.razz_value is not None else settings.make_deal_razz_value,
+                "banker": body.banker if body.banker is not None else settings.make_deal_banker,
+                "room_id": settings.make_deal_room_id,
+                "role_count": role_count,
+            },
+        )
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"造牌服务请求失败: {exc}") from exc
     except ValueError as exc:

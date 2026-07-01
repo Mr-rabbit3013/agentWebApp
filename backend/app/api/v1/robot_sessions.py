@@ -107,6 +107,7 @@ async def get_enter_game_by_device(
 @router.get("/ready-game", response_model=RobotRpcResponse[RobotReadyGameData])
 async def get_ready_game_by_device(
     device_id: str = Query(..., description="Worker 阶段 2：按设备拉取 ready_game 初始化命令"),
+    session_id: str = Query("", description="可选：指定会话 ID，避免同设备多会话时取错"),
     include_room_id: bool = Query(
         False,
         description="首局进桌准备为 true，下发 RoomID；续局/重试准备为 false",
@@ -117,6 +118,7 @@ async def get_ready_game_by_device(
     return await _svc(db).get_ready_game_for_device(
         device_id.strip(),
         include_room_id=include_room_id,
+        session_id=session_id.strip(),
     )
 
 

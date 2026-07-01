@@ -390,7 +390,11 @@ def _try_ready_game(
         include_room_id: bool = False,
 ) -> bool:
     """GET /ready-game → invoke ready_game → 上报 perception_wait。"""
-    resp = client.get_ready_game(device_id, include_room_id=include_room_id)
+    resp = client.get_ready_game(
+        device_id,
+        include_room_id=include_room_id,
+        session_id=session_id,
+    )
     if not envelope_ok(resp):
         _emit(
             "invoke",

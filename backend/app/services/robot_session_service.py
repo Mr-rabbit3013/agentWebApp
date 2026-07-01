@@ -250,9 +250,10 @@ def build_action_queue_for_role(
     robot_role_id: str,
     *,
     full_play_sequence: list[dict[str, Any]] | None = None,
+    app_match_setup: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """为指定角色构建待执行动作队列（含完整剧本续出）。"""
-    scene_id = _scene_role_id(scenario_json)
+    scene_id = _scene_role_id(scenario_json, app_match_setup)
     queue: list[dict[str, Any]] = []
     seen_steps: set[int] = set()
 
@@ -817,15 +818,17 @@ def build_init_command_for_role(
 
     if match_setup.get("protagonist_actions"):
         cfg_ref = match_setup.get("config_ref") or match_setup.get("config") or {}
-        dispatched = dispatch_match_setup_to_robots(
-            match_setup,
-            cfg_ref if isinstance(cfg_ref, dict) else None,
-        )
+        if not isinstance(cfg_ref, dict):
+            cfg_ref = {}
+        cfg_ref = dict(cfg_ref)
+        # 主角随场景 protagonist_robot_id 变化，不能用 App 配置里写死的编号
+        cfg_ref["protagonist_robot_id"] = str(resolved_scene_id)
+        cfg_ref["supporting_robot_ids"] = [
+            str(i) for i in range(3) if str(i) != str(resolved_scene_id)
+        ]
+        dispatched = dispatch_match_setup_to_robots(match_setup, cfg_ref)
         init_actions = _normalize_init_steps(dispatched.get(str(robot_role_id)) or [])
-        pid = str(
-            (cfg_ref.get("protagonist_robot_id") if isinstance(cfg_ref, dict) else None)
-            or resolved_scene_id
-        )
+        pid = str(resolved_scene_id)
         for rid, steps in dispatched.items():
             if str(rid) != pid:
                 supporting_actions = _normalize_init_steps(steps)
@@ -1049,7 +1052,12 @@ class RobotSessionService:
             deal_pl = dict(deal_payload) if isinstance(deal_payload, dict) else {}
         else:
             full_seq, deal_pl = await self._build_play_preview(scenario, test_group_id=test_group_id.strip())
-        action_queue = build_action_queue_for_role(sj, robot_role_id, full_play_sequence=full_seq)
+        action_queue = build_action_queue_for_role(
+            sj,
+            robot_role_id,
+            full_play_sequence=full_seq,
+            app_match_setup=app_ms,
+        )
         init_cmd = build_init_command_for_role(
             sj,
             scene_role_id=scene_role_id,
@@ -1159,7 +1167,7 @@ class RobotSessionService:
         return RobotRpcResponse(data=state.to_status())
 
     async def _rebuild_init_command(self, state: RobotSessionState) -> InitCommandPayload | None:
-        """按场景 + App match_setup 重新生成本角色初始化 JSON。"""
+        """按当前场景 + App match_setup 重新生成本角色初始化 JSON（主角/配角随场景切换）。"""
         try:
             scenario = await self._load_scenario(state.scenario_id)
         except ValueError:
@@ -1167,12 +1175,60 @@ class RobotSessionService:
         sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
         app = await AppIdService(self.db).get_by_id(scenario.app_id)
         app_ms = _as_match_setup_dict(app.match_setup if app else None)
+        scene_role_id = _scene_role_id(sj, app_ms)
         return build_init_command_for_role(
             sj,
-            scene_role_id=state.scene_role_id,
+            scene_role_id=scene_role_id,
             robot_role_id=state.robot_role_id,
             app_match_setup=app_ms,
         )
+
+    async def _refresh_session_role_binding(self, state: RobotSessionState) -> None:
+        """场景切换后刷新 scene_role_id、init_command、action_queue 与手牌。"""
+        try:
+            scenario = await self._load_scenario(state.scenario_id)
+        except ValueError:
+            return
+        sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
+        app = await AppIdService(self.db).get_by_id(scenario.app_id)
+        app_ms = _as_match_setup_dict(app.match_setup if app else None)
+        scene_role_id = _scene_role_id(sj, app_ms)
+        init_cmd = build_init_command_for_role(
+            sj,
+            scene_role_id=scene_role_id,
+            robot_role_id=state.robot_role_id,
+            app_match_setup=app_ms,
+        )
+        full_seq = list(state.full_play_sequence or [])
+        if not full_seq and state.test_group_id.strip():
+            full_seq, deal_pl = await self._build_play_preview(
+                scenario,
+                test_group_id=state.test_group_id.strip(),
+            )
+            if full_seq:
+                state.full_play_sequence = full_seq
+            current_hand = _resolve_current_hand_at_start(
+                payload=deal_pl,
+                robot_role_id=state.robot_role_id,
+                init_command=init_cmd,
+            )
+            if current_hand:
+                state.current_hand = current_hand
+                state.initial_hand_count = len(current_hand)
+        state.scene_role_id = init_cmd.scene_role_id or scene_role_id
+        state.init_command = init_cmd
+        state.action_queue = build_action_queue_for_role(
+            sj,
+            state.robot_role_id,
+            full_play_sequence=full_seq or state.full_play_sequence,
+            app_match_setup=app_ms,
+        )
+        state.action_index = 0
+        state.pending_action_id = None
+        state.execution_steps = []
+        state.timeline_skipped_steps = {}
+        state.last_error = ""
+        state.touch()
 
     async def get_init_command(
         self,
@@ -1919,6 +1975,7 @@ class RobotSessionService:
         # 续局：Robot 已在桌内，跳过 enter_game/into_room，由 Worker 仅执行 ready_game
         new_state = self.require_session(start_resp.data.session_id)
         if new_state:
+            await self._refresh_session_role_binding(new_state)
             new_state.phase = "init_command"
             new_state.touch()
 
@@ -1959,11 +2016,21 @@ class RobotSessionService:
             )
         )
 
-    def _pick_ready_game_session(self, device_id: str) -> RobotSessionState | None:
+    def _pick_ready_game_session(
+        self,
+        device_id: str,
+        *,
+        session_id: str = "",
+    ) -> RobotSessionState | None:
         items = [s for s in self.list_pending_for_device(device_id) if s.phase == "init_command"]
         if not items:
             return None
-        items.sort(key=lambda s: s.updated_at or "")
+        want_sid = session_id.strip()
+        if want_sid:
+            matched = [s for s in items if s.session_id == want_sid]
+            if matched:
+                return matched[0]
+        items.sort(key=lambda s: s.updated_at or "", reverse=True)
         return items[0]
 
     async def get_ready_game_for_device(
@@ -1971,9 +2038,10 @@ class RobotSessionService:
         device_id: str,
         *,
         include_room_id: bool = False,
+        session_id: str = "",
     ) -> RobotRpcResponse[RobotReadyGameData]:
         """Worker 阶段 2：按 device_id 获取 ready_game 所需初始化命令 dict。"""
-        state = self._pick_ready_game_session(device_id.strip())
+        state = self._pick_ready_game_session(device_id.strip(), session_id=session_id)
         if not state:
             return RobotRpcResponse(
                 code=ROBOT_ERR_SESSION_NOT_FOUND,
@@ -1991,6 +2059,21 @@ class RobotSessionService:
 
         state.init_command = init_cmd
         state.scene_role_id = init_cmd.scene_role_id or state.scene_role_id
+        try:
+            scenario = await self._load_scenario(state.scenario_id)
+            sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
+            app = await AppIdService(self.db).get_by_id(scenario.app_id)
+            app_ms = _as_match_setup_dict(app.match_setup if app else None)
+            state.action_queue = build_action_queue_for_role(
+                sj,
+                state.robot_role_id,
+                full_play_sequence=state.full_play_sequence,
+                app_match_setup=app_ms,
+            )
+            state.action_index = 0
+            state.pending_action_id = None
+        except ValueError:
+            pass
         state.touch()
         robot_cmd = init_command_to_robot(init_cmd)
         room_id: int | None = None
@@ -2272,7 +2355,20 @@ class RobotSessionService:
             deck_config=deck_cfg,
             role_count=role_count,
         )
-        remote = await post_make_deal_start(payload)
+        remote = await post_make_deal_start(
+            payload,
+            context={
+                "source": "robot_session.trigger_make_deal",
+                "test_scenario_id": scenario.id,
+                "scenario_title": scenario.title or "",
+                "test_group_id": test_group_id.strip() or None,
+                "app_id": scenario.app_id,
+                "razz_value": razz_value if razz_value is not None else settings.make_deal_razz_value,
+                "banker": banker if banker is not None else settings.make_deal_banker,
+                "room_id": room_id if room_id is not None else settings.make_deal_room_id,
+                "role_count": role_count,
+            },
+        )
         success = bool(remote.get("success"))
         if success:
             await played_svc.mark_played(
