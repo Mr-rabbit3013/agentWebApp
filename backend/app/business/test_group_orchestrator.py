@@ -123,14 +123,11 @@ class TestGroupOrchestrator:
         if isinstance(active, dict):
             full_seq = list(active.get("full_play_sequence") or [])
             if full_seq:
-                snap = RobotSessionService.build_play_snapshot(group_id, full_seq)
                 scenario_id = str(active.get("scenario_id") or "")
                 await self.group_svc.archive_current_round(
                     group_id,
                     scenario_id=scenario_id,
                     full_seq=full_seq,
-                    step_results=list(snap.get("step_results") or []),
-                    current_step=int(snap.get("current_step") or 0),
                     status="failed",
                 )
                 group = await self.group_svc.get_by_id(group_id) or group

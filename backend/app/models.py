@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Column, String, Text, Integer, Float, Boolean, DateTime, ForeignKey, JSON
+from sqlalchemy import Column, String, Text, Integer, Float, Boolean, DateTime, ForeignKey, JSON, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, relationship
 
 
@@ -243,3 +243,193 @@ class CardTypePlayedModel(Base):
     item_id = Column(Integer, nullable=False, comment="all_card_types.txt 中的 id")
     scenario_id = Column(String(32), nullable=True, comment="触发发牌的场景 ID")
     created_at = Column(DateTime, default=_utcnow)
+
+
+# ========== 测试组牌局运行时（热路径，按步 upsert） ==========
+class TestGroupRoundRuntimeModel(Base):
+    __tablename__ = "test_group_round_runtime"
+
+    test_group_id = Column(
+        String(32),
+        ForeignKey("test_groups.id", ondelete="CASCADE"),
+        primary_key=True,
+        comment="当前进行中的测试组轮次",
+    )
+    scenario_index = Column(Integer, nullable=False, default=0)
+    deal_round_index = Column(Integer, nullable=False, default=0)
+    scenario_id = Column(String(32), default="", comment="当前场景 ID")
+    current_step = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class TestGroupTimelineStepRuntimeModel(Base):
+    __tablename__ = "test_group_timeline_step_runtime"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    test_group_id = Column(
+        String(32),
+        ForeignKey("test_groups.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    step_no = Column(Integer, nullable=False)
+    actor = Column(String(16), default="")
+    action = Column(String(64), default="")
+    command = Column(String(64), default="")
+    cards = Column(JSON, default=list)
+    card_type = Column(String(32), default="")
+    minor_size = Column(Integer, nullable=True)
+    source = Column(String(64), default="")
+    purpose = Column(Text, default="")
+    status = Column(String(16), default="pending")
+    compare_result = Column(String(32), default="")
+    auto_skipped = Column(Boolean, default=False)
+    auto_reason = Column(String(128), default="")
+    device_id = Column(String(128), default="")
+    before_snapshot = Column(JSON, default=dict)
+    after_snapshot = Column(JSON, default=dict)
+    before_screenshot_url = Column(String(512), default="")
+    after_screenshot_url = Column(String(512), default="")
+    result = Column(JSON, default=dict)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("test_group_id", "step_no", name="uq_tg_timeline_runtime_group_step"),
+    )
+
+
+class TestGroupSetupEventRuntimeModel(Base):
+    __tablename__ = "test_group_setup_event_runtime"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    test_group_id = Column(
+        String(32),
+        ForeignKey("test_groups.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    order_no = Column(Integer, nullable=False, default=99)
+    method = Column(String(64), nullable=False, default="")
+    actor = Column(String(16), default="")
+    device_id = Column(String(128), default="")
+    session_id = Column(String(64), default="")
+    status = Column(String(16), default="done")
+    message = Column(Text, default="")
+    screenshot_url = Column(String(512), default="")
+    source = Column(String(32), default="setup")
+    recorded_at = Column(DateTime, default=_utcnow)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "test_group_id",
+            "method",
+            "actor",
+            "session_id",
+            name="uq_tg_setup_runtime_group_method_actor_session",
+        ),
+    )
+
+
+class RobotSessionExecutionStepRuntimeModel(Base):
+    __tablename__ = "robot_session_execution_step_runtime"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    session_id = Column(String(64), nullable=False, index=True)
+    test_group_id = Column(String(32), nullable=False, index=True)
+    step_no = Column(Integer, nullable=False)
+    action_id = Column(String(128), default="")
+    robot_role_id = Column(String(8), default="")
+    payload = Column(JSON, default=dict)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("session_id", "step_no", name="uq_robot_session_step_runtime_session_step"),
+    )
+
+
+# ========== 测试组牌局归档（冷数据，对局结束 copy） ==========
+class TestGroupRoundArchiveModel(Base):
+    __tablename__ = "test_group_round_archive"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    test_group_id = Column(
+        String(32),
+        ForeignKey("test_groups.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    page_no = Column(Integer, nullable=False, default=1)
+    scenario_index = Column(Integer, nullable=False, default=0)
+    scenario_id = Column(String(32), default="")
+    deal_round_index = Column(Integer, nullable=False, default=0)
+    deal_round_no = Column(Integer, nullable=False, default=1)
+    rounds_per_scenario = Column(Integer, nullable=False, default=1)
+    status = Column(String(16), default="completed")
+    archived_at = Column(DateTime, default=_utcnow)
+    banker = Column(Integer, nullable=True)
+    init_hands = Column(JSON, default=dict)
+    bottom_cards = Column(JSON, default=list)
+    full_play_sequence = Column(JSON, default=list)
+    current_step = Column(Integer, nullable=False, default=0)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "test_group_id",
+            "scenario_index",
+            "deal_round_index",
+            name="uq_tg_round_archive_group_scenario_deal",
+        ),
+    )
+
+
+class TestGroupTimelineStepArchiveModel(Base):
+    __tablename__ = "test_group_timeline_step_archive"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    round_archive_id = Column(
+        String(32),
+        ForeignKey("test_group_round_archive.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    step_no = Column(Integer, nullable=False)
+    actor = Column(String(16), default="")
+    action = Column(String(64), default="")
+    command = Column(String(64), default="")
+    cards = Column(JSON, default=list)
+    card_type = Column(String(32), default="")
+    minor_size = Column(Integer, nullable=True)
+    source = Column(String(64), default="")
+    purpose = Column(Text, default="")
+    status = Column(String(16), default="pending")
+    compare_result = Column(String(32), default="")
+    auto_skipped = Column(Boolean, default=False)
+    auto_reason = Column(String(128), default="")
+    device_id = Column(String(128), default="")
+    before_snapshot = Column(JSON, default=dict)
+    after_snapshot = Column(JSON, default=dict)
+    before_screenshot_url = Column(String(512), default="")
+    after_screenshot_url = Column(String(512), default="")
+    result = Column(JSON, default=dict)
+
+
+class TestGroupSetupEventArchiveModel(Base):
+    __tablename__ = "test_group_setup_event_archive"
+
+    id = Column(String(32), primary_key=True, default=_uuid)
+    round_archive_id = Column(
+        String(32),
+        ForeignKey("test_group_round_archive.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    order_no = Column(Integer, nullable=False, default=99)
+    method = Column(String(64), nullable=False, default="")
+    actor = Column(String(16), default="")
+    device_id = Column(String(128), default="")
+    session_id = Column(String(64), default="")
+    status = Column(String(16), default="done")
+    message = Column(Text, default="")
+    screenshot_url = Column(String(512), default="")
+    source = Column(String(32), default="setup")
+    recorded_at = Column(DateTime, default=_utcnow)

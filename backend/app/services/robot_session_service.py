@@ -68,6 +68,7 @@ from app.services.card_type_service import card_type_service
 from app.services.device_service import DeviceService, is_simulated_device
 from app.services.device_ws_manager import device_ws_manager
 from app.services.test_group_service import TestGroupService, _normalize_group_settings
+from app.services.test_group_play_store import TestGroupPlayStore
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +111,11 @@ def _schedule_background_task(coro) -> None:
 async def _persist_test_group_progress_background(state: RobotSessionState) -> None:
     async with AsyncSessionLocal() as db:
         await RobotSessionService(db)._persist_test_group_progress(state)
+
+
+async def _persist_step_progress_background(state: RobotSessionState, completed_index: int) -> None:
+    async with AsyncSessionLocal() as db:
+        await RobotSessionService(db)._persist_step_progress(state, completed_index)
 
 
 async def _mark_played_background(
@@ -1191,7 +1197,9 @@ class RobotSessionService:
             return RobotRpcResponse(code=ROBOT_ERR_SESSION_NOT_FOUND, message="session not found", data=None)
         gid = state.test_group_id.strip()
         if gid:
-            await TestGroupService(self.db).append_setup_event(
+            from app.services.test_group_service import SETUP_EVENT_ORDER
+
+            await TestGroupPlayStore(self.db).upsert_setup_event(
                 gid,
                 method=method,
                 actor=(robot_role_id or state.robot_role_id).strip(),
@@ -1200,6 +1208,7 @@ class RobotSessionService:
                 code=code,
                 message=message,
                 screenshot_url=screenshot_url,
+                order_no=int(SETUP_EVENT_ORDER.get(str(method or "").strip(), 99)),
             )
         return RobotRpcResponse(data=state.to_status())
 
@@ -1796,7 +1805,7 @@ class RobotSessionService:
                 error_msg,
             )
 
-        _schedule_background_task(_persist_test_group_progress_background(state))
+        _schedule_background_task(_persist_step_progress_background(state, state.action_index - 1))
         state.touch()
         return RobotRpcResponse(
             message=error_msg if action_failed else "ok",
@@ -1811,7 +1820,90 @@ class RobotSessionService:
             )
         )
 
+    def _build_timeline_row_from_execution(
+        self,
+        state: RobotSessionState,
+        action: dict[str, Any],
+        exec_rec: dict[str, Any],
+    ) -> dict[str, Any]:
+        """将本机单步 execution 转为全局 timeline 行（写入 runtime 表）。"""
+        step_no = int(action.get("step") or 0)
+        before_snap = self._parse_snapshot_field(exec_rec.get("before"))
+        after_snap = self._parse_snapshot_field(exec_rec.get("after"))
+        robot_raw = exec_rec.get("robot_raw") if isinstance(exec_rec.get("robot_raw"), dict) else {}
+        return {
+            "step": step_no,
+            "actor": str(state.robot_role_id),
+            "command": str(action.get("command") or ""),
+            "action": str(action.get("command") or ""),
+            "cards": [str(c) for c in (action.get("cards") or [])],
+            "card_type": str(action.get("card_type") or ""),
+            "minor_size": action.get("minor_size"),
+            "source": str(action.get("source") or ""),
+            "purpose": str(action.get("purpose") or action.get("note") or ""),
+            "status": "skipped" if exec_rec.get("auto_skipped") else "done",
+            "compare_result": str(exec_rec.get("compare_result") or ""),
+            "auto_skipped": bool(exec_rec.get("auto_skipped")),
+            "auto_reason": str(exec_rec.get("auto_reason") or ""),
+            "device_id": state.device_id,
+            "before_snapshot": before_snap,
+            "after_snapshot": after_snap,
+            "before_screenshot_url": self._screenshot_url_from_snapshot(before_snap),
+            "after_screenshot_url": self._screenshot_url_from_snapshot(after_snap),
+            "result": robot_raw,
+        }
+
+    async def _persist_step_progress(self, state: RobotSessionState, completed_index: int) -> None:
+        """单步出牌后增量写入 runtime 表（避免全量快照 + settings JSON）。"""
+        gid = (state.test_group_id or "").strip()
+        if not gid or completed_index < 0 or completed_index >= len(state.action_queue):
+            return
+        tg_svc = TestGroupService(self.db)
+        group = await tg_svc.get_by_id(gid)
+        if not group or (group.status or "") != "running":
+            return
+
+        action = state.action_queue[completed_index]
+        exec_rec = (
+            state.execution_steps[completed_index]
+            if completed_index < len(state.execution_steps)
+            else {}
+        )
+        if not exec_rec:
+            return
+
+        store = TestGroupPlayStore(self.db)
+        cfg = group.settings if isinstance(group.settings, dict) else {}
+        active = cfg.get("active_round_deal") if isinstance(cfg.get("active_round_deal"), dict) else {}
+        await store.ensure_round_runtime(
+            gid,
+            scenario_index=int(cfg.get("scenario_round_index") or active.get("scenario_index") or 0),
+            deal_round_index=int(cfg.get("deal_round_index") or active.get("deal_round_index") or 0),
+            scenario_id=str(state.scenario_id or active.get("scenario_id") or ""),
+        )
+        timeline_row = self._build_timeline_row_from_execution(state, action, exec_rec)
+        await store.upsert_timeline_step(gid, timeline_row)
+        await store.upsert_session_execution_step(
+            session_id=state.session_id,
+            test_group_id=gid,
+            step_no=int(timeline_row.get("step") or 0),
+            action_id=str(state.pending_action_id or ""),
+            robot_role_id=str(state.robot_role_id),
+            payload=dict(exec_rec),
+        )
+        full_seq = list(state.full_play_sequence or active.get("full_play_sequence") or [])
+        in_progress: int | None = None
+        if state.pending_action_id and state.action_index < len(state.action_queue):
+            in_progress = int(state.action_queue[state.action_index].get("step") or 0) or None
+        snap = await store.build_runtime_step_results(
+            gid,
+            full_seq,
+            in_progress_step=in_progress,
+        )
+        await store.update_current_step(gid, int(snap.get("current_step") or 0))
+
     async def _persist_test_group_progress(self, state: RobotSessionState) -> None:
+        """跳步/批量同步：将内存快照增量写入 runtime 表。"""
         gid = (state.test_group_id or "").strip()
         if not gid:
             return
@@ -1823,15 +1915,18 @@ class RobotSessionService:
         active = cfg.get("active_round_deal")
         if not isinstance(active, dict):
             return
-        full_seq = list(active.get("full_play_sequence") or [])
+        full_seq = list(state.full_play_sequence or active.get("full_play_sequence") or [])
         if not full_seq:
             return
         snap = self.build_play_snapshot(gid, full_seq)
-        await tg_svc.sync_active_round_progress(
+        store = TestGroupPlayStore(self.db)
+        await store.ensure_round_runtime(
             gid,
-            step_results=list(snap.get("step_results") or []),
-            current_step=int(snap.get("current_step") or 0),
+            scenario_index=int(cfg.get("scenario_round_index") or active.get("scenario_index") or 0),
+            deal_round_index=int(cfg.get("deal_round_index") or active.get("deal_round_index") or 0),
+            scenario_id=str(state.scenario_id or active.get("scenario_id") or ""),
         )
+        await store.sync_timeline_from_snapshot(gid, snap)
 
     def list_pending_for_device(self, device_id: str) -> list[RobotSessionState]:
         return [
@@ -1967,7 +2062,6 @@ class RobotSessionService:
             full_seq = list((active_deal or {}).get("full_play_sequence") or [])
             if not full_seq:
                 full_seq = list(state.full_play_sequence or [])
-            snap = self.build_play_snapshot(cur_group.id, full_seq) if full_seq else {"step_results": [], "current_step": 0}
             return {
                 "group_id": cur_group.id,
                 "scenario_id": completed_scenario_id,
@@ -1975,8 +2069,8 @@ class RobotSessionService:
                 "deal_round_index": int(cfg.get("deal_round_index") or 0),
                 "active_deal": dict(active_deal) if isinstance(active_deal, dict) else {},
                 "full_seq": full_seq,
-                "step_results": list(snap.get("step_results") or []),
-                "current_step": int(snap.get("current_step") or 0),
+                "step_results": None,
+                "current_step": 0,
                 "status": "failed" if state.phase == "failed" else "completed",
             }
 
@@ -3182,6 +3276,20 @@ class RobotSessionService:
             if val is not None and str(val).strip():
                 return str(val).strip()
         return ""
+
+    @staticmethod
+    def get_in_progress_step(test_group_id: str) -> int | None:
+        """返回测试组当前正在执行的 timeline 步号（内存会话，轻量查询）。"""
+        gid = test_group_id.strip()
+        if not gid:
+            return None
+        for state in _SESSIONS.values():
+            if state.test_group_id != gid:
+                continue
+            if state.pending_action_id and state.action_index < len(state.action_queue):
+                step_no = int(state.action_queue[state.action_index].get("step") or 0)
+                return step_no or None
+        return None
 
     @staticmethod
     def build_play_snapshot(

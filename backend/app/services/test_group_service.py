@@ -15,6 +15,7 @@ from app.schemas.deck_config import deck_config_from_app
 from app.services.app_id_service import AppIdService
 from app.services.card_type_played_service import CardTypePlayedService
 from app.services.device_service import DeviceService, is_simulated_device
+from app.services.test_group_play_store import TestGroupPlayStore
 
 
 def _utcnow() -> datetime:
@@ -25,6 +26,28 @@ def _fmt_dt(dt: datetime | None) -> str:
     if not dt:
         return ""
     return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _merge_archived_run_records(
+    db_records: list[dict[str, Any]],
+    legacy_records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """归档表优先，兼容 settings 中旧 run_records。"""
+    by_key: dict[tuple[int, int], dict[str, Any]] = {}
+    for r in legacy_records:
+        if not isinstance(r, dict):
+            continue
+        key = (int(r.get("scenario_index") or 0), int(r.get("deal_round_index") or 0))
+        by_key[key] = r
+    for r in db_records:
+        if not isinstance(r, dict):
+            continue
+        key = (int(r.get("scenario_index") or 0), int(r.get("deal_round_index") or 0))
+        by_key[key] = r
+    return sorted(
+        by_key.values(),
+        key=lambda x: (int(x.get("scenario_index") or 0), int(x.get("deal_round_index") or 0)),
+    )
 
 
 ACTIVE_GROUP_STATUSES = ("forming", "ready", "running")
@@ -523,8 +546,6 @@ class TestGroupService:
             "full_play_sequence": full_seq,
             "make_deal_payload": payload,
             "current_step": 0,
-            "step_results": _pending_step_results(full_seq),
-            "setup_events": [],
             "status": "running",
         }
 
@@ -566,6 +587,14 @@ class TestGroupService:
         group.settings = cfg
         group.updated_at = _utcnow()
         await self.db.commit()
+        store = TestGroupPlayStore(self.db)
+        await store.clear_runtime(group_id)
+        await store.ensure_round_runtime(
+            group_id,
+            scenario_index=scenario_idx,
+            deal_round_index=deal_round_idx,
+            scenario_id=scenario_id.strip(),
+        )
 
     async def append_setup_event(
         self,
@@ -579,57 +608,19 @@ class TestGroupService:
         message: str = "ok",
         screenshot_url: str = "",
     ) -> None:
-        """记录进房/准备等 RPC 事件到 active_round_deal.setup_events。"""
-        group = await self.get_by_id(group_id)
-        if not group:
-            return
-        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
-        active = cfg.get("active_round_deal")
-        if not isinstance(active, dict):
-            return
-        active = dict(active)
-        events = [
-            e for e in (active.get("setup_events") or []) if isinstance(e, dict)
-        ]
+        """记录进房/准备等 RPC 事件到 runtime 表。"""
         method_key = str(method or "").strip()
-        actor_key = str(actor or "").strip()
-        session_key = str(session_id or "").strip()
-        status = "done" if int(code or 0) == 0 else "failed"
-        shot = str(screenshot_url or "").strip()
-        for ev in events:
-            if (
-                str(ev.get("method") or "") == method_key
-                and str(ev.get("actor") or "") == actor_key
-                and str(ev.get("session_id") or "") == session_key
-            ):
-                ev["status"] = status
-                ev["message"] = str(message or "")
-                ev["device_id"] = device_id.strip() or str(ev.get("device_id") or "")
-                if shot:
-                    ev["screenshot_url"] = shot
-                ev["recorded_at"] = _fmt_dt(_utcnow())
-                break
-        else:
-            row: dict[str, Any] = {
-                "order": SETUP_EVENT_ORDER.get(method_key, 99),
-                "method": method_key,
-                "actor": actor_key,
-                "device_id": device_id.strip(),
-                "session_id": session_key,
-                "status": status,
-                "message": str(message or ""),
-                "source": "setup",
-                "recorded_at": _fmt_dt(_utcnow()),
-            }
-            if shot:
-                row["screenshot_url"] = shot
-            events.append(row)
-        events.sort(key=lambda e: (int(e.get("order") or 99), str(e.get("actor") or "")))
-        active["setup_events"] = events
-        cfg["active_round_deal"] = active
-        group.settings = cfg
-        group.updated_at = _utcnow()
-        await self.db.commit()
+        await TestGroupPlayStore(self.db).upsert_setup_event(
+            group_id,
+            method=method_key,
+            actor=str(actor or "").strip(),
+            device_id=device_id,
+            session_id=session_id,
+            code=code,
+            message=message,
+            screenshot_url=screenshot_url,
+            order_no=int(SETUP_EVENT_ORDER.get(method_key, 99)),
+        )
 
     async def archive_current_round(
         self,
@@ -641,7 +632,7 @@ class TestGroupService:
         current_step: int = 0,
         status: str = "completed",
     ) -> None:
-        """将当前轮次测试结果写入 run_records。"""
+        """将当前轮次测试结果写入 archive 表。"""
         group = await self.get_by_id(group_id)
         if not group:
             return
@@ -650,42 +641,23 @@ class TestGroupService:
         deal_round_idx = int(cfg.get("deal_round_index") or 0)
         rounds_per = _rounds_per_scenario(cfg)
         active = cfg.get("active_round_deal") if isinstance(cfg.get("active_round_deal"), dict) else {}
-        page_no = _scenario_round_page_no(deal_round_idx)
-
-        record = {
-            "page_no": page_no,
-            "scenario_index": scenario_idx,
-            "scenario_id": scenario_id.strip(),
-            "deal_round_index": deal_round_idx,
-            "deal_round_no": deal_round_idx + 1,
-            "rounds_per_scenario": rounds_per,
-            "status": status,
-            "archived_at": _fmt_dt(_utcnow()),
-            "banker": active.get("banker"),
-            "init_hands": active.get("init_hands") if isinstance(active.get("init_hands"), dict) else {},
-            "bottom_cards": list(active.get("bottom_cards") or []),
-            "full_play_sequence": list(full_seq or active.get("full_play_sequence") or []),
-            "step_results": list(step_results or active.get("step_results") or []),
-            "setup_events": list(active.get("setup_events") or []),
-            "current_step": int(current_step or 0),
-        }
-        run_records = [
-            r
-            for r in (cfg.get("run_records") or [])
-            if isinstance(r, dict)
-            and not (
-                int(r.get("scenario_index") or -1) == scenario_idx
-                and int(r.get("deal_round_index") or -1) == deal_round_idx
-            )
-        ]
-        run_records.append(record)
-        run_records.sort(
-            key=lambda r: (
-                int(r.get("scenario_index") or 0),
-                int(r.get("deal_round_index") or 0),
-            )
+        full = list(full_seq or active.get("full_play_sequence") or [])
+        await TestGroupPlayStore(self.db).archive_active_round(
+            group_id,
+            scenario_index=scenario_idx,
+            deal_round_index=deal_round_idx,
+            scenario_id=scenario_id.strip(),
+            page_no=_scenario_round_page_no(deal_round_idx),
+            deal_round_no=deal_round_idx + 1,
+            rounds_per_scenario=rounds_per,
+            status=status,
+            banker=active.get("banker"),
+            init_hands=active.get("init_hands") if isinstance(active.get("init_hands"), dict) else {},
+            bottom_cards=list(active.get("bottom_cards") or []),
+            full_play_sequence=full,
+            current_step=int(current_step or 0),
+            step_results=step_results,
         )
-        cfg["run_records"] = run_records
         cfg.pop("active_round_deal", None)
         group.settings = cfg
         group.updated_at = _utcnow()
@@ -704,48 +676,30 @@ class TestGroupService:
         current_step: int = 0,
         status: str = "completed",
     ) -> None:
-        """将已完成轮次写入 run_records（显式索引，可在推进下一场景后异步落库）。"""
+        """将已完成轮次写入 archive 表（可在推进下一场景后异步落库）。"""
         group = await self.get_by_id(group_id)
         if not group:
             return
         cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
         rounds_per = _rounds_per_scenario(cfg)
         active = dict(active_deal) if isinstance(active_deal, dict) else {}
-        page_no = _scenario_round_page_no(deal_round_index)
-        record = {
-            "page_no": page_no,
-            "scenario_index": int(scenario_index),
-            "scenario_id": scenario_id.strip(),
-            "deal_round_index": int(deal_round_index),
-            "deal_round_no": int(deal_round_index) + 1,
-            "rounds_per_scenario": rounds_per,
-            "status": status,
-            "archived_at": _fmt_dt(_utcnow()),
-            "banker": active.get("banker"),
-            "init_hands": active.get("init_hands") if isinstance(active.get("init_hands"), dict) else {},
-            "bottom_cards": list(active.get("bottom_cards") or []),
-            "full_play_sequence": list(full_seq or active.get("full_play_sequence") or []),
-            "step_results": list(step_results or active.get("step_results") or []),
-            "setup_events": list(active.get("setup_events") or []),
-            "current_step": int(current_step or 0),
-        }
-        run_records = [
-            r
-            for r in (cfg.get("run_records") or [])
-            if isinstance(r, dict)
-            and not (
-                int(r.get("scenario_index") or -1) == int(scenario_index)
-                and int(r.get("deal_round_index") or -1) == int(deal_round_index)
-            )
-        ]
-        run_records.append(record)
-        run_records.sort(
-            key=lambda r: (
-                int(r.get("scenario_index") or 0),
-                int(r.get("deal_round_index") or 0),
-            )
+        full = list(full_seq or active.get("full_play_sequence") or [])
+        await TestGroupPlayStore(self.db).archive_active_round(
+            group_id,
+            scenario_index=int(scenario_index),
+            deal_round_index=int(deal_round_index),
+            scenario_id=scenario_id.strip(),
+            page_no=_scenario_round_page_no(deal_round_index),
+            deal_round_no=int(deal_round_index) + 1,
+            rounds_per_scenario=rounds_per,
+            status=status,
+            banker=active.get("banker"),
+            init_hands=active.get("init_hands") if isinstance(active.get("init_hands"), dict) else {},
+            bottom_cards=list(active.get("bottom_cards") or []),
+            full_play_sequence=full,
+            current_step=int(current_step or 0),
+            step_results=step_results,
         )
-        cfg["run_records"] = run_records
         cfg.pop("active_round_deal", None)
         group.settings = cfg
         group.updated_at = _utcnow()
@@ -758,21 +712,12 @@ class TestGroupService:
         step_results: list[dict[str, Any]],
         current_step: int = 0,
     ) -> None:
-        """每步出牌后，将 step_results 写入 settings.active_round_deal 并落库。"""
-        group = await self.get_by_id(group_id)
-        if not group:
-            return
-        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
-        active = cfg.get("active_round_deal")
-        if not isinstance(active, dict):
-            return
-        active = dict(active)
-        active["step_results"] = list(step_results)
-        active["current_step"] = int(current_step or 0)
-        cfg["active_round_deal"] = active
-        group.settings = cfg
-        group.updated_at = _utcnow()
-        await self.db.commit()
+        """兼容旧调用：仅更新 runtime 表 current_step（不再写 settings JSON）。"""
+        store = TestGroupPlayStore(self.db)
+        await store.sync_timeline_from_snapshot(
+            group_id,
+            {"step_results": list(step_results), "current_step": int(current_step or 0)},
+        )
 
     async def reset_test_run_state(self, group_id: str) -> None:
         """开始新一轮测试前重置轮次与结果记录。"""
@@ -788,6 +733,9 @@ class TestGroupService:
         group.settings = cfg
         group.updated_at = _utcnow()
         await self.db.commit()
+        store = TestGroupPlayStore(self.db)
+        await store.clear_runtime(group_id)
+        await store.clear_archive(group_id)
 
     async def start_test(self, group_id: str) -> Optional[TestGroupModel]:
         group = await self.get_by_id(group_id)
@@ -1107,9 +1055,14 @@ class TestGroupService:
         round_idx = int(group_settings.get("scenario_round_index") or 0)
         deal_round_idx = int(group_settings.get("deal_round_index") or 0)
         rounds_per = _rounds_per_scenario(group_settings)
-        run_records = [
+        play_store = TestGroupPlayStore(self.db)
+        legacy_run_records = [
             r for r in (group_settings.get("run_records") or []) if isinstance(r, dict)
         ]
+        run_records = _merge_archived_run_records(
+            await play_store.list_archived_run_records(group_id),
+            legacy_run_records,
+        )
         active_deal = (
             group_settings.get("active_round_deal")
             if isinstance(group_settings.get("active_round_deal"), dict)
@@ -1250,7 +1203,6 @@ class TestGroupService:
                         page_init_hands = dict(active_deal.get("init_hands") or {})
                         page_bottom = list(active_deal.get("bottom_cards") or [])
                         page_banker = active_deal.get("banker")
-                        page_setup_events = list(active_deal.get("setup_events") or [])
                     elif preview_full_seq:
                         page_full_seq = list(preview_full_seq)
                         page_init_hands = dict(preview_init_hands)
@@ -1260,9 +1212,15 @@ class TestGroupService:
                     if page_full_seq:
                         from app.services.robot_session_service import RobotSessionService
 
-                        snap = RobotSessionService.build_play_snapshot(group_id, page_full_seq)
+                        in_progress = RobotSessionService.get_in_progress_step(group_id)
+                        snap = await play_store.build_runtime_step_results(
+                            group_id,
+                            page_full_seq,
+                            in_progress_step=in_progress,
+                        )
                         page_current_step = int(snap.get("current_step") or 0)
                         page_step_results = list(snap.get("step_results") or [])
+                        page_setup_events = await play_store.list_setup_events_runtime(group_id)
                     page_status = "running"
                 else:
                     planned = self._apply_planned_scenario_page(
