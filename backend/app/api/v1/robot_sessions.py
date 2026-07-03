@@ -93,6 +93,7 @@ async def list_pending_sessions(
                 scene_role_id=s.scene_role_id,
                 game_device_id=s.game_device_id,
                 phase=s.phase,  # type: ignore[arg-type]
+                match_log_dir=s.match_log_dir or "",
             )
             for s in items
         ]

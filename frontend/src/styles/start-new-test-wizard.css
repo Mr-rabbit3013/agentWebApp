@@ -60,6 +60,40 @@
   min-height: 360px;
 }
 
+.scenario-picker-rounds-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 16px;
+  margin-bottom: 14px;
+  padding: 12px 14px;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+
+.scenario-picker-rounds-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.scenario-picker-rounds-field label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #475569;
+  white-space: nowrap;
+}
+
+.scenario-picker-rounds-hint {
+  margin: 0;
+  flex: 1;
+  min-width: 200px;
+  font-size: 12px;
+  color: #64748b;
+  line-height: 1.45;
+}
+
 .scenario-picker-layout {
   display: grid;
   grid-template-columns: 200px minmax(200px, 260px) minmax(0, 1fr);

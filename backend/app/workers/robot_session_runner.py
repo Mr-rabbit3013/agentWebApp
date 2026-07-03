@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -162,15 +163,25 @@ def scene_token_to_card_enum(token: str) -> str:
     return f"Card_{t}" if t else "Card_R3"
 
 
+def perception_my_hand_tokens(event: ReversalEvent) -> list[str]:
+    """从 TURN_START 感知 extra 取 my_hand 牌面编码列表。"""
+    classified = event.extra.get("classified_cards")
+    if not isinstance(classified, dict):
+        return []
+    my_hand = classified.get("my_hand") or []
+    tokens: list[str] = []
+    for raw in my_hand:
+        token = str(raw).strip().upper()
+        if token:
+            tokens.append(token)
+    return tokens
+
+
 def first_perception_scene_token(event: ReversalEvent) -> str | None:
     """从 TURN_START 感知 extra 取 my_hand 第一张牌（无则 cards 列表首项）。"""
-    classified = event.extra.get("classified_cards")
-    if isinstance(classified, dict):
-        my_hand = classified.get("my_hand") or []
-        if my_hand:
-            token = str(my_hand[0]).strip().upper()
-            if token:
-                return token
+    tokens = perception_my_hand_tokens(event)
+    if tokens:
+        return tokens[0]
     raw_cards = event.extra.get("cards") or []
     if raw_cards:
         token = str(raw_cards[0]).strip().upper()
@@ -179,14 +190,25 @@ def first_perception_scene_token(event: ReversalEvent) -> str | None:
     return None
 
 
+def random_perception_scene_token(event: ReversalEvent) -> str | None:
+    """从 TURN_START 感知 my_hand 随机取一张牌面编码。"""
+    tokens = perception_my_hand_tokens(event)
+    if not tokens:
+        return None
+    return random.choice(tokens)
+
+
 def build_perception_fallback_action(
     session_id: str,
     event: ReversalEvent,
     perc_data: dict[str, Any],
+    *,
+    token: str | None = None,
+    antihost: bool = False,
 ) -> dict[str, Any] | None:
-    """剧本/手牌不一致时，用感知第一张手牌构造兜底出牌动作。"""
-    token = first_perception_scene_token(event)
-    if not token:
+    """剧本/手牌不一致时，用感知手牌构造兜底出牌动作，避免 TURN_START 空转或托管。"""
+    picked = (token or first_perception_scene_token(event) or "").strip().upper()
+    if not picked:
         return None
     step = int(
         perc_data.get("queue_head_step")
@@ -194,13 +216,51 @@ def build_perception_fallback_action(
         or 0
     )
     action_id = f"act_{session_id}_step_{step}" if step else f"act_{session_id}_fallback"
-    return {
+    action: dict[str, Any] = {
         "action_id": action_id,
         "step": step,
         "command": "Btn_Throw",
-        "cards": [scene_token_to_card_enum(token)],
+        "cards": [scene_token_to_card_enum(picked)],
         "fallback_from_perception": True,
+        "scene_token": picked,
+    }
+    if antihost:
+        action["antihost_from_perception"] = True
+    return action
+
+
+def build_antihost_fallback_action(
+    session_id: str,
+    event: ReversalEvent,
+    perc_data: dict[str, Any],
+) -> dict[str, Any] | None:
+    """need_action=false 但真实牌桌仍轮到本机时，随机出一张感知手牌以防托管。"""
+    token = random_perception_scene_token(event)
+    if not token:
+        return None
+    return build_perception_fallback_action(
+        session_id,
+        event,
+        perc_data,
+        token=token,
+        antihost=True,
+    )
+
+
+def build_orphan_hand_play_action(
+    session_id: str,
+    event: ReversalEvent,
+) -> dict[str, Any] | None:
+    """剧本已无后续步骤但感知仍有手牌时，随机构造一张出牌（仅 RPC，不落库）。"""
+    token = random_perception_scene_token(event)
+    if not token:
+        return None
+    return {
+        "action_id": f"act_{session_id}_orphan",
+        "command": "Btn_Throw",
+        "cards": [scene_token_to_card_enum(token)],
         "scene_token": token,
+        "orphan_hand_play": True,
     }
 
 
@@ -253,6 +313,7 @@ class PendingSession:
     scene_role_id: str = ""
     game_device_id: str = ""
     phase: str = "enter_game"
+    match_log_dir: str = ""
 
 
 @dataclass
@@ -893,6 +954,21 @@ class RobotSessionRunner:
             return True
 
         if not need_action:
+            if next_phase == "completed":
+                if self._try_orphan_hand_play(
+                    session_id,
+                    robot_role_id,
+                    event,
+                    reason="script_completed",
+                ):
+                    return True
+            if self._try_antihost_fallback_play(
+                session_id,
+                robot_role_id,
+                event,
+                perc_data,
+            ):
+                return True
             _log.info(
                 "turn_start exit: need_action=false session=%s role=%s %s "
                 "(skip get_next_action, wait next reversal)",
@@ -921,6 +997,13 @@ class RobotSessionRunner:
             code = int(action_resp.get("code", 0))
             message = str(action_resp.get("message") or "get next-action failed")
             if code == 2004:
+                if self._try_orphan_hand_play(
+                    session_id,
+                    robot_role_id,
+                    event,
+                    reason=message or "no_pending_action",
+                ):
+                    return True
                 _log.info(
                     "turn_start exit: get_next_action code=2004 (no action) session=%s role=%s message=%s",
                     session_id,
@@ -1030,12 +1113,74 @@ class RobotSessionRunner:
         )
         return self._execute_action(session_id, robot_role_id, action, event)
 
+    def _try_antihost_fallback_play(
+        self,
+        session_id: str,
+        robot_role_id: str,
+        event: ReversalEvent,
+        perc_data: dict[str, Any],
+    ) -> bool:
+        """need_action=false 且真实牌桌仍轮到本机、感知仍有手牌时，随机出牌防托管。"""
+        if event.action_type != "EVENT_GAME_TURN_START":
+            return False
+        if not bool(perc_data.get("is_current_turn_role")):
+            return False
+        if str(perc_data.get("next_phase") or "") == "completed":
+            return False
+        if str(perc_data.get("fail_reason") or "").strip():
+            return False
+        action = build_antihost_fallback_action(session_id, event, perc_data)
+        if not action:
+            return False
+        _log.warning(
+            "turn_start antihost fallback play session=%s role=%s token=%s action_id=%s "
+            "waiting_global_step=%s queue_head_step=%s",
+            session_id,
+            robot_role_id,
+            action.get("scene_token"),
+            action.get("action_id"),
+            perc_data.get("waiting_global_step"),
+            perc_data.get("queue_head_step"),
+        )
+        return self._execute_action(session_id, robot_role_id, action, event)
+
+    def _try_orphan_hand_play(
+        self,
+        session_id: str,
+        robot_role_id: str,
+        event: ReversalEvent,
+        *,
+        reason: str = "",
+    ) -> bool:
+        """剧本已无步骤但感知仍有手牌：随机出牌仅 RPC，不 report 落库。"""
+        if event.action_type != "EVENT_GAME_TURN_START":
+            return False
+        action = build_orphan_hand_play_action(session_id, event)
+        if not action:
+            return False
+        _log.warning(
+            "turn_start orphan hand play session=%s role=%s reason=%s token=%s (no result record)",
+            session_id,
+            robot_role_id,
+            reason,
+            action.get("scene_token"),
+        )
+        return self._execute_action(
+            session_id,
+            robot_role_id,
+            action,
+            event,
+            record_result=False,
+        )
+
     def _execute_action(
         self,
         session_id: str,
         robot_role_id: str,
         action: dict[str, Any],
         event: ReversalEvent | None = None,
+        *,
+        record_result: bool = True,
     ) -> bool:
         action_id = str(action.get("action_id") or "")
         device_id = self._self_device_id()
@@ -1092,17 +1237,30 @@ class RobotSessionRunner:
             result_body["error"] = str(exec_env.get("message") or "execute failed")
 
         rpc_failed = int(exec_env.get("code") or 0) != 0
-        self._submit_action_result_persist(
-            session_id,
-            action_id,
-            result_body,
-            executed_action=str(rpc_payload.get("action") or ""),
-        )
-        if rpc_failed:
-            _log.warning(
-                "execute_scene_action RPC failed session=%s action_id=%s (result queued, session continues): %s",
+        if record_result:
+            self._submit_action_result_persist(
                 session_id,
                 action_id,
+                result_body,
+                executed_action=str(rpc_payload.get("action") or ""),
+            )
+        else:
+            self.emit(
+                "session",
+                session_id=session_id,
+                phase="action_execute",
+                action_id=action_id,
+                code=int(exec_env.get("code") or 0),
+                message=str(exec_env.get("message") or "orphan play rpc only"),
+                executed_action=str(rpc_payload.get("action") or ""),
+                record_result=False,
+            )
+        if rpc_failed:
+            _log.warning(
+                "execute_scene_action RPC failed session=%s action_id=%s%s: %s",
+                session_id,
+                action_id,
+                "" if record_result else " (orphan play, no result record)",
                 result_body.get("error") or exec_env.get("message"),
             )
         return True

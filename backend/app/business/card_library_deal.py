@@ -87,6 +87,29 @@ def bottom_enums_from_deal_payload(payload: dict[str, Any]) -> list[str]:
     ]
 
 
+def init_hands_map_from_deal_payload(
+    payload: dict[str, Any],
+    *,
+    role_count: int = 3,
+) -> dict[str, list[str]]:
+    """从造牌 payload 解析各机器人角色（0..N-1）的 Chair 手牌枚举。"""
+    out: dict[str, list[str]] = {}
+    for role in range(role_count):
+        out[str(role)] = chair_enums_from_deal_payload(payload, str(role), role_count=role_count)
+    return out
+
+
+def banker_robot_role_from_deal_payload(
+    payload: dict[str, Any],
+    *,
+    role_count: int = 3,
+    default_chair: int = 1,
+) -> int:
+    """payload.Banker 为 chair 座位，返回 robot role id。"""
+    chair = banker_from_deal_payload(payload, default=default_chair)
+    return chair_seat_to_robot_role(chair, role_count)
+
+
 def chair_enums_from_deal_payload(
     payload: dict[str, Any],
     role: str,

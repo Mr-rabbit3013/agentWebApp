@@ -352,6 +352,7 @@ class RobotPendingSessionData(BaseModel):
     scene_role_id: str = ""
     game_device_id: str = ""
     phase: SessionPhase = "enter_game"
+    match_log_dir: str = ""
 
 
 class RobotNextRoundRequest(BaseModel):

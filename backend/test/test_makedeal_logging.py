@@ -7,7 +7,7 @@ import os
 import tempfile
 from datetime import datetime
 
-from app.core.log_paths import make_log_run_dir, reset_log_run_dir_cache_for_tests
+from app.core.log_paths import make_service_log_dir, reset_log_run_dir_cache_for_tests
 from app.core.logging_config import (
     log_make_deal_request,
     setup_api_makedeal_logging,
@@ -28,7 +28,7 @@ def _close_makedeal_logger() -> None:
 def test_makedeal_log_writes_payload_to_api_dir():
     with tempfile.TemporaryDirectory() as tmp:
         reset_log_run_dir_cache_for_tests()
-        logging_config_module._api_log_run_dir = make_log_run_dir(
+        logging_config_module._api_log_run_dir = make_service_log_dir(
             tmp,
             at=datetime(2026, 7, 1, 11, 23, 0),
         )
@@ -37,7 +37,7 @@ def test_makedeal_log_writes_payload_to_api_dir():
         log_path = setup_api_makedeal_logging()
         assert log_path.endswith(os.path.join("api", "makedeal.log"))
         assert "2026-07-01" in log_path
-        assert "11-23" in log_path
+        assert "service" in log_path
 
         payload = {"Chair0": "1|2|3", "Banker": 0, "Total": "1|2|3"}
         log_make_deal_request(

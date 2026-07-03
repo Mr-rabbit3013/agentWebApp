@@ -22,6 +22,16 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _stored_index(value: Any, *, default: int = -1) -> int:
+    """读取 settings/快照中的轮次索引；0 为有效值，不可使用 `or` 默认值。"""
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _fmt_dt(dt: datetime | None) -> str:
     if not dt:
         return ""
@@ -444,8 +454,8 @@ class TestGroupService:
             return False
         return (
             str(active.get("scenario_id") or "").strip() == scenario_id.strip()
-            and int(active.get("scenario_index") or -1) == int(cfg.get("scenario_round_index") or 0)
-            and int(active.get("deal_round_index") or -1) == int(cfg.get("deal_round_index") or 0)
+            and _stored_index(active.get("scenario_index")) == _stored_index(cfg.get("scenario_round_index"), default=0)
+            and _stored_index(active.get("deal_round_index")) == _stored_index(cfg.get("deal_round_index"), default=0)
         )
 
     async def resolve_next_scenario(
@@ -504,6 +514,34 @@ class TestGroupService:
         await self.db.refresh(group)
         return None
 
+    @staticmethod
+    def _active_deal_matches_round(
+        active_deal: dict[str, Any] | None,
+        scenario_index: int,
+        deal_round_index: int,
+    ) -> bool:
+        if not isinstance(active_deal, dict):
+            return False
+        return (
+            _stored_index(active_deal.get("scenario_index")) == scenario_index
+            and _stored_index(active_deal.get("deal_round_index")) == deal_round_index
+        )
+
+    @staticmethod
+    def _deal_display_from_payload(
+        payload: dict[str, Any],
+        role_count: int,
+    ) -> tuple[dict[str, list[str]], int | None, list[str]]:
+        from app.business.card_library_deal import (
+            banker_robot_role_from_deal_payload,
+            init_hands_map_from_deal_payload,
+        )
+
+        init_hands = init_hands_map_from_deal_payload(payload, role_count=role_count)
+        banker_int = banker_robot_role_from_deal_payload(payload, role_count=role_count)
+        bottom_cards = TestGroupService._bottom_cards_from_payload(payload)
+        return init_hands, banker_int, bottom_cards
+
     def _deal_snapshot_from_preview(
         self,
         preview: dict[str, Any],
@@ -513,26 +551,10 @@ class TestGroupService:
         scenario_id: str,
         role_count: int,
     ) -> dict[str, Any]:
-        from app.business.card_library_deal import chair_enums_from_deal_payload
-
         script = preview.get("play_script") if isinstance(preview.get("play_script"), dict) else {}
         full_seq = list(script.get("full_play_sequence") or [])
         payload = preview.get("payload") if isinstance(preview.get("payload"), dict) else {}
-        init_hands: dict[str, list[str]] = {}
-        for role in range(role_count):
-            key = str(role)
-            init_hands[key] = chair_enums_from_deal_payload(payload, key, role_count=role_count)
-        banker_raw = payload.get("Banker")
-        try:
-            banker_chair = int(banker_raw) if banker_raw is not None else None
-        except (TypeError, ValueError):
-            banker_chair = None
-        from app.core.automation_enums import chair_seat_to_robot_role
-
-        banker_int = (
-            chair_seat_to_robot_role(banker_chair, role_count) if banker_chair is not None else None
-        )
-        bottom_cards = self._bottom_cards_from_payload(payload)
+        init_hands, banker_int, bottom_cards = self._deal_display_from_payload(payload, role_count)
         page_no = _scenario_round_page_no(deal_round_index)
         return {
             "page_no": page_no,
@@ -583,6 +605,11 @@ class TestGroupService:
             scenario_id=scenario_id.strip(),
             role_count=role_count,
         )
+        from app.core.match_logging import get_round_log_dir
+
+        match_log_dir = get_round_log_dir(group_id, scenario_idx, deal_round_idx)
+        if match_log_dir:
+            snapshot["match_log_dir"] = match_log_dir
         cfg["active_round_deal"] = snapshot
         group.settings = cfg
         group.updated_at = _utcnow()
@@ -1023,25 +1050,7 @@ class TestGroupService:
         full_seq = list(script.get("full_play_sequence") or [])
         payload = preview.get("payload") if isinstance(preview.get("payload"), dict) else {}
 
-        from app.business.card_library_deal import chair_enums_from_deal_payload
-
-        init_hands: dict[str, list[str]] = {}
-        for role in range(role_count):
-            key = str(role)
-            init_hands[key] = chair_enums_from_deal_payload(payload, key, role_count=role_count)
-
-        resolved_banker = payload.get("Banker", banker)
-        try:
-            banker_chair = int(resolved_banker) if resolved_banker is not None else None
-        except (TypeError, ValueError):
-            banker_chair = int(banker) if banker is not None else None
-        from app.core.automation_enums import chair_seat_to_robot_role
-
-        banker_int = (
-            chair_seat_to_robot_role(banker_chair, role_count) if banker_chair is not None else None
-        )
-
-        bottom_cards = self._bottom_cards_from_payload(payload)
+        init_hands, banker_int, bottom_cards = self._deal_display_from_payload(payload, role_count)
         return full_seq, init_hands, banker_int, bottom_cards
 
     async def get_test_plan(self, group_id: str) -> Optional[dict]:
@@ -1126,18 +1135,22 @@ class TestGroupService:
             preview_bottom: list[str] = []
             is_current_scenario = is_running and i == round_idx
             if scenario and is_current_scenario:
-                active_matches = (
-                    isinstance(active_deal, dict)
-                    and int(active_deal.get("scenario_index") or -1) == i
-                    and int(active_deal.get("deal_round_index") or -1) == deal_round_idx
-                    and bool(active_deal.get("full_play_sequence"))
-                )
-                if active_matches:
+                if self._active_deal_matches_round(active_deal, i, deal_round_idx):
+                    payload = (
+                        active_deal.get("make_deal_payload")
+                        if isinstance(active_deal.get("make_deal_payload"), dict)
+                        else {}
+                    )
+                    if payload:
+                        preview_init_hands, preview_banker, preview_bottom = (
+                            self._deal_display_from_payload(payload, role_count)
+                        )
+                    else:
+                        preview_init_hands = dict(active_deal.get("init_hands") or {})
+                        if active_deal.get("banker") is not None:
+                            preview_banker = active_deal.get("banker")
+                        preview_bottom = list(active_deal.get("bottom_cards") or [])
                     preview_full_seq = list(active_deal.get("full_play_sequence") or [])
-                    preview_init_hands = dict(active_deal.get("init_hands") or {})
-                    if active_deal.get("banker") is not None:
-                        preview_banker = active_deal.get("banker")
-                    preview_bottom = list(active_deal.get("bottom_cards") or [])
                 else:
                     preview_full_seq, preview_init_hands, preview_banker, preview_bottom = (
                         await self._build_scenario_deal_preview(group, scenario, sj)
@@ -1158,8 +1171,8 @@ class TestGroupService:
                     (
                         r
                         for r in run_records
-                        if int(r.get("scenario_index") or -1) == i
-                        and int(r.get("deal_round_index") or -1) == deal_r
+                        if _stored_index(r.get("scenario_index")) == i
+                        and _stored_index(r.get("deal_round_index")) == deal_r
                     ),
                     None,
                 )
@@ -1194,15 +1207,21 @@ class TestGroupService:
                     page_current_step = int(record.get("current_step") or 0)
                     page_status = str(record.get("status") or "completed")
                 elif is_current_round:
-                    if (
-                        active_deal
-                        and int(active_deal.get("scenario_index") or -1) == i
-                        and int(active_deal.get("deal_round_index") or -1) == deal_r
-                    ):
+                    if self._active_deal_matches_round(active_deal, i, deal_r):
+                        payload = (
+                            active_deal.get("make_deal_payload")
+                            if isinstance(active_deal.get("make_deal_payload"), dict)
+                            else {}
+                        )
+                        if payload:
+                            page_init_hands, page_banker, page_bottom = (
+                                self._deal_display_from_payload(payload, role_count)
+                            )
+                        else:
+                            page_init_hands = dict(active_deal.get("init_hands") or {})
+                            page_bottom = list(active_deal.get("bottom_cards") or [])
+                            page_banker = active_deal.get("banker")
                         page_full_seq = list(active_deal.get("full_play_sequence") or [])
-                        page_init_hands = dict(active_deal.get("init_hands") or {})
-                        page_bottom = list(active_deal.get("bottom_cards") or [])
-                        page_banker = active_deal.get("banker")
                     elif preview_full_seq:
                         page_full_seq = list(preview_full_seq)
                         page_init_hands = dict(preview_init_hands)

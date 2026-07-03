@@ -10,6 +10,7 @@ import {
   fetchAppScenarioLibrary,
   fetchTestGroups,
   startTestGroup,
+  updateTestGroupSettings,
   type AppScenarioLibraryItem,
   type TestGroup,
 } from '@/api/testGroups'
@@ -62,6 +63,7 @@ const scenarioFilterStatus = ref('')
 const scenarioPickerActiveCaseId = ref('')
 const scenarioSelectedIds = ref<string[]>([])
 const scenarioPickerPreviewId = ref('')
+const scenarioRoundsPerScenario = ref(1)
 
 const appsList = computed(() => (props.apps?.length ? props.apps : localApps.value))
 
@@ -339,6 +341,7 @@ function resetWizard() {
   scenarioPickerActiveCaseId.value = ''
   scenarioSelectedIds.value = []
   scenarioPickerPreviewId.value = ''
+  scenarioRoundsPerScenario.value = 1
   scenarioLibrary.value = []
 }
 
@@ -403,6 +406,10 @@ async function handleBindScenarios() {
   })
   stepLoading.value = true
   try {
+    const rounds = Math.max(1, Math.min(99, Number(scenarioRoundsPerScenario.value) || 1))
+    await updateTestGroupSettings(group.id, {
+      room: { rounds_per_scenario: rounds },
+    })
     const { data: updated } = await bindTestGroupScenarios(group.id, payload)
     createdGroup.value = updated
     ElMessage.success(`已绑定 ${payload.length} 个测试场景`)
@@ -579,6 +586,23 @@ watch(selectedAppId, () => {
 
     <!-- Step 1: 场景选择 -->
     <div v-show="step === 1" v-loading="scenarioLibraryLoading" class="scenario-picker-body">
+      <div class="scenario-picker-rounds-bar">
+        <div class="scenario-picker-rounds-field">
+          <label for="wizard-rounds-input">测试轮数</label>
+          <el-input-number
+            id="wizard-rounds-input"
+            v-model="scenarioRoundsPerScenario"
+            :min="1"
+            :max="99"
+            :step="1"
+            controls-position="right"
+          />
+        </div>
+        <p class="scenario-picker-rounds-hint">
+          每个场景可重复组牌跑多轮；先跑完全部场景再进入下一轮，默认可设为 1 轮
+        </p>
+      </div>
+
       <div v-if="scenarioPickerCases.length" class="scenario-picker-layout">
         <aside class="scenario-picker-cases">
           <h4 class="scenario-picker-cases-title">测试用例</h4>
@@ -735,6 +759,12 @@ watch(selectedAppId, () => {
           <li v-for="sc in selectedScenarioItems" :key="sc.id">
             {{ sc.test_case_title }} · {{ sc.title || '测试场景' }}
           </li>
+        </ul>
+      </div>
+      <div class="wizard-confirm-block">
+        <h4>组牌轮次</h4>
+        <ul class="wizard-confirm-list">
+          <li>测试轮数：{{ scenarioRoundsPerScenario }} 轮 / 场景</li>
         </ul>
       </div>
     </div>

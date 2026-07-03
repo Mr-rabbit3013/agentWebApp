@@ -2,6 +2,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.business.card_library_deal import init_hands_map_from_deal_payload
 from app.business.make_deal_service import (
     build_make_deal_payload_from_scenario,
     build_play_script_preview_from_scenario,
@@ -58,8 +59,6 @@ async def preview_make_deal_payload(
     scenario = await _load_scenario(db, body.test_scenario_id)
     deck_cfg, role_count = await _load_app_deal_context(db, scenario)
     sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
-    backend = sj.get("backend_payload") or {}
-    init_hands = backend.get("init_hands") or (sj.get("table_state") or {}).get("hands") or {}
 
     played_svc = CardTypePlayedService(db)
     played = await played_svc.get_played_set(scenario.app_id)
@@ -84,10 +83,7 @@ async def preview_make_deal_payload(
         if case:
             case_title = case.title or ""
 
-    init_summary = {
-        str(k): [str(c) for c in (v or [])]
-        for k, v in (init_hands.items() if isinstance(init_hands, dict) else [])
-    }
+    init_summary = init_hands_map_from_deal_payload(payload, role_count=role_count)
 
     return MakeDealPreviewResponse(
         payload=payload,
@@ -131,12 +127,7 @@ async def preview_play_script(
         if case:
             case_title = case.title or ""
 
-    backend = sj.get("backend_payload") or {}
-    init_hands = backend.get("init_hands") or (sj.get("table_state") or {}).get("hands") or {}
-    init_summary = {
-        str(k): [str(c) for c in (v or [])]
-        for k, v in (init_hands.items() if isinstance(init_hands, dict) else [])
-    }
+    init_summary = init_hands_map_from_deal_payload(result["payload"], role_count=role_count)
 
     script = result["play_script"]
     return MakeDealPlayScriptResponse(
@@ -210,4 +201,5 @@ async def start_make_deal(
         payload=payload,
         remote_response=remote,
         fill_meta=fill_meta,
+        init_hands_summary=init_hands_map_from_deal_payload(payload, role_count=role_count),
     )

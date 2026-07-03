@@ -1,4 +1,4 @@
-"""Worker 子进程统一日志：写入项目根目录 logs/{date}/{HH-MM}/，按进程、对局分文件。"""
+"""Worker 子进程日志：进程级 logs/{date}/service/workers/；对局事件写入 match.log。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, TextIO
 
 from app.core.log_paths import ensure_log_run_dir, resolve_logs_root
+from app.core.match_logging import append_match_event
 
 _SAFE_NAME = re.compile(r"[^\w.\-]+", re.UNICODE)
 
@@ -69,14 +70,14 @@ class WorkerLogContext:
     process_log_path: str
     _process_file: TextIO
     _lock: threading.Lock = field(default_factory=threading.Lock)
-    _session_file: TextIO | None = None
-    _session_log_path: str = ""
+    _match_log_dir: str = ""
     _session_id: str = ""
+    _session_source: str = ""
     _original_stderr: TextIO | None = None
     _stderr_tee: _StderrTee | None = None
     _logging_handler: logging.Handler | None = None
 
-    def _write(self, line: str, *, to_session: bool = True) -> None:
+    def _write(self, line: str, *, to_match: bool = True) -> None:
         text = line if line.endswith("\n") else f"{line}\n"
         with self._lock:
             try:
@@ -84,16 +85,16 @@ class WorkerLogContext:
                 self._process_file.flush()
             except Exception:
                 pass
-            if to_session and self._session_file is not None:
-                try:
-                    self._session_file.write(text)
-                    self._session_file.flush()
-                except Exception:
-                    pass
+            if to_match and self._match_log_dir:
+                append_match_event(
+                    self._match_log_dir,
+                    line.rstrip("\n"),
+                    source=self._session_source or self.device_id,
+                )
 
-    def write_line(self, message: str, *, level: str = "INFO", to_session: bool = True) -> None:
+    def write_line(self, message: str, *, level: str = "INFO", to_match: bool = True) -> None:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        self._write(f"{ts} [{level}] {message}", to_session=to_session)
+        self._write(f"{ts} [{level}] {message}", to_match=to_match)
 
     def log_emit(self, payload: dict[str, Any]) -> None:
         event = str(payload.get("event") or "")
@@ -122,42 +123,37 @@ class WorkerLogContext:
         *,
         scenario_id: str = "",
         robot_role_id: str = "",
+        match_log_dir: str = "",
     ) -> str:
         self.end_session()
         sid = (session_id or "").strip()
         if not sid:
             return ""
-        day_path = self.log_run_dir
-        sessions_dir = os.path.join(day_path, "sessions")
-        os.makedirs(sessions_dir, exist_ok=True)
-        fname = f"{_sanitize(sid)}_{_sanitize(self.device_id)}.log"
-        path = os.path.join(sessions_dir, fname)
-        fh = open(path, "a", encoding="utf-8", buffering=1)
-        self._session_file = fh
-        self._session_log_path = path
         self._session_id = sid
-        meta = f"session_id={sid}"
+        self._match_log_dir = (match_log_dir or "").strip()
+        role = (robot_role_id or "").strip()
+        self._session_source = f"{self.device_id}|role{role}" if role else self.device_id
+        meta = f"session_id={sid} device_id={self.device_id}"
         if scenario_id:
             meta += f" scenario_id={scenario_id}"
-        if robot_role_id:
-            meta += f" robot_role_id={robot_role_id}"
-        self.write_line(f"===== 对局开始 {meta} -> {path} =====", level="SESSION")
-        return path
+        if role:
+            meta += f" robot_role_id={role}"
+        if self._match_log_dir:
+            meta += f" match_log={os.path.join(self._match_log_dir, 'match.log')}"
+        self.write_line(f"===== Worker 接入对局 {meta} =====", level="SESSION")
+        return self._match_log_dir
 
     def end_session(self) -> None:
-        if self._session_file is None:
+        if not self._session_id and not self._match_log_dir:
             return
         sid = self._session_id
         try:
-            self.write_line(f"===== 对局结束 session_id={sid} =====", level="SESSION")
+            if sid:
+                self.write_line(f"===== Worker 退出对局 session_id={sid} =====", level="SESSION")
         finally:
-            try:
-                self._session_file.close()
-            except Exception:
-                pass
-            self._session_file = None
-            self._session_log_path = ""
+            self._match_log_dir = ""
             self._session_id = ""
+            self._session_source = ""
 
     def close(self) -> None:
         self.end_session()
@@ -176,7 +172,7 @@ class WorkerLogContext:
             self.write_line(
                 f"worker 进程退出 device_id={self.device_id} pid={self.pid}",
                 level="INFO",
-                to_session=False,
+                to_match=False,
             )
             self._process_file.close()
         except Exception:
@@ -198,7 +194,7 @@ class _WorkerLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
             msg = self.format(record)
-            self._ctx.write_line(msg, level=record.levelname, to_session=True)
+            self._ctx.write_line(msg, level=record.levelname, to_match=True)
         except Exception:
             self.handleError(record)
 
@@ -246,7 +242,7 @@ def init_worker_logging(*, device_id: str, log_dir: str | None = None) -> Worker
         ctx.write_line(
             f"worker 进程启动 device_id={device_id} pid={pid} log={process_log_path}",
             level="INFO",
-            to_session=False,
+            to_match=False,
         )
         _logger.info("worker logging initialized: %s", process_log_path)
 

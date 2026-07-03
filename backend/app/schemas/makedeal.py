@@ -51,3 +51,7 @@ class MakeDealStartResponse(BaseModel):
     payload: Dict[str, Any] = Field(default_factory=dict)
     remote_response: Dict[str, Any] = Field(default_factory=dict)
     fill_meta: Dict[str, Any] = Field(default_factory=dict)
+    init_hands_summary: Dict[str, List[str]] = Field(
+        default_factory=dict,
+        description="从 payload Chair* 解析的本局实际发牌",
+    )

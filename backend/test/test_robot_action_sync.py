@@ -218,8 +218,81 @@ def test_get_next_action_skips_other_robots_before_returning():
         _SESSIONS.pop(state.session_id, None)
 
 
-def test_supporting_robot_blocked_before_protagonist_throw():
-    """2 号在 0 号 step=10 未完成时不得拉取 step=12，且不得误跳过 step=10。"""
+def test_supporting_robot_skips_stuck_steps_on_turn_start():
+    """配角真实 TURN_START 时跳过主角/他人未落库步，直接返回本机当前步。"""
+    svc = RobotSessionService(db=MagicMock())
+    svc._persist_test_group_progress = AsyncMock()
+
+    full_seq = [
+        {"step": 7, "actor": "0", "action": "Btn_Throw"},
+        {"step": 8, "actor": "1", "action": "Btn_Pass"},
+        {"step": 9, "actor": "2", "action": "Btn_Pass"},
+        {"step": 10, "actor": "0", "action": "Btn_Throw"},
+        {"step": 11, "actor": "1", "action": "Btn_Pass"},
+        {"step": 12, "actor": "2", "action": "Btn_Pass"},
+    ]
+    state0 = _make_state(
+        session_id="s0",
+        test_group_id="tg_block",
+        full_play_sequence=full_seq,
+        action_queue=[
+            {"step": 7, "command": "Btn_Throw", "cards": ["Card_R3"]},
+            {"step": 10, "command": "Btn_Throw", "cards": ["Card_R4"]},
+        ],
+        action_index=1,
+        execution_steps=[{"step": 7, "before": "{}", "after": "{}", "compare_result": "pass"}],
+    )
+    state2 = _make_state(
+        session_id="s2",
+        robot_role_id="2",
+        scene_role_id="0",
+        device_id="dev2",
+        test_group_id="tg_block",
+        full_play_sequence=full_seq,
+        action_queue=[
+            {"step": 3, "command": "Btn_NoAfford", "cards": []},
+            {"step": 6, "command": "Btn_NoAfford", "cards": []},
+            {"step": 9, "command": "Btn_Pass", "cards": []},
+            {"step": 12, "command": "Btn_Pass", "cards": []},
+        ],
+        action_index=3,
+        execution_steps=[
+            {"step": 3, "before": "{}", "after": "{}", "compare_result": "pass"},
+            {"step": 6, "before": "{}", "after": "{}", "compare_result": "pass"},
+            {"step": 9, "before": "{}", "after": "{}", "compare_result": "pass"},
+        ],
+    )
+    _SESSIONS[state0.session_id] = state0
+    _SESSIONS[state2.session_id] = state2
+
+    body = {
+        "robot_role_id": "2",
+        "reversal": {"action_type": "EVENT_GAME_TURN_START"},
+        "extra": {"is_current_turn_role": True, "current_turn": "2"},
+    }
+
+    try:
+        resp = svc.report_perception(state2.session_id, body)
+        assert resp.code == 0
+        assert resp.data is not None
+        assert resp.data.need_action is True
+        assert resp.data.queue_head_step == 12
+        assert resp.data.waiting_global_step == 0
+        assert 8 in state2.timeline_skipped_steps
+        assert 10 in state2.timeline_skipped_steps
+        assert 11 in state2.timeline_skipped_steps
+
+        next_resp = asyncio.run(svc.get_next_action(state2.session_id, robot_role_id="2"))
+        assert next_resp.code == 0
+        assert next_resp.data is not None
+        assert next_resp.data.step == 12
+    finally:
+        _SESSIONS.pop(state0.session_id, None)
+        _SESSIONS.pop(state2.session_id, None)
+
+
+def test_supporting_robot_blocked_before_protagonist_throw_without_turn_start():
+    """未上抛 TURN_START 时，get_next_action 仍不得越过主角未完成 Throw。"""
     svc = RobotSessionService(db=MagicMock())
     svc._persist_test_group_progress = AsyncMock()
 

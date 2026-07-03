@@ -116,6 +116,7 @@ def _pick_pending_session(client: RobotSessionClient, device_id: str) -> Pending
         scene_role_id=str(row.get("scene_role_id") or row.get("robot_role_id") or "0"),
         game_device_id=str(row.get("game_device_id") or ""),
         phase=str(row.get("phase") or "enter_game"),
+        match_log_dir=str(row.get("match_log_dir") or ""),
     )
 
 
@@ -704,6 +705,7 @@ def main() -> int:
                         pending.session_id,
                         scenario_id=pending.scenario_id,
                         robot_role_id=pending.robot_role_id,
+                        match_log_dir=pending.match_log_dir,
                     )
                     try:
                         runner.run_session(pending, running=lambda: running)

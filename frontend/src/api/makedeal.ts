@@ -71,6 +71,7 @@ export interface MakeDealStartResult {
   payload: Record<string, unknown>
   remote_response: Record<string, unknown>
   fill_meta?: MakeDealFillMeta
+  init_hands_summary?: Record<string, string[]>
 }
 
 export function fetchMakeDealConfig() {

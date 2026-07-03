@@ -3103,7 +3103,7 @@ async function handleMockDealSubmit() {
       payload: data.payload,
       scenario_title: mockDealScenarioLabel(mockDealScenarioId.value),
       test_case_title: '',
-      init_hands_summary: mockDealPreview.value?.init_hands_summary || {},
+      init_hands_summary: data.init_hands_summary || {},
       fill_meta: data.fill_meta,
     }
     if (data.success) {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -837,6 +838,67 @@ def _sync_stale_global_throws_before_own_turn_start(state: RobotSessionState, ta
     return skipped
 
 
+def _can_skip_stuck_global_before_supporting_turn_start(
+    state: RobotSessionState,
+    step: dict[str, Any],
+    *,
+    target_step: int,
+    completed: set[int],
+) -> bool:
+    """
+    配角真实 TURN_START 且队首为本机步时，可跳过他人尚未落库的前序全局步。
+
+    真实牌桌已轮到本机，说明局内前序他人动作（含主角 Throw）已发生或无需再等落库。
+    """
+    if not isinstance(step, dict):
+        return False
+    sn = int(step.get("step") or 0)
+    if sn <= 0 or sn >= target_step or sn in completed:
+        return False
+
+    my_role = str(state.robot_role_id)
+    if my_role == str(state.scene_role_id or my_role):
+        return False
+    if _actor_for_global_step(state.full_play_sequence, target_step) != my_role:
+        return False
+
+    actor = str(step.get("actor") or "")
+    if actor == my_role:
+        return False
+
+    return True
+
+
+def _sync_stuck_global_steps_before_supporting_turn_start(
+    state: RobotSessionState,
+    target_step: int,
+) -> int:
+    """配角 TURN_START：跳过他人未落库的前序全局步（含主角 Throw），避免被落后 Worker 卡住。"""
+    if target_step <= 0:
+        return 0
+    full_seq = state.full_play_sequence
+    if not full_seq:
+        return 0
+
+    completed = _completed_global_steps(state)
+    skipped = 0
+    for step in sorted(full_seq, key=lambda x: int(x.get("step") or 0)):
+        if not _can_skip_stuck_global_before_supporting_turn_start(
+            state,
+            step,
+            target_step=target_step,
+            completed=completed,
+        ):
+            continue
+        step_no = int(step.get("step") or 0)
+        if step_no in state.timeline_skipped_steps:
+            continue
+        state.timeline_skipped_steps[step_no] = _build_global_timeline_skipped_record(step)
+        completed.add(step_no)
+        skipped += 1
+    return skipped
+
+
 def build_init_command_for_role(
     scenario_json: dict[str, Any],
     *,
@@ -927,6 +989,7 @@ class RobotSessionState:
     current_hand: list[str] = field(default_factory=list)
     initial_hand_count: int = 0
     test_group_id: str = ""
+    match_log_dir: str = ""
     full_play_sequence: list[dict[str, Any]] = field(default_factory=list)
     timeline_skipped_steps: dict[int, dict[str, Any]] = field(default_factory=dict)
     updated_at: str = field(default_factory=_utcnow_str)
@@ -976,6 +1039,42 @@ class RobotSessionService:
         if not device:
             raise ValueError("设备不存在")
         return device
+
+    async def _match_log_context_for_group(
+        self,
+        test_group_id: str,
+        scenario_id: str,
+        *,
+        scenario_title: str = "",
+        create_if_missing: bool = True,
+    ) -> tuple[str, int, int]:
+        """返回 (match_log_dir, scenario_index, deal_round_index)。"""
+        from app.core.match_logging import begin_round_log, get_round_log_dir
+        from app.services.test_group_service import TestGroupService, _normalize_group_settings
+
+        gid = test_group_id.strip()
+        if not gid:
+            return "", 0, 0
+        group = await TestGroupService(self.db).get_by_id(gid)
+        if not group:
+            return "", 0, 0
+        cfg = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        scenario_index = int(cfg.get("scenario_round_index") or 0)
+        deal_round_index = int(cfg.get("deal_round_index") or 0)
+        log_dir = get_round_log_dir(gid, scenario_index, deal_round_index)
+        if not log_dir:
+            active = cfg.get("active_round_deal")
+            if isinstance(active, dict):
+                log_dir = str(active.get("match_log_dir") or "").strip()
+        if not log_dir and create_if_missing:
+            log_dir = begin_round_log(
+                test_group_id=gid,
+                scenario_id=scenario_id.strip(),
+                scenario_index=scenario_index,
+                deal_round_index=deal_round_index,
+                scenario_title=scenario_title,
+            )
+        return log_dir, scenario_index, deal_round_index
 
     async def _resolve_game_device_id(
         self,
@@ -1090,6 +1189,19 @@ class RobotSessionService:
         gid = _new_session_id()
         gdevice = await self._resolve_game_device_id(device, game_device_id)
 
+        match_log_dir = ""
+        if test_group_id.strip():
+            match_log_dir, _, _ = await self._match_log_context_for_group(
+                test_group_id,
+                scenario.id,
+                scenario_title=scenario.title or "",
+                create_if_missing=False,
+            )
+        else:
+            from app.core.match_logging import begin_session_log_from_session_id
+
+            match_log_dir = begin_session_log_from_session_id(gid)
+
         if full_play_sequence is not None:
             full_seq = list(full_play_sequence)
             deal_pl = dict(deal_payload) if isinstance(deal_payload, dict) else {}
@@ -1131,6 +1243,7 @@ class RobotSessionService:
             current_hand=current_hand,
             initial_hand_count=len(current_hand),
             test_group_id=test_group_id.strip(),
+            match_log_dir=match_log_dir,
             full_play_sequence=list(full_seq),
         )
         _SESSIONS[gid] = state
@@ -1385,12 +1498,14 @@ class RobotSessionService:
         ):
             passive_skipped = _sync_passive_skips_before_own_turn_start(state, queue_head_step)
             throw_skipped = _sync_stale_global_throws_before_own_turn_start(state, queue_head_step)
-            if passive_skipped or throw_skipped:
+            stuck_skipped = _sync_stuck_global_steps_before_supporting_turn_start(state, queue_head_step)
+            if passive_skipped or throw_skipped or stuck_skipped:
                 logger.info(
-                    "robot session %s TURN_START: auto-skipped %d passive + %d throw step(s) before %s",
+                    "robot session %s TURN_START: auto-skipped %d passive + %d throw + %d stuck step(s) before %s",
                     session_id,
                     passive_skipped,
                     throw_skipped,
+                    stuck_skipped,
                     queue_head_step,
                 )
 
@@ -2839,6 +2954,17 @@ class RobotSessionService:
         sj = scenario.scenario_json if isinstance(scenario.scenario_json, dict) else {}
         played_svc = CardTypePlayedService(self.db)
         played = await played_svc.get_played_set(scenario.app_id)
+        match_log_dir = ""
+        scenario_index = 0
+        deal_round_index = 0
+        gid = test_group_id.strip()
+        if gid:
+            match_log_dir, scenario_index, deal_round_index = await self._match_log_context_for_group(
+                gid,
+                scenario.id,
+                scenario_title=scenario.title or "",
+                create_if_missing=True,
+            )
         payload, fill_meta = build_make_deal_payload_from_scenario(
             sj,
             app_id=scenario.app_id,
@@ -2855,7 +2981,10 @@ class RobotSessionService:
                 "source": "robot_session.trigger_make_deal",
                 "test_scenario_id": scenario.id,
                 "scenario_title": scenario.title or "",
-                "test_group_id": test_group_id.strip() or None,
+                "test_group_id": gid or None,
+                "scenario_index": scenario_index if gid else None,
+                "deal_round_index": deal_round_index if gid else None,
+                "match_log_dir": match_log_dir or None,
                 "app_id": scenario.app_id,
                 "razz_value": razz_value if razz_value is not None else settings.make_deal_razz_value,
                 "banker": banker if banker is not None else settings.make_deal_banker,
@@ -3137,6 +3266,61 @@ class RobotSessionService:
             },
         )
 
+    async def _mock_try_antihost_play(
+        self,
+        session_id: str,
+        state: RobotSessionState,
+        perc_data: RobotPerceptionData | None,
+    ) -> RobotRpcResponse[RobotMockTickData] | None:
+        """mock tick：need_action=false 但本机仍有手牌时，随机出牌模拟防托管。"""
+        if not perc_data or not perc_data.is_current_turn_role:
+            return None
+        if str(perc_data.fail_reason or "").strip():
+            return None
+        if state.phase == "completed" or state.action_index >= len(state.action_queue):
+            return None
+        if not state.current_hand:
+            return None
+
+        head = state.action_queue[state.action_index]
+        step = int(head.get("step") or state.action_index + 1)
+        action_id = f"act_{session_id}_step_{step}"
+        card = random.choice(list(state.current_hand))
+        result = await self.report_action_result(
+            session_id,
+            action_id,
+            {
+                "robot_role_id": state.robot_role_id,
+                "status": "success",
+                "before_snapshot": {"hands": {}},
+                "after_snapshot": {"hands": {}},
+                "robot_raw": {
+                    "code": 0,
+                    "message": "ok",
+                    "data": {
+                        "executed_command": "Btn_Throw",
+                        "actual_cards": [card],
+                        "antihost_from_perception": True,
+                    },
+                },
+                "compare_result": "pass",
+            },
+        )
+        completed = state.phase == "completed"
+        return RobotRpcResponse(
+            data=RobotMockTickData(
+                session_id=session_id,
+                phase=state.phase,  # type: ignore[arg-type]
+                action="antihost_fallback",
+                detail={
+                    "perception": perc_data.model_dump(),
+                    "card": card,
+                    "result": result.data.model_dump() if result.data else {},
+                },
+                completed=completed,
+            )
+        )
+
     async def mock_execute_one(self, session_id: str) -> RobotRpcResponse[RobotMockTickData]:
         state = self.require_session(session_id)
         if not state:
@@ -3144,6 +3328,9 @@ class RobotSessionService:
 
         perc = self.mock_perception_turn(session_id)
         if perc.code != 0 or not perc.data or not perc.data.need_action:
+            antihost_resp = await self._mock_try_antihost_play(session_id, state, perc.data)
+            if antihost_resp is not None:
+                return antihost_resp
             completed = state.phase == "completed"
             return RobotRpcResponse(
                 data=RobotMockTickData(

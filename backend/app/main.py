@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
 from app.api.router import api_router
+from app.core.api_request_logging import ApiRequestLoggingMiddleware
 from app.core.config import settings
 from app.core.log_paths import ensure_log_run_dir, resolve_logs_root
 from app.core.database import AsyncSessionLocal, engine
@@ -68,9 +69,10 @@ def _should_reconnect_on_startup(dev) -> bool:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     ensure_log_run_dir(resolve_logs_root(settings.worker_logs_path))
-    from app.core.logging_config import setup_api_makedeal_logging
+    from app.core.logging_config import setup_api_makedeal_logging, setup_api_request_logging
 
     setup_api_makedeal_logging()
+    setup_api_request_logging()
     await _ensure_schema_columns()
 
     # 可选：启动时重连（默认关闭；worker 由 POST /devices/register 按需拉起）
@@ -112,6 +114,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(ApiRequestLoggingMiddleware)
 
 app.include_router(api_router)
 
