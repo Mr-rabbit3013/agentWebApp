@@ -251,6 +251,16 @@ watch(
                     <dl class="test-group-plan-card-dl">
                       <dt>牌型</dt>
                       <dd>{{ formatCardTypePlanLabel(activeScenario?.card_type_plan?.type || '') }}</dd>
+                      <template v-if="displayScenario?.play_script_end?.extension_lead_actor">
+                        <dt>续出主角</dt>
+                        <dd>
+                          机器人 {{ displayScenario.play_script_end.extension_lead_actor }}
+                          <span class="test-group-plan-meta-hint">
+                            （片段最后出牌
+                            {{ displayScenario.play_script_end.scenario_last_throw_actor }} 号）
+                          </span>
+                        </dd>
+                      </template>
                     </dl>
                   </section>
 

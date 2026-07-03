@@ -6093,7 +6093,10 @@ async function handleMockRobotRun() {
             <span v-if="mockScriptResult.test_case_title">{{ mockScriptResult.test_case_title }}</span>
           </div>
           <p class="mock-script-meta">
-            牌权角色：<code>{{ mockScriptResult.lead_actor }}</code>
+            续出主角：<code>{{ mockScriptResult.play_script_end?.extension_lead_actor || mockScriptResult.lead_actor }}</code>
+            <template v-if="mockScriptResult.play_script_end?.scenario_last_throw_actor">
+              · 片段最后出牌 <code>{{ mockScriptResult.play_script_end.scenario_last_throw_actor }}</code> 号
+            </template>
             · 场景步数 {{ mockScriptResult.scenario_steps.length }}
             · 续出 {{ mockScriptResult.drain_rounds ?? 0 }} 轮（{{ mockScriptResult.extension_steps.length }} 步）
             · 合计 {{ mockScriptResult.full_play_sequence.length }} 步

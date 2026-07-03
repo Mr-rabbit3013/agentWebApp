@@ -30,6 +30,7 @@ class MakeDealPlayScriptResponse(BaseModel):
     scenario_steps: List[Dict[str, Any]] = Field(default_factory=list)
     extension_steps: List[Dict[str, Any]] = Field(default_factory=list)
     full_play_sequence: List[Dict[str, Any]] = Field(default_factory=list)
+    play_script_end: Dict[str, Any] = Field(default_factory=dict)
     lead_library_item: Optional[Dict[str, Any]] = None
     lead_library_source: str = Field(default="", description="fill_meta | library_catalog | no_library_item")
     extension_note: str = Field(default="", description="续出步骤说明或失败原因")

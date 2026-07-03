@@ -158,6 +158,16 @@ export interface TestGroupScenarioCardTypePlan {
   type_value_hint: string
 }
 
+export interface TestGroupPlayScriptEnd {
+  extension_lead_actor: string
+  scenario_last_throw_actor: string
+  last_throw_actor: string
+  last_throw_step?: number
+  last_throw_card_type?: string
+  has_extension?: boolean
+  note?: string
+}
+
 export interface TestGroupScenarioRoundPage {
   page_no: number
   deal_round_index: number
@@ -172,6 +182,7 @@ export interface TestGroupScenarioRoundPage {
   current_step: number
   step_results: TestGroupStepResult[]
   setup_events?: TestGroupSetupEvent[]
+  play_script_end?: TestGroupPlayScriptEnd
 }
 
 export interface TestGroupScenarioPlanItem {
@@ -200,6 +211,7 @@ export interface TestGroupScenarioPlanItem {
   current_step: number
   step_results: TestGroupStepResult[]
   setup_events?: TestGroupSetupEvent[]
+  play_script_end?: TestGroupPlayScriptEnd
 }
 
 export interface TestGroupStepResult {
@@ -300,6 +312,7 @@ export interface TestGroupHistoryEntry {
   step_results: TestGroupStepResult[]
   setup_events: TestGroupSetupEvent[]
   run_records: TestGroupRunRecord[]
+  play_script_end?: TestGroupPlayScriptEnd
 }
 
 export interface TestGroupHistory {

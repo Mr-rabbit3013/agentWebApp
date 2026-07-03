@@ -105,6 +105,56 @@ def _is_round_completed_for_history(
     return False
 
 
+def _play_script_end_from_full_sequence(
+    full_play_sequence: list[dict[str, Any]],
+    scenario_json: dict[str, Any],
+    *,
+    role_count: int = 3,
+) -> dict[str, Any]:
+    from app.business.scenario_play_script import (
+        build_play_script_end,
+        resolve_extension_lead_actor,
+    )
+
+    scenario_steps = [
+        s for s in full_play_sequence if isinstance(s, dict) and s.get("source") != "library_followup"
+    ]
+    if not scenario_steps:
+        scenario_steps = [
+            s for s in (scenario_json.get("play_sequence") or []) if isinstance(s, dict)
+        ]
+    extension_steps = [
+        s for s in full_play_sequence if isinstance(s, dict) and s.get("source") == "library_followup"
+    ]
+    extension_lead = resolve_extension_lead_actor(scenario_json, scenario_steps, role_count=role_count)
+    return build_play_script_end(
+        full_play_sequence=full_play_sequence,
+        scenario_steps=scenario_steps,
+        extension_lead_actor=extension_lead,
+        extension_steps=extension_steps,
+    )
+
+
+def _play_script_end_from_scenario_json(
+    scenario_json: dict[str, Any],
+    *,
+    role_count: int = 3,
+) -> dict[str, Any]:
+    from app.business.scenario_play_script import (
+        build_play_script_end,
+        resolve_extension_lead_actor,
+    )
+
+    seq = [s for s in (scenario_json.get("play_sequence") or []) if isinstance(s, dict)]
+    extension_lead = resolve_extension_lead_actor(scenario_json, seq, role_count=role_count)
+    return build_play_script_end(
+        full_play_sequence=seq,
+        scenario_steps=seq,
+        extension_lead_actor=extension_lead,
+        extension_steps=[],
+    )
+
+
 ACTIVE_GROUP_STATUSES = ("forming", "ready", "running")
 
 
@@ -1053,7 +1103,7 @@ class TestGroupService:
         group: TestGroupModel,
         scenario: TestScenarioModel,
         sj: dict[str, Any],
-    ) -> tuple[list[dict[str, Any]], dict[str, list[str]], int | None, list[str]]:
+    ) -> tuple[list[dict[str, Any]], dict[str, list[str]], int | None, list[str], dict[str, Any]]:
         """生成完整出牌序列与造牌后各角色手牌。"""
         group_settings = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
         app = await AppIdService(self.db).get_by_id(scenario.app_id)
@@ -1089,14 +1139,18 @@ class TestGroupService:
                 role_count=role_count,
             )
         except Exception:
-            return list(sj.get("play_sequence") or []), {}, banker, []
+            empty_end = _play_script_end_from_scenario_json(sj, role_count=role_count)
+            return list(sj.get("play_sequence") or []), {}, banker, [], empty_end
 
         script = preview.get("play_script") if isinstance(preview.get("play_script"), dict) else {}
         full_seq = list(script.get("full_play_sequence") or [])
         payload = preview.get("payload") if isinstance(preview.get("payload"), dict) else {}
+        play_script_end = script.get("play_script_end") if isinstance(script.get("play_script_end"), dict) else {}
+        if not play_script_end:
+            play_script_end = _play_script_end_from_full_sequence(full_seq, sj, role_count=role_count)
 
         init_hands, banker_int, bottom_cards = self._deal_display_from_payload(payload, role_count)
-        return full_seq, init_hands, banker_int, bottom_cards
+        return full_seq, init_hands, banker_int, bottom_cards, play_script_end
 
     async def get_test_plan(self, group_id: str) -> Optional[dict]:
         """返回测试组绑定的场景列表及每场景的牌型计划、出牌剧本（含多轮分页）。"""
@@ -1178,6 +1232,7 @@ class TestGroupService:
             preview_init_hands: dict[str, list[str]] = {}
             preview_banker: int | None = planned_banker
             preview_bottom: list[str] = []
+            preview_play_script_end = _play_script_end_from_scenario_json(sj, role_count=role_count)
             is_current_scenario = is_running and i == round_idx
             if scenario and is_current_scenario:
                 if self._active_deal_matches_round(active_deal, i, deal_round_idx):
@@ -1196,8 +1251,12 @@ class TestGroupService:
                             preview_banker = active_deal.get("banker")
                         preview_bottom = list(active_deal.get("bottom_cards") or [])
                     preview_full_seq = list(active_deal.get("full_play_sequence") or [])
+                    if preview_full_seq:
+                        preview_play_script_end = _play_script_end_from_full_sequence(
+                            preview_full_seq, sj, role_count=role_count
+                        )
                 else:
-                    preview_full_seq, preview_init_hands, preview_banker, preview_bottom = (
+                    preview_full_seq, preview_init_hands, preview_banker, preview_bottom, preview_play_script_end = (
                         await self._build_scenario_deal_preview(group, scenario, sj)
                     )
 
@@ -1209,6 +1268,7 @@ class TestGroupService:
             scenario_init_hands: dict[str, list[str]] = {}
             scenario_bottom: list[str] = []
             scenario_banker: int | None = preview_banker
+            scenario_play_script_end = dict(preview_play_script_end)
 
             for deal_r in range(rounds_per):
                 page_no = _scenario_round_page_no(deal_r)
@@ -1241,6 +1301,7 @@ class TestGroupService:
                 page_setup_events: list[dict] = []
                 page_current_step = 0
                 page_status = "pending"
+                page_play_script_end = _play_script_end_from_scenario_json(sj, role_count=role_count)
 
                 if record:
                     page_full_seq = list(record.get("full_play_sequence") or [])
@@ -1251,6 +1312,10 @@ class TestGroupService:
                     page_setup_events = list(record.get("setup_events") or [])
                     page_current_step = int(record.get("current_step") or 0)
                     page_status = str(record.get("status") or "completed")
+                    if page_full_seq:
+                        page_play_script_end = _play_script_end_from_full_sequence(
+                            page_full_seq, sj, role_count=role_count
+                        )
                 elif is_current_round:
                     if self._active_deal_matches_round(active_deal, i, deal_r):
                         payload = (
@@ -1285,6 +1350,10 @@ class TestGroupService:
                         page_current_step = int(snap.get("current_step") or 0)
                         page_step_results = list(snap.get("step_results") or [])
                         page_setup_events = await play_store.list_setup_events_runtime(group_id)
+                    if page_full_seq:
+                        page_play_script_end = _play_script_end_from_full_sequence(
+                            page_full_seq, sj, role_count=role_count
+                        )
                     page_status = "running"
                 else:
                     planned = self._apply_planned_scenario_page(
@@ -1299,6 +1368,7 @@ class TestGroupService:
                     page_banker = planned["banker"]
                     page_current_step = planned["current_step"]
                     page_status = planned["status"]
+                    page_play_script_end = _play_script_end_from_scenario_json(sj, role_count=role_count)
 
                 round_pages.append(
                     {
@@ -1315,6 +1385,7 @@ class TestGroupService:
                         "current_step": page_current_step,
                         "step_results": page_step_results,
                         "setup_events": page_setup_events,
+                        "play_script_end": page_play_script_end,
                     }
                 )
 
@@ -1326,6 +1397,7 @@ class TestGroupService:
                     scenario_init_hands = page_init_hands
                     scenario_bottom = page_bottom
                     scenario_banker = page_banker
+                    scenario_play_script_end = page_play_script_end
 
             if not scenario_full_seq and round_pages:
                 pick = next((p for p in round_pages if p.get("is_current")), round_pages[0])
@@ -1394,6 +1466,7 @@ class TestGroupService:
                     "current_step": scenario_current_step,
                     "step_results": scenario_step_results,
                     "setup_events": scenario_setup_events,
+                    "play_script_end": scenario_play_script_end,
                 }
             )
 
@@ -1535,6 +1608,8 @@ class TestGroupService:
                 status = str(record.get("status") or "completed") if record else "completed"
                 archived_at = str(record.get("archived_at") or "") if record else ""
 
+                play_script_end = _play_script_end_from_full_sequence(full_seq, sj, role_count=role_count)
+
                 run_record: dict[str, Any] = {
                     "scenario_index": i,
                     "scenario_id": sid,
@@ -1569,6 +1644,7 @@ class TestGroupService:
                         "step_results": step_results,
                         "setup_events": setup_events,
                         "run_records": [run_record] if has_data else [],
+                        "play_script_end": play_script_end,
                     }
                 )
 

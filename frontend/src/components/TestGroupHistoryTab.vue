@@ -128,6 +128,9 @@ watch(
               <h4 class="test-group-history-detail-title">{{ selectedEntry.scenario_title }}</h4>
               <p v-if="selectedEntry.test_case_title" class="test-group-history-detail-sub">
                 {{ selectedEntry.test_case_title }} · 第 {{ selectedEntry.deal_round_no }} 轮组牌
+                <template v-if="selectedEntry.play_script_end?.extension_lead_actor">
+                  · 续出主角 {{ selectedEntry.play_script_end.extension_lead_actor }} 号
+                </template>
               </p>
             </div>
             <span class="test-group-history-detail-badge">

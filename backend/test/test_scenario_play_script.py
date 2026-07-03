@@ -101,13 +101,29 @@ def test_lead_actor_after_rocket_scenario():
     assert resolve_lead_actor_after_play_sequence(seq) == "1"
 
 
-def test_extension_lead_actor_is_protagonist_not_snippet_winner():
-    scenario = _load_scenario()
+def test_extension_lead_actor_is_last_throw_not_protagonist():
+    """续出主角 = play_sequence 最后出牌者，不必等于先领出 protagonist。"""
+    scenario = {
+        "protagonist_robot_id": "0",
+        "play_sequence": [
+            {"step": 1, "actor": "0", "action": "Btn_Throw", "cards": ["Card_R3"]},
+            {"step": 2, "actor": "1", "action": "Btn_Throw", "cards": ["Card_R4"]},
+            {"step": 3, "actor": "2", "action": "Btn_Pass", "cards": []},
+        ],
+    }
     seq = scenario["play_sequence"]
-    assert scenario["protagonist_robot_id"] == "1"
     assert resolve_lead_actor_after_play_sequence(seq) == "1"
     assert resolve_extension_lead_actor(scenario, seq) == "1"
-    assert scenario["snippet_end"]["lead_actor"] == "1"
+
+
+def test_extension_lead_actor_fallback_protagonist_when_no_throw():
+    scenario = {
+        "protagonist_robot_id": "0",
+        "play_sequence": [
+            {"step": 1, "actor": "0", "action": "Btn_Pass", "cards": []},
+        ],
+    }
+    assert resolve_extension_lead_actor(scenario, scenario["play_sequence"]) == "0"
 
 
 def test_full_play_script_extends_until_hand_empty():
@@ -116,6 +132,8 @@ def test_full_play_script_extends_until_hand_empty():
     script = result["play_script"]
     assert len(script["scenario_steps"]) == 10
     assert script["lead_actor"] == "1"
+    assert script["play_script_end"]["extension_lead_actor"] == "1"
+    assert script["play_script_end"]["scenario_last_throw_actor"] == "1"
     assert script["drain_rounds"] == 18
     assert len(script["extension_steps"]) == 18 * 3
     assert len(script["full_play_sequence"]) == 10 + 18 * 3
@@ -167,7 +185,8 @@ if __name__ == "__main__":
     test_library_followup_includes_bottom_for_banker()
     test_library_followup_drains_remaining_hand()
     test_lead_actor_after_rocket_scenario()
-    test_extension_lead_actor_is_protagonist_not_snippet_winner()
+    test_extension_lead_actor_is_last_throw_not_protagonist()
+    test_extension_lead_actor_fallback_protagonist_when_no_throw()
     test_full_play_script_extends_until_hand_empty()
     test_full_play_script_fallback_when_all_singles_played()
     test_followup_uses_library_catalog_not_raw_singles()

@@ -204,6 +204,16 @@ class TestGroupScenarioCardTypePlan(BaseModel):
     type_value_hint: str = ""
 
 
+class TestGroupPlayScriptEnd(BaseModel):
+    extension_lead_actor: str = ""
+    scenario_last_throw_actor: str = ""
+    last_throw_actor: str = ""
+    last_throw_step: int = 0
+    last_throw_card_type: str = ""
+    has_extension: bool = False
+    note: str = ""
+
+
 class TestGroupScenarioRoundPage(BaseModel):
     page_no: int = 0
     deal_round_index: int = 0
@@ -218,6 +228,7 @@ class TestGroupScenarioRoundPage(BaseModel):
     current_step: int = 0
     step_results: List[dict] = Field(default_factory=list)
     setup_events: List[dict] = Field(default_factory=list)
+    play_script_end: TestGroupPlayScriptEnd = Field(default_factory=TestGroupPlayScriptEnd)
 
 
 class TestGroupScenarioPlanItem(BaseModel):
@@ -246,6 +257,7 @@ class TestGroupScenarioPlanItem(BaseModel):
     current_step: int = 0
     step_results: List[dict] = Field(default_factory=list)
     setup_events: List[dict] = Field(default_factory=list)
+    play_script_end: TestGroupPlayScriptEnd = Field(default_factory=TestGroupPlayScriptEnd)
 
 
 class TestGroupPlanResponse(BaseModel):
@@ -284,6 +296,7 @@ class TestGroupHistoryEntry(BaseModel):
     step_results: List[dict] = Field(default_factory=list)
     setup_events: List[dict] = Field(default_factory=list)
     run_records: List[dict] = Field(default_factory=list)
+    play_script_end: TestGroupPlayScriptEnd = Field(default_factory=TestGroupPlayScriptEnd)
 
 
 class TestGroupHistoryResponse(BaseModel):

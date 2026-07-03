@@ -103,6 +103,7 @@ export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<bo
       current_step: page.current_step || 0,
       step_results: page.step_results || [],
       setup_events: page.setup_events || [],
+      play_script_end: page.play_script_end || sc.play_script_end,
       is_current: page.is_current,
       round_page_status: page.status,
       deal_round_no: page.deal_round_no,

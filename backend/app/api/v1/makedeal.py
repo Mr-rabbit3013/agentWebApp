@@ -142,6 +142,7 @@ async def preview_play_script(
         lead_library_source=str(script.get("lead_library_source") or ""),
         extension_note=str(script.get("extension_note") or ""),
         drain_rounds=int(script.get("drain_rounds") or 0),
+        play_script_end=script.get("play_script_end") if isinstance(script.get("play_script_end"), dict) else {},
         payload=result["payload"],
         fill_meta=result["fill_meta"],
         init_hands_summary=init_summary,

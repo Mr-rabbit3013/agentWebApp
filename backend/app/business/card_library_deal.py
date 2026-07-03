@@ -648,7 +648,6 @@ def build_full_deal_from_scenario(
             for cid in combo_ids:
                 if cid in used_ids:
                     raise ValueError(f"牌库条目 id={library_item.get('id')} 与已分配牌冲突")
-            used_ids.update(combo_ids)
             fill_meta["picked_items"].append(
                 {
                     "role": role,
@@ -694,7 +693,6 @@ def build_full_deal_from_scenario(
         )
         if bottom_item:
             bottom_ids = list(dict.fromkeys(bottom_ids + bottom_combo))
-            used_ids.update(bottom_combo)
             fill_meta["picked_items"].append(
                 {
                     "role": "bottom",

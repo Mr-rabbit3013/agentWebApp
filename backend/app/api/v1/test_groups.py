@@ -22,6 +22,7 @@ from app.schemas.test_groups import (
     TestGroupStartResponse,
     TestGroupStartSessionBrief,
     TestGroupPlanResponse,
+    TestGroupPlayScriptEnd,
     TestGroupHistoryCardTypePlan,
     TestGroupHistoryEntry,
     TestGroupHistoryResponse,
@@ -36,6 +37,19 @@ from app.services.test_group_service import TestGroupService, _normalize_group_s
 from app.services.test_scenario_service import TestScenarioService
 
 router = APIRouter(prefix="/test-groups", tags=["test-groups"])
+
+
+def _play_script_end_out(raw: object) -> TestGroupPlayScriptEnd:
+    data = raw if isinstance(raw, dict) else {}
+    return TestGroupPlayScriptEnd(
+        extension_lead_actor=str(data.get("extension_lead_actor") or ""),
+        scenario_last_throw_actor=str(data.get("scenario_last_throw_actor") or ""),
+        last_throw_actor=str(data.get("last_throw_actor") or ""),
+        last_throw_step=int(data.get("last_throw_step") or 0),
+        last_throw_card_type=str(data.get("last_throw_card_type") or ""),
+        has_extension=bool(data.get("has_extension")),
+        note=str(data.get("note") or ""),
+    )
 
 
 async def _device_name_map(db: AsyncSession, device_ids: list[str]) -> dict[str, str]:
@@ -351,6 +365,7 @@ async def get_test_group_plan(
                         current_step=int(rp.get("current_step") or 0),
                         step_results=rp.get("step_results") if isinstance(rp.get("step_results"), list) else [],
                         setup_events=rp.get("setup_events") if isinstance(rp.get("setup_events"), list) else [],
+                        play_script_end=_play_script_end_out(rp.get("play_script_end")),
                     )
                     for rp in (s.get("round_pages") or [])
                     if isinstance(rp, dict)
@@ -369,6 +384,7 @@ async def get_test_group_plan(
                 current_step=int(s.get("current_step") or 0),
                 step_results=s.get("step_results") if isinstance(s.get("step_results"), list) else [],
                 setup_events=s.get("setup_events") if isinstance(s.get("setup_events"), list) else [],
+                play_script_end=_play_script_end_out(s.get("play_script_end")),
             )
             for s in (plan.get("scenarios") or [])
         ],
@@ -411,6 +427,7 @@ async def get_test_group_history(
                 step_results=e.get("step_results") if isinstance(e.get("step_results"), list) else [],
                 setup_events=e.get("setup_events") if isinstance(e.get("setup_events"), list) else [],
                 run_records=e.get("run_records") if isinstance(e.get("run_records"), list) else [],
+                play_script_end=_play_script_end_out(e.get("play_script_end")),
             )
             for e in (history.get("entries") or [])
             if isinstance(e, dict)

@@ -103,14 +103,54 @@ def resolve_extension_lead_actor(
     role_count: int = 3,
 ) -> str:
     """
-    续出牌阶段领出者：主角（地主）打完合并底牌后的手牌。
+    续出牌阶段主角：play_sequence 中最后一个成功出牌（Btn_Throw 且 cards 非空）的 actor。
 
-    业务约定：protagonist_robot_id = 先领出者 = Banker；对战片段末步牌权见 snippet_end.lead_actor。
+    该角色打完剩余手牌；与 protagonist_robot_id（先领出/地主）可不同。
+    若无有效出牌，回退 protagonist_robot_id。
     """
-    protagonist = protagonist_robot_id_from_scenario(scenario_json)
-    if protagonist.isdigit():
-        return protagonist
-    return resolve_lead_actor_after_play_sequence(play_sequence or [], role_count=role_count)
+    last = resolve_lead_actor_after_play_sequence(play_sequence or [], role_count=role_count)
+    if last.isdigit():
+        return last
+    fallback = protagonist_robot_id_from_scenario(scenario_json)
+    return fallback if fallback.isdigit() else "0"
+
+
+def build_play_script_end(
+    *,
+    full_play_sequence: list[dict[str, Any]],
+    scenario_steps: list[dict[str, Any]],
+    extension_lead_actor: str,
+    extension_steps: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """完整剧本结束态：片段最后出牌者与续出主角、完整序列末步出牌者。"""
+    from app.business.scenario_normalize import last_throw_actor
+
+    scenario_last = last_throw_actor(scenario_steps) or extension_lead_actor
+    full_last = last_throw_actor(full_play_sequence) or scenario_last
+    last_step_no = 0
+    last_card_type = ""
+    for step in full_play_sequence:
+        if not isinstance(step, dict):
+            continue
+        cards = step.get("cards") or []
+        if step.get("action") == "Btn_Throw" and isinstance(cards, list) and cards:
+            last_step_no = int(step.get("step") or 0)
+            last_card_type = str(step.get("card_type") or "")
+
+    ext = extension_steps or []
+    note = f"片段最后出牌 {scenario_last} 号，续出主角 {extension_lead_actor} 号"
+    if ext:
+        note += f"；完整剧本末步 {full_last} 号（第 {last_step_no} 步）"
+
+    return {
+        "extension_lead_actor": extension_lead_actor,
+        "scenario_last_throw_actor": scenario_last,
+        "last_throw_actor": full_last,
+        "last_throw_step": last_step_no,
+        "last_throw_card_type": last_card_type,
+        "has_extension": bool(ext),
+        "note": note,
+    }
 
 
 def _roles_in_pass_order(lead_actor: str, role_count: int) -> list[str]:
@@ -969,19 +1009,19 @@ def build_full_play_script(
 
                 f"组牌阶段未选中牌库条目（可能已全部标记为已出），已从牌型库兜底；"
 
-                f"主角（地主）{lead_actor} 续出 {drain_rounds} 轮直至手牌打完"
+                f"{lead_actor}号（片段最后出牌）续出 {drain_rounds} 轮直至手牌打完"
 
             )
 
         else:
 
-            extension_note = f"主角（地主）{lead_actor} 按牌库牌型 {picked.get('card_type')} 逐手组牌续出 {drain_rounds} 轮直至手牌打完"
+            extension_note = f"{lead_actor}号（片段最后出牌）按牌库牌型 {picked.get('card_type')} 逐手组牌续出 {drain_rounds} 轮直至手牌打完"
 
     else:
 
         extension_note = (
 
-            f"主角（地主）{lead_actor} 在牌型库中无可用组合"
+            f"{lead_actor}号（片段最后出牌）在牌型库中无可用组合"
 
             f"（card_type={infer_card_type_for_role(scenario_json, lead_actor)[0]}）"
 
@@ -1006,11 +1046,20 @@ def build_full_play_script(
         full_seq = reconcile_play_sequence_with_hands(full_seq, init_hands)
         extension = [s for s in full_seq if s.get("source") == "library_followup"]
 
+    play_script_end = build_play_script_end(
+        full_play_sequence=full_seq,
+        scenario_steps=normalized_base,
+        extension_lead_actor=lead_actor,
+        extension_steps=extension,
+    )
+
     return {
 
         "scenario_title": scenario_json.get("scenario_title", ""),
 
         "lead_actor": lead_actor,
+
+        "play_script_end": play_script_end,
 
         "lead_library_item": picked,
 

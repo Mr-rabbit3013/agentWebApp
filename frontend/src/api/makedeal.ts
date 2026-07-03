@@ -1,4 +1,5 @@
 import http from './http'
+import type { TestGroupPlayScriptEnd } from './testGroups'
 
 export interface MakeDealConfig {
   make_deal_api_url: string
@@ -56,6 +57,7 @@ export interface MakeDealPlayScriptResult {
   scenario_steps: PlayScriptStep[]
   extension_steps: PlayScriptStep[]
   full_play_sequence: PlayScriptStep[]
+  play_script_end?: TestGroupPlayScriptEnd
   lead_library_item?: MakeDealPickedItem | null
   lead_library_source?: string
   extension_note?: string

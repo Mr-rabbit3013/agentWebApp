@@ -133,3 +133,34 @@ def test_build_deal_distinct_required_ids_across_roles_same_rank_enum():
     chair1 = set(payload["Chair1"].split("|"))
     assert chair0.isdisjoint(chair1)
     assert len(set(payload["Total"].split("|"))) == 54
+
+
+def test_build_deal_combo_larger_than_hand_slots_still_fills_bottom():
+    """牌库 combo 展开张数超过手牌空位时，不应提前占用 used，导致底牌补不满。"""
+    scenario = {
+        "backend_payload": {
+            "init_hands": {
+                "0": [
+                    "Card_R3", "Card_R3", "Card_R3", "Card_R4", "Card_R4", "Card_R4",
+                    "Card_R7", "Card_B7", "Card_R8", "Card_B8",
+                    "Card_RJ", "Card_RJ", "Card_RJ", "Card_RJ", "Card_RA",
+                ],
+                "1": [
+                    "Card_R5", "Card_R5", "Card_R5", "Card_R6", "Card_R6", "Card_R6",
+                    "Card_R9", "Card_B9", "Card_RX", "Card_BX",
+                ],
+                "2": [],
+            }
+        },
+        "play_sequence": [
+            {"actor": "0", "action": "Btn_Throw", "cards": ["Card_R3"], "card_type": "triple_series", "minor_size": 4},
+            {"actor": "1", "action": "Btn_Throw", "cards": ["Card_R5"], "card_type": "triple_series", "minor_size": 4},
+            {"actor": "2", "action": "Btn_Throw", "cards": ["Card_R4"], "card_type": "triple_series", "minor_size": 4},
+        ],
+    }
+    payload, _meta = build_full_deal_from_scenario(scenario, app_id="test", played_item_ids=set())
+    assert len(payload["Chair0"].split("|")) == 17
+    assert len(payload["Chair1"].split("|")) == 17
+    assert len(payload["Chair2"].split("|")) == 17
+    assert len(payload["Bottom"].split("|")) == 3
+    assert len(set(payload["Total"].split("|"))) == 54
