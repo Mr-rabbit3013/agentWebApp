@@ -278,6 +278,42 @@ export function fetchTestGroupPlan(groupId: string) {
   return http.get<TestGroupPlan>(`/test-groups/${groupId}/plan`)
 }
 
+export interface TestGroupHistoryCardTypePlan {
+  type: string
+  minor_size?: number
+}
+
+export interface TestGroupHistoryEntry {
+  key: string
+  scenario_id: string
+  scenario_index: number
+  scenario_title: string
+  test_case_title: string
+  test_case_id: string
+  deal_round_index: number
+  deal_round_no: number
+  status: string
+  archived_at: string
+  data_lost: boolean
+  card_type_plan: TestGroupHistoryCardTypePlan
+  full_play_sequence: Record<string, unknown>[]
+  step_results: TestGroupStepResult[]
+  setup_events: TestGroupSetupEvent[]
+  run_records: TestGroupRunRecord[]
+}
+
+export interface TestGroupHistory {
+  group_id: string
+  group_name: string
+  group_status: string
+  role_devices: Record<string, TestGroupRoleDevice>
+  entries: TestGroupHistoryEntry[]
+}
+
+export function fetchTestGroupHistory(groupId: string) {
+  return http.get<TestGroupHistory>(`/test-groups/${groupId}/history`)
+}
+
 export function fetchTestGroupRuntime(groupId: string) {
   return http.get<TestGroupRuntime>(`/test-groups/${groupId}/runtime`)
 }

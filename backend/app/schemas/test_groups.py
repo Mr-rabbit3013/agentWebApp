@@ -260,3 +260,35 @@ class TestGroupPlanResponse(BaseModel):
     role_devices: dict[str, dict] = Field(default_factory=dict)
     run_records: List[dict] = Field(default_factory=list)
     scenarios: List[TestGroupScenarioPlanItem] = Field(default_factory=list)
+
+
+class TestGroupHistoryCardTypePlan(BaseModel):
+    type: str = ""
+    minor_size: int = 0
+
+
+class TestGroupHistoryEntry(BaseModel):
+    key: str
+    scenario_id: str
+    scenario_index: int = 0
+    scenario_title: str = ""
+    test_case_title: str = ""
+    test_case_id: str = ""
+    deal_round_index: int = 0
+    deal_round_no: int = 1
+    status: str = "completed"
+    archived_at: str = ""
+    data_lost: bool = False
+    card_type_plan: TestGroupHistoryCardTypePlan = Field(default_factory=TestGroupHistoryCardTypePlan)
+    full_play_sequence: List[dict] = Field(default_factory=list)
+    step_results: List[dict] = Field(default_factory=list)
+    setup_events: List[dict] = Field(default_factory=list)
+    run_records: List[dict] = Field(default_factory=list)
+
+
+class TestGroupHistoryResponse(BaseModel):
+    group_id: str
+    group_name: str = ""
+    group_status: str = ""
+    role_devices: dict[str, dict] = Field(default_factory=dict)
+    entries: List[TestGroupHistoryEntry] = Field(default_factory=list)

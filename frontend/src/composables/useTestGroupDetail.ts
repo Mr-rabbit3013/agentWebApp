@@ -1,9 +1,11 @@
 import { computed, nextTick, ref, watch, type Ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
+  fetchTestGroupHistory,
   fetchTestGroupPlan,
   fetchTestGroupRuntime,
   type TestGroup,
+  type TestGroupHistory,
   type TestGroupPlan,
   type TestGroupRuntime,
   type TestGroupStepResult,
@@ -21,9 +23,11 @@ import { resolveScenarioProtagonistId } from '@/utils/testGroupHistoryRecords'
 import { formatAutomationBtn } from '@/constants/automationEnums'
 
 export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<boolean>) {
-  const tab = ref<'plan' | 'runtime'>('plan')
+  const tab = ref<'plan' | 'runtime' | 'history'>('plan')
   const plan = ref<TestGroupPlan | null>(null)
   const planLoading = ref(false)
+  const history = ref<TestGroupHistory | null>(null)
+  const historyLoading = ref(false)
   const selectedScenarioId = ref('')
   const selectedStepNo = ref(0)
   const selectedRoundPageNo = ref(1)
@@ -305,6 +309,23 @@ export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<bo
     }
   }
 
+  async function loadHistory(silent = false) {
+    const groupId = planViewGroupId.value || group.value?.id
+    if (!groupId) return
+    if (!silent) historyLoading.value = true
+    try {
+      const { data } = await fetchTestGroupHistory(groupId)
+      history.value = { ...data, role_devices: data.role_devices || {} }
+    } catch (e: unknown) {
+      if (!silent) {
+        const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+        ElMessage.error(typeof msg === 'string' ? msg : '加载测试历史失败')
+      }
+    } finally {
+      if (!silent) historyLoading.value = false
+    }
+  }
+
   async function loadRuntime(silent = false) {
     const g = group.value
     if (!g) return
@@ -338,17 +359,18 @@ export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<bo
       pollInFlight.value = true
       try {
         if (tab.value === 'runtime') await loadRuntime(true)
-        else await loadPlan(true)
+        else if (tab.value === 'plan') await loadPlan(true)
       } finally {
         pollInFlight.value = false
       }
     }, 5000)
   }
 
-  function openDetail(g: TestGroup, initialTab: 'plan' | 'runtime' = 'plan') {
+  function openDetail(g: TestGroup, initialTab: 'plan' | 'runtime' | 'history' = 'plan') {
     group.value = g
     tab.value = initialTab
     plan.value = null
+    history.value = null
     planViewGroupId.value = g.id
     selectedScenarioId.value = ''
     selectedStepNo.value = 0
@@ -360,6 +382,7 @@ export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<bo
       const step = displayScenario.value?.current_step || 0
       if (g.status === 'running' && step > 0) followExecutingStep(step, { forceSelect: true })
     })
+    if (initialTab === 'history') loadHistory()
     if (g.status === 'running') {
       if (initialTab === 'runtime') loadRuntime()
       startPolling()
@@ -369,6 +392,7 @@ export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<bo
   function closeDetail() {
     stopPolling()
     plan.value = null
+    history.value = null
     runtimeData.value = null
     planViewGroupId.value = ''
     selectedScenarioId.value = ''
@@ -378,6 +402,11 @@ export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<bo
 
   function onTabChange(name: string | number) {
     const n = String(name)
+    if (n === 'history') {
+      loadHistory()
+      stopPolling()
+      return
+    }
     if (group.value?.status === 'running') {
       if (n === 'runtime') loadRuntime()
       startPolling()
@@ -411,6 +440,8 @@ export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<bo
     tab,
     plan,
     planLoading,
+    history,
+    historyLoading,
     selectedStepNo,
     selectedRoundPageNo,
     scriptListRef,
@@ -444,6 +475,7 @@ export function useTestGroupDetail(group: Ref<TestGroup | null>, visible: Ref<bo
     onRoundPageChange,
     selectPlayStep,
     loadPlan,
+    loadHistory,
     loadRuntime,
     openDetail,
     closeDetail,

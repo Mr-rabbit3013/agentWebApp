@@ -3,6 +3,7 @@ import { computed, ref, toRef, watch } from 'vue'
 import type { TestGroup, TestGroupRunRecord } from '@/api/testGroups'
 import { useTestGroupDetail } from '@/composables/useTestGroupDetail'
 import TestGroupHistoryPanel from '@/components/TestGroupHistoryPanel.vue'
+import TestGroupHistoryTab from '@/components/TestGroupHistoryTab.vue'
 import { buildHistoryRecordsForView } from '@/utils/testGroupHistoryRecords'
 import {
   formatCardTypePlanLabel,
@@ -28,6 +29,8 @@ const {
   tab,
   plan,
   planLoading,
+  history,
+  historyLoading,
   selectedRoundPageNo,
   runtimeLoading,
   runtimeData,
@@ -49,6 +52,7 @@ const {
   selectPlanCase,
   onRoundPageChange,
   loadPlan,
+  loadHistory,
   openDetail,
   closeDetail,
   onTabChange,
@@ -313,6 +317,14 @@ watch(
           </div>
         </el-tab-pane>
 
+        <el-tab-pane label="测试历史" name="history">
+          <TestGroupHistoryTab
+            :history="history"
+            :group="innerGroup"
+            :loading="historyLoading"
+          />
+        </el-tab-pane>
+
         <el-tab-pane v-if="innerGroup.status === 'running'" label="运行状态" name="runtime">
           <div v-loading="runtimeLoading && !runtimeData" class="test-group-runtime-body">
             <table v-if="runtimeData" class="test-group-runtime-table">
@@ -343,6 +355,7 @@ watch(
     <template #footer>
       <button class="wb-ghost-btn" type="button" @click="closeDialog">关闭</button>
       <button v-if="tab === 'plan'" class="wb-action-link" type="button" @click="loadPlan()">刷新计划</button>
+      <button v-if="tab === 'history'" class="wb-action-link" type="button" @click="loadHistory()">刷新历史</button>
     </template>
   </el-dialog>
 </template>

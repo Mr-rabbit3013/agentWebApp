@@ -82,3 +82,16 @@ export function protagonistForRunRecord(
   }
   return '0'
 }
+
+export function hasHistoryData(
+  stepResults: TestGroupRunRecord['step_results'] | undefined,
+  setupEvents: TestGroupRunRecord['setup_events'] | undefined,
+): boolean {
+  if (setupEvents?.length) return true
+  for (const sr of stepResults || []) {
+    if (sr.status && sr.status !== 'pending') return true
+    if (sr.before_screenshot_url || sr.after_screenshot_url) return true
+    if (String(sr.compare_result || '').trim()) return true
+  }
+  return false
+}

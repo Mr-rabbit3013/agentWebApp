@@ -42,6 +42,7 @@ import {
   createTestGroupManually,
   deleteTestGroup,
   fetchAppScenarioLibrary,
+  fetchTestGroupHistory,
   fetchTestGroupPlan,
   fetchTestGroupRuntime,
   fetchTestGroups,
@@ -50,12 +51,14 @@ import {
   updateTestGroupSettings,
   type AppScenarioLibraryItem,
   type TestGroup,
+  type TestGroupHistory,
   type TestGroupPlan,
   type TestGroupStepResult,
   type TestGroupRuntime,
   type TestGroupRoomSettings,
 } from '@/api/testGroups'
 import TestGroupHistoryPanel from '@/components/TestGroupHistoryPanel.vue'
+import TestGroupHistoryTab from '@/components/TestGroupHistoryTab.vue'
 import { buildHistoryRecordsForView, resolveScenarioProtagonistId } from '@/utils/testGroupHistoryRecords'
 import {
   timelineStepLabel as playTimelineStepLabel,
@@ -1643,10 +1646,12 @@ const testGroupActionLoading = ref<string | null>(null)
 const testGroupDeletingId = ref<string | null>(null)
 const testGroupStoppingId = ref<string | null>(null)
 const testGroupDetailVisible = ref(false)
-const testGroupDetailTab = ref<'plan' | 'runtime'>('plan')
+const testGroupDetailTab = ref<'plan' | 'runtime' | 'history'>('plan')
 const testGroupDetailGroup = ref<TestGroup | null>(null)
 const testGroupDetailPlan = ref<TestGroupPlan | null>(null)
 const testGroupDetailPlanLoading = ref(false)
+const testGroupDetailHistory = ref<TestGroupHistory | null>(null)
+const testGroupDetailHistoryLoading = ref(false)
 const testGroupDetailSelectedScenarioId = ref('')
 const testGroupDetailSelectedStepNo = ref(0)
 const testGroupDetailSelectedRoundPageNo = ref(1)
@@ -2830,6 +2835,20 @@ function selectTestGroupPlayStep(stepNo: number) {
     testGroupDetailSelectedStepNo.value === stepNo ? 0 : stepNo
 }
 
+async function loadTestGroupDetailHistory(silent = false) {
+  const groupId = testGroupPlanViewGroupId.value || testGroupDetailGroup.value?.id
+  if (!groupId) return
+  if (!silent) testGroupDetailHistoryLoading.value = true
+  try {
+    const { data } = await fetchTestGroupHistory(groupId)
+    testGroupDetailHistory.value = { ...data, role_devices: data.role_devices || {} }
+  } catch (e: any) {
+    if (!silent) ElMessage.error(e?.response?.data?.detail || '加载测试历史失败')
+  } finally {
+    if (!silent) testGroupDetailHistoryLoading.value = false
+  }
+}
+
 async function loadTestGroupDetailPlan(silent = false) {
   const groupId = testGroupPlanViewGroupId.value || testGroupDetailGroup.value?.id
   if (!groupId) return
@@ -2873,7 +2892,7 @@ function startTestGroupRuntimePolling() {
     try {
       if (testGroupDetailTab.value === 'runtime') {
         await loadTestGroupRuntime(true)
-      } else {
+      } else if (testGroupDetailTab.value === 'plan') {
         await loadTestGroupDetailPlan(true)
       }
     } finally {
@@ -2909,11 +2928,12 @@ async function loadTestGroupRuntime(silent = false) {
   }
 }
 
-function openTestGroupDetail(group: TestGroup, tab: 'plan' | 'runtime' = 'plan') {
+function openTestGroupDetail(group: TestGroup, tab: 'plan' | 'runtime' | 'history' = 'plan') {
   testGroupDetailGroup.value = group
   testGroupDetailTab.value = tab
   testGroupDetailVisible.value = true
   testGroupDetailPlan.value = null
+  testGroupDetailHistory.value = null
   testGroupPlanViewGroupId.value = group.id
   testGroupDetailSelectedScenarioId.value = ''
   testGroupDetailSelectedStepNo.value = 0
@@ -2927,6 +2947,7 @@ function openTestGroupDetail(group: TestGroup, tab: 'plan' | 'runtime' = 'plan')
       followTestGroupExecutingStep(step, { forceSelect: true })
     }
   })
+  if (tab === 'history') loadTestGroupDetailHistory()
   if (group.status === 'running') {
     if (tab === 'runtime') loadTestGroupRuntime()
     startTestGroupRuntimePolling()
@@ -2939,6 +2960,11 @@ function openTestGroupRuntime(group: TestGroup) {
 
 function onTestGroupDetailTabChange(tab: string | number) {
   const name = String(tab)
+  if (name === 'history') {
+    loadTestGroupDetailHistory()
+    stopTestGroupRuntimePolling()
+    return
+  }
   if (testGroupDetailGroup.value?.status === 'running') {
     if (name === 'runtime') loadTestGroupRuntime()
     startTestGroupRuntimePolling()
@@ -2958,6 +2984,7 @@ function closeTestGroupDetail() {
   stopTestGroupRuntimePolling()
   testGroupDetailGroup.value = null
   testGroupDetailPlan.value = null
+  testGroupDetailHistory.value = null
   testGroupRuntimeData.value = null
   testGroupScriptScrollStep.value = 0
   testGroupPlanViewGroupId.value = ''
@@ -5479,6 +5506,13 @@ async function handleMockRobotRun() {
             <p v-else-if="!testGroupDetailPlanLoading" class="resource-empty">暂无测试计划</p>
           </div>
         </el-tab-pane>
+        <el-tab-pane label="测试历史" name="history">
+          <TestGroupHistoryTab
+            :history="testGroupDetailHistory"
+            :group="testGroupDetailGroup"
+            :loading="testGroupDetailHistoryLoading"
+          />
+        </el-tab-pane>
         <el-tab-pane
           v-if="testGroupDetailGroup?.status === 'running'"
           label="运行状态"
@@ -5548,6 +5582,13 @@ async function handleMockRobotRun() {
           @click="loadTestGroupDetailPlan()"
         >
           刷新计划
+        </el-button>
+        <el-button
+          v-if="testGroupDetailTab === 'history'"
+          :loading="testGroupDetailHistoryLoading"
+          @click="loadTestGroupDetailHistory()"
+        >
+          刷新历史
         </el-button>
         <el-button
           v-if="testGroupDetailGroup?.status === 'running' && testGroupDetailTab === 'runtime'"

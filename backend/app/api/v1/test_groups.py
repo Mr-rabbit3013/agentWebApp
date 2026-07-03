@@ -22,6 +22,9 @@ from app.schemas.test_groups import (
     TestGroupStartResponse,
     TestGroupStartSessionBrief,
     TestGroupPlanResponse,
+    TestGroupHistoryCardTypePlan,
+    TestGroupHistoryEntry,
+    TestGroupHistoryResponse,
     TestGroupScenarioCardTypePlan,
     TestGroupScenarioPlanItem,
     TestGroupScenarioRoundPage,
@@ -368,6 +371,49 @@ async def get_test_group_plan(
                 setup_events=s.get("setup_events") if isinstance(s.get("setup_events"), list) else [],
             )
             for s in (plan.get("scenarios") or [])
+        ],
+    )
+
+
+@router.get("/{group_id}/history", response_model=TestGroupHistoryResponse)
+async def get_test_group_history(
+    group_id: str,
+    db: AsyncSession = Depends(get_db),
+) -> TestGroupHistoryResponse:
+    """查看测试组已完成场景/轮次的执行历史（归档数据）。"""
+    history = await TestGroupService(db).get_test_history(group_id)
+    if not history:
+        raise HTTPException(status_code=404, detail="测试组不存在")
+    return TestGroupHistoryResponse(
+        group_id=str(history.get("group_id") or ""),
+        group_name=str(history.get("group_name") or ""),
+        group_status=str(history.get("group_status") or ""),
+        role_devices=history.get("role_devices") if isinstance(history.get("role_devices"), dict) else {},
+        entries=[
+            TestGroupHistoryEntry(
+                key=str(e.get("key") or ""),
+                scenario_id=str(e.get("scenario_id") or ""),
+                scenario_index=int(e.get("scenario_index") or 0),
+                scenario_title=str(e.get("scenario_title") or ""),
+                test_case_title=str(e.get("test_case_title") or ""),
+                test_case_id=str(e.get("test_case_id") or ""),
+                deal_round_index=int(e.get("deal_round_index") or 0),
+                deal_round_no=int(e.get("deal_round_no") or 1),
+                status=str(e.get("status") or "completed"),
+                archived_at=str(e.get("archived_at") or ""),
+                data_lost=bool(e.get("data_lost")),
+                card_type_plan=TestGroupHistoryCardTypePlan(
+                    **(e.get("card_type_plan") if isinstance(e.get("card_type_plan"), dict) else {})
+                ),
+                full_play_sequence=e.get("full_play_sequence")
+                if isinstance(e.get("full_play_sequence"), list)
+                else [],
+                step_results=e.get("step_results") if isinstance(e.get("step_results"), list) else [],
+                setup_events=e.get("setup_events") if isinstance(e.get("setup_events"), list) else [],
+                run_records=e.get("run_records") if isinstance(e.get("run_records"), list) else [],
+            )
+            for e in (history.get("entries") or [])
+            if isinstance(e, dict)
         ],
     )
 

@@ -60,6 +60,51 @@ def _merge_archived_run_records(
     )
 
 
+def _has_execution_history_data(
+    step_results: list[Any],
+    setup_events: list[Any],
+) -> bool:
+    """是否存在可展示的实际执行数据（非纯 pending 占位）。"""
+    if setup_events:
+        return True
+    for sr in step_results:
+        if not isinstance(sr, dict):
+            continue
+        status = str(sr.get("status") or "")
+        if status and status != "pending":
+            return True
+        if sr.get("before_screenshot_url") or sr.get("after_screenshot_url"):
+            return True
+        if str(sr.get("compare_result") or "").strip():
+            return True
+    return False
+
+
+def _is_round_completed_for_history(
+    group_status: str,
+    scenario_index: int,
+    deal_round_index: int,
+    cur_scenario_index: int,
+    cur_deal_round_index: int,
+    is_running: bool,
+) -> bool:
+    """判断某场景/轮次是否应出现在测试历史列表。"""
+    if group_status == "completed":
+        return True
+    if is_running:
+        if scenario_index < cur_scenario_index:
+            return True
+        if scenario_index == cur_scenario_index and deal_round_index < cur_deal_round_index:
+            return True
+        return False
+    if group_status == "cancelled":
+        if scenario_index < cur_scenario_index:
+            return True
+        if scenario_index == cur_scenario_index and deal_round_index < cur_deal_round_index:
+            return True
+    return False
+
+
 ACTIVE_GROUP_STATUSES = ("forming", "ready", "running")
 
 
@@ -1366,4 +1411,171 @@ class TestGroupService:
                 r for r in run_records if isinstance(r, dict)
             ],
             "scenarios": scenarios_out,
+        }
+
+    async def get_test_history(self, group_id: str) -> Optional[dict]:
+        """返回测试组已完成场景/轮次的归档历史（专供测试历史 Tab）。"""
+        group = await self.get_by_id(group_id)
+        if not group:
+            return None
+
+        entries_bound = _bound_scenario_entries(group)
+        group_settings = _normalize_group_settings(group.settings if isinstance(group.settings, dict) else {})
+        round_idx = int(group_settings.get("scenario_round_index") or 0)
+        deal_round_idx = int(group_settings.get("deal_round_index") or 0)
+        rounds_per = _rounds_per_scenario(group_settings)
+        group_status = str(group.status or "forming")
+        is_running = group_status == "running"
+
+        play_store = TestGroupPlayStore(self.db)
+        legacy_run_records = [
+            r for r in (group_settings.get("run_records") or []) if isinstance(r, dict)
+        ]
+        run_records = _merge_archived_run_records(
+            await play_store.list_archived_run_records(group_id),
+            legacy_run_records,
+        )
+        records_by_key = {
+            (_stored_index(r.get("scenario_index")), _stored_index(r.get("deal_round_index"))): r
+            for r in run_records
+            if isinstance(r, dict)
+        }
+
+        role_devices: dict[str, dict] = {}
+        for member in sorted(list(group.members or []), key=lambda m: m.role_id):
+            did = str(member.device_id or "")
+            dev = await DeviceService(self.db).get_by_device_id(did) if did else None
+            role_devices[str(member.role_id)] = {
+                "device_id": did,
+                "device_name": (dev.device_name if dev else "") or did,
+            }
+
+        history_entries: list[dict[str, Any]] = []
+        for i, entry in enumerate(entries_bound):
+            sid = str(entry.get("test_scenario_id") or "").strip()
+            if not sid:
+                continue
+
+            scenario = await self.db.get(TestScenarioModel, sid)
+            sj: dict = {}
+            if scenario and isinstance(scenario.scenario_json, dict):
+                sj = scenario.scenario_json
+
+            raw_ctp = sj.get("card_type_plan")
+            ctp = raw_ctp if isinstance(raw_ctp, dict) else {}
+            card_type_plan = {
+                "type": str(ctp.get("type") or ""),
+                "minor_size": int(ctp.get("minor_size") or 0),
+            }
+
+            role_count = int(group.role_count or 3)
+            if scenario and scenario.app_id:
+                app = await AppIdService(self.db).get_by_id(scenario.app_id)
+                if app:
+                    role_count = int(app.role_count or role_count)
+
+            planned_hands = self._planned_hands_from_scenario_json(sj, role_count)
+            planned_play_seq = self._planned_play_sequence_from_scenario(sj)
+            from app.business.card_library_deal import resolve_banker_for_scenario
+
+            banker_fallback = group_settings.get("banker")
+            if banker_fallback is None:
+                banker_fallback = settings.make_deal_banker
+            planned_banker = resolve_banker_for_scenario(sj, banker_fallback)
+            planned_page = self._apply_planned_scenario_page(
+                planned_hands,
+                planned_play_seq,
+                banker=planned_banker,
+            )
+            fallback_full_seq = list(planned_page.get("full_play_sequence") or planned_play_seq or [])
+
+            case_title = str(entry.get("test_case_title") or "")
+            case_id = str(entry.get("test_case_id") or "")
+            if scenario and not case_id:
+                case_id = scenario.test_case_id or ""
+            if not case_title and case_id:
+                case = await self.db.get(TestCaseModel, case_id)
+                if case:
+                    case_title = case.title or ""
+
+            title = str(entry.get("title") or "") or (scenario.title if scenario else "") or "测试场景"
+
+            from app.business.card_library_deal import protagonist_robot_id_from_scenario
+
+            protagonist_robot_id = protagonist_robot_id_from_scenario(sj)
+
+            for deal_r in range(rounds_per):
+                if not _is_round_completed_for_history(
+                    group_status,
+                    i,
+                    deal_r,
+                    round_idx,
+                    deal_round_idx,
+                    is_running,
+                ):
+                    continue
+
+                record = records_by_key.get((i, deal_r))
+
+                full_seq = list(record.get("full_play_sequence") or []) if record else []
+                step_results = list(record.get("step_results") or []) if record else []
+                setup_events = list(record.get("setup_events") or []) if record else []
+                if not full_seq:
+                    full_seq = list(fallback_full_seq)
+
+                has_data = _has_execution_history_data(step_results, setup_events)
+                data_lost = not has_data
+                if data_lost and not step_results and full_seq:
+                    step_results = _pending_step_results(full_seq)
+
+                deal_round_no = int(record.get("deal_round_no") or 0) if record else deal_r + 1
+                if deal_round_no <= 0:
+                    deal_round_no = deal_r + 1
+
+                status = str(record.get("status") or "completed") if record else "completed"
+                archived_at = str(record.get("archived_at") or "") if record else ""
+
+                run_record: dict[str, Any] = {
+                    "scenario_index": i,
+                    "scenario_id": sid,
+                    "deal_round_index": deal_r,
+                    "deal_round_no": deal_round_no,
+                    "status": status,
+                    "archived_at": archived_at,
+                    "banker": record.get("banker") if record else planned_banker,
+                    "init_hands": dict(record.get("init_hands") or {}) if record else {},
+                    "bottom_cards": list(record.get("bottom_cards") or []) if record else [],
+                    "full_play_sequence": full_seq,
+                    "step_results": step_results,
+                    "setup_events": setup_events,
+                    "protagonist_robot_id": protagonist_robot_id,
+                }
+
+                history_entries.append(
+                    {
+                        "key": f"{sid}:{deal_r}",
+                        "scenario_id": sid,
+                        "scenario_index": i,
+                        "scenario_title": title,
+                        "test_case_title": case_title,
+                        "test_case_id": case_id,
+                        "deal_round_index": deal_r,
+                        "deal_round_no": deal_round_no,
+                        "status": status,
+                        "archived_at": archived_at,
+                        "data_lost": data_lost,
+                        "card_type_plan": card_type_plan,
+                        "full_play_sequence": full_seq,
+                        "step_results": step_results,
+                        "setup_events": setup_events,
+                        "run_records": [run_record] if has_data else [],
+                    }
+                )
+
+        return {
+            "group_id": group.id,
+            "group_name": group.name or "测试组",
+            "group_status": group_status,
+            "role_devices": role_devices,
+            "entries": history_entries,
         }
