@@ -199,11 +199,7 @@ async def stream_chat(payload: ChatSendSchema):
 
             try:
                 while True:
-                    try:
-                        kind, value = await asyncio.wait_for(queue.get(), timeout=20.0)
-                    except asyncio.TimeoutError:
-                        yield ": heartbeat\n\n"
-                        continue
+                    kind, value = await queue.get()
                     if kind in ("thinking", "answer"):
                         yield f"data: {json.dumps({'type': kind, 'content': value})}\n\n"
                     elif kind == "error":
