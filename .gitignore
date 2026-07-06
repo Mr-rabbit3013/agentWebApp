@@ -1,5 +1,7 @@
 node_modules/
+.tools/
 dist/
+frontend/.node-version.stamp
 .DS_Store
 *.local
 logs/

@@ -153,6 +153,13 @@ if errorlevel 1 (
         exit /b 1
     )
 )
+node -e "const [a,b]=process.versions.node.split('.').map(Number);const ok=(a===20&&b>=19)||a===21||(a===22&&b>=12)||a>22;process.exit(ok?0:1)" >nul 2>&1
+if errorlevel 1 (
+    echo   错误: Node 版本过低 ^(当前:
+    for /f "delims=" %%V in ('node -v 2^>nul') do echo     %%V^)
+    echo   Vite 8 需要 Node 20.19+ 或 22.12+，请安装 https://nodejs.org/
+    exit /b 1
+)
 for /f "delims=" %%V in ('node -v 2^>nul') do echo   使用: node %%V
 for /f "delims=" %%V in ('npm -v 2^>nul') do echo   使用: npm  %%V
 

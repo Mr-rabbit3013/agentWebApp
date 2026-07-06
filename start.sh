@@ -78,6 +78,107 @@ try_install_python39() {
     esac
 }
 
+# Vite 8 要求 Node 20.19+ 或 22.12+
+node_version_ok() {
+    command -v node >/dev/null 2>&1 || return 1
+    node -e '
+const [major, minor] = process.versions.node.split(".").map(Number);
+const ok =
+  (major === 20 && minor >= 19) ||
+  major === 21 ||
+  (major === 22 && minor >= 12) ||
+  major > 22;
+process.exit(ok ? 0 : 1);
+' >/dev/null 2>&1
+}
+
+activate_project_node() {
+    local ver bin_dir
+    if [ -f "$FRONTEND_DIR/.nvmrc" ]; then
+        ver="$(tr -d 'v \t\r\n' < "$FRONTEND_DIR/.nvmrc")"
+    fi
+    ver="${ver:-22.14.0}"
+    for bin_dir in \
+        "$ROOT_DIR/.tools/node-v${ver}-linux-x64/bin" \
+        "$ROOT_DIR/.tools/node-v${ver}-linux-arm64/bin" \
+        "$ROOT_DIR/.tools/node-v${ver}-darwin-x64/bin" \
+        "$ROOT_DIR/.tools/node-v${ver}-darwin-arm64/bin" \
+        "$ROOT_DIR/.tools"/node-v*/bin
+    do
+        if [ -x "$bin_dir/node" ]; then
+            export PATH="$bin_dir:$PATH"
+            return 0
+        fi
+    done
+    return 1
+}
+
+try_install_node() {
+    case "$OS_NAME" in
+        MINGW*|MSYS*|CYGWIN*)
+            echo "  正在调用 install_node.bat..."
+            cmd.exe //c "\"$ROOT_DIR/scripts/install_node.bat\""
+            ;;
+        Darwin|Linux)
+            if [ -f "$ROOT_DIR/scripts/install_node.sh" ]; then
+                bash "$ROOT_DIR/scripts/install_node.sh"
+            fi
+            ;;
+    esac
+}
+
+ensure_node() {
+    activate_project_node 2>/dev/null || true
+    if node_version_ok; then
+        echo "  使用: node $(node -v), npm $(npm -v)"
+        return 0
+    fi
+
+    if command -v node >/dev/null 2>&1; then
+        echo "  当前 Node $(node -v) 版本过低（Vite 8 需 Node 20.19+ 或 22.12+），正在安装..."
+    else
+        echo "  未找到 Node.js，正在安装..."
+    fi
+
+    try_install_node
+    activate_project_node || true
+
+    if node_version_ok; then
+        echo "  使用: node $(node -v), npm $(npm -v)"
+        return 0
+    fi
+
+    echo "  错误: Node 版本仍不符合要求（需 Node 20.19+ 或 22.12+，见 frontend/.nvmrc）"
+    case "$OS_NAME" in
+        Darwin)
+            echo "  macOS 可执行: brew install node@22  或  bash scripts/install_node.sh"
+            ;;
+        Linux)
+            echo "  Linux 可执行: bash scripts/install_node.sh"
+            ;;
+        *)
+            echo "  请从 https://nodejs.org/ 安装 Node.js 22 LTS"
+            ;;
+    esac
+    exit 1
+}
+
+ensure_frontend_deps() {
+    local stamp="$FRONTEND_DIR/.node-version.stamp"
+    local current
+    current="$(node -v 2>/dev/null || echo unknown)"
+
+    if [ -f "$stamp" ] && [ "$(cat "$stamp")" != "$current" ] && [ -d "$FRONTEND_DIR/node_modules" ]; then
+        echo "  Node 版本已变更 ($(cat "$stamp") -> $current)，重新安装前端依赖..."
+        npm install --silent
+    elif [ ! -d "$FRONTEND_DIR/node_modules" ]; then
+        echo "  正在安装前端依赖..."
+        npm install --silent
+    fi
+
+    echo "$current" > "$stamp"
+}
+
 cleanup() {
     echo ""
     echo "正在停止所有服务..."
@@ -184,15 +285,13 @@ echo "  后端 PID: $BACKEND_PID"
 wait_for_backend || true
 
 # ===== 前端 =====
-echo "      启动前端 (0.0.0.0:5173)..."
+echo "      检查 Node.js / npm..."
 kill_port 5173
 cd "$FRONTEND_DIR"
+ensure_node
+ensure_frontend_deps
 
-if [ ! -d "$FRONTEND_DIR/node_modules" ]; then
-    echo "  正在安装前端依赖..."
-    npm install --silent
-fi
-
+echo "      启动前端 (0.0.0.0:5173)..."
 npm run dev &
 FRONTEND_PID=$!
 echo "  前端 PID: $FRONTEND_PID"
