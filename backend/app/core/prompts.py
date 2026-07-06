@@ -440,7 +440,7 @@ SCENARIO_PLANNER_PROMPT = """# 角色
 # 拆解原则
 1. **一条用例 → 多条边界标签**，尽可能覆盖多种压牌/出牌维度，建议 **8～15 条** boundary_tags（宁多勿少）
 2. **维度多样性**：`category` 须覆盖 escalation / boundary / cannot_beat / role_rotation / robot_active 中**至少 4 类**；同类标签的 suppress_pattern 不得雷同
-3. 标签必须**可执行**：每条标签都能单独落成「**6 步以上**、**0/1/2 三编号均参与**的完整对战片段」；suppress_pattern 须写**多轮**链条且含配角 Pass/要不起（如 0领出→1压→2Pass→0Pass→1再领出→…）
+3. 标签必须**可执行**：每条标签都能单独落成「**6 步以上**、**0/1/2 三编号均参与**的完整对战片段」；suppress_pattern 须写**多轮**链条且含配角 Pass/要不起（如 0领出→1压→2Pass→0Pass→1再领出→2Pass→0压…）；**链条中每一步编号须连续轮转，禁止跳号**（如 1领出后必须有2响应，不可直接写0压牌）
 4. 结合用例牌型（single/couple/bomb 等）推导边界，例如**单牌**应优先考虑：
    - **逐级递增压制**：某号领出较小单牌 → 另一号用更大单牌压 → 第三方 Pass/要不起 → 可再接一轮领出
    - **小王压制** / **大王压制** 单牌
@@ -629,6 +629,17 @@ Planner 已拆好边界维度；你只需为**当前这一条 boundary_tag** 构
 4. **至少 2 轮领出链条**，混合 Throw / Pass / NoAfford；`purpose` 标明是主角还是配角、何种响应
 5. 第 1 步成功 Btn_Throw 的 actor **必须**等于 `protagonist_robot_id`
 
+## 轮转断流（严禁，常见错误）
+三人局从主角编号 S 起手后，第 i 步 actor 必须是 (S + i - 1) % 3。**每一手都占一步**，包括配角 Pass/要不起。
+
+错误示例（禁止）——炸弹压制后跳过 2 号：
+- step4 actor=0 Pass → step5 actor=1 领出对子 → **直接 step6 actor=0 压牌**（缺少 step6 actor=2 的 Pass/要不起/压牌）
+
+正确应补全：
+- step4 actor=0 Pass → step5 actor=1 领出对子 → **step6 actor=2 Pass/要不起** → step7 actor=0 压牌 → …
+
+构造前先列出完整 actor 链条（如 0→1→2→0→1→2），再逐步填 action/cards；**任意相邻两步 actor 不得跳号**。
+
 # 主角与 robot_script
 - **protagonist_robot_id = 本片段第一个 Btn_Throw 的 actor**（谁先领出谁就是主角）
 - 主角即地主（Banker），`backend_payload.Banker` 与 `protagonist_robot_id` 一致；组牌时底牌归主角
@@ -705,12 +716,13 @@ suppress_pattern：{boundary_tag_pattern}
 主角编号（须与先手领出一致）：{boundary_tag_protagonist}
 要求：
 1. play_sequence **6～10 步**，按 step 顺序写出**完整对局**：0/1/2 每个编号轮到的 Throw/Pass/NoAfford 都要写，**配角 Pass/要不起不可省略**
-2. 第 1 步 Btn_Throw 的 actor = protagonist_robot_id；至少 2 轮领出链条
-3. robot_script 只写主角步骤；配角动作**全部**在 play_sequence
-4. 必填 `snippet_end`（lead_actor / closure_type / protagonist_blocked_at_end）
-5. init_hands 与 table_state.hands 只放各编号必要牌；Banker = protagonist_robot_id
-6. 反向用例 test_intent=negative，失败步 expected_result=failure
-7. 仅输出 JSON"""
+2. 第 1 步 Btn_Throw 的 actor = protagonist_robot_id；此后严格轮转（0→1→2→0…），**禁止跳号**；某号领出后下家必须先有一步再轮到下下家
+3. 生成前自检：列出 actor 链条，确认每步 actor = 上一步下一编号；若 step5 是 1 号领出，step6 **必须**是 2 号响应，不可直接写 0 号
+4. robot_script 只写主角步骤；配角动作**全部**在 play_sequence
+5. 必填 `snippet_end`（lead_actor / closure_type / protagonist_blocked_at_end）
+6. init_hands 与 table_state.hands 只放各编号必要牌；Banker = protagonist_robot_id
+7. 反向用例 test_intent=negative，失败步 expected_result=failure
+8. 仅输出 JSON"""
 
 # Planner 失败时的兜底标签（按用例牌型粗分）
 SCENARIO_FALLBACK_TAGS_BY_CARD_TYPE: dict[str, list[dict]] = {
@@ -841,7 +853,8 @@ def parse_scenario_build_output(
     import json
     import re
 
-    from app.business.scenario_normalize import assert_play_sequence_rotation, normalize_scenario_json
+    from app.business.scenario_normalize import normalize_scenario_json
+    from app.utils.scenario_validate import assert_scenario_output
 
     cleaned = text.strip()
     if cleaned.startswith("```"):
@@ -860,8 +873,9 @@ def parse_scenario_build_output(
         test_case=test_case,
         role_count=role_count,
     )
-    assert_play_sequence_rotation(
-        normalized.get("play_sequence") or [],
+    assert_scenario_output(
+        normalized,
+        boundary_tag=boundary_tag,
         role_count=role_count,
     )
     return normalized

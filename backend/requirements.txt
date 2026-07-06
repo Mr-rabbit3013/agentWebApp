@@ -26,6 +26,7 @@ dashscope>=1.20.0
 websockets>=13.0,<16
 
 # engine_core / engine_api / enginebridge: installed from backend/libs/*.whl at startup (Python 3.9)
+# bee_uiautomation / auto_engine_desktop: Windows only, skipped on Linux by bootstrap_libs
 aliyun-python-sdk-core==2.16.0
 aliyun-python-sdk-kms==2.16.5
 annotated-types==0.7.0

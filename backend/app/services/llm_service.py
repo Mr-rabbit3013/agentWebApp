@@ -39,6 +39,7 @@ from app.core.prompts import (
     build_scenario_variant_prompt,
     build_match_setup_messages,
     parse_scenario_planner_output,
+    parse_scenario_build_output,
     fallback_boundary_tags,
     ACTIVE_USER_TEMPLATE,
     FOLLOW_USER_TEMPLATE,
@@ -54,6 +55,7 @@ RETRIEVAL_K = 4
 MAX_HISTORY = 20
 SCENARIO_BUILD_MAX_WORKERS = 8
 SCENARIO_LLM_RETRIES = 2
+SCENARIO_BUILD_VALIDATION_RETRIES = 3
 _LOG_PREVIEW = 240
 _CHUNK_LOG_EVERY = 25
 _STREAM_WAIT_HEARTBEAT_SEC = 5.0
@@ -669,6 +671,104 @@ class LLMService:
         log.error("<- complete_prompt FAILED label=%s elapsed_ms=%.0f err=%s", label, (time.perf_counter() - started) * 1000, last_err)
         q.put(("error", f"[{label}] {last_err}"))
 
+    def _complete_scenario_build(
+        self,
+        system_prompt: str,
+        user_template: str,
+        q: queue.Queue,
+        label: str,
+        *,
+        boundary_tag: dict,
+        test_case: dict,
+        role_count: int = 3,
+        llm_retries: int = SCENARIO_LLM_RETRIES,
+        validation_retries: int = SCENARIO_BUILD_VALIDATION_RETRIES,
+    ) -> None:
+        """非流式构造场景：LLM 生成 → 解析校验 → 失败则带错误信息重试。"""
+        log = _logger()
+        user_msg = user_template
+        last_err: Exception | None = None
+        max_attempts = max(1, int(validation_retries))
+        log.info(
+            "-> complete_scenario label=%s validation_attempts=%d user=%s",
+            label,
+            max_attempts,
+            _preview(user_template),
+        )
+        started = time.perf_counter()
+        for attempt in range(max_attempts):
+            raw_content: str | None = None
+            network_attempts = max(1, int(llm_retries))
+            for net_try in range(network_attempts):
+                try:
+                    llm = self._create_llm(streaming=False)
+                    messages: list[BaseMessage] = [
+                        SystemMessage(content=system_prompt),
+                        HumanMessage(content=user_msg),
+                    ]
+                    resp = llm.invoke(messages)
+                    raw_content = _normalize_invoke_content(resp.content)
+                    break
+                except Exception as e:
+                    last_err = e
+                    log.warning(
+                        "complete_scenario network retry label=%s net=%d/%d err=%s",
+                        label,
+                        net_try + 1,
+                        network_attempts,
+                        e,
+                    )
+                    if net_try < network_attempts - 1 and _is_retryable_llm_error(e):
+                        time.sleep(2.0 * (net_try + 1))
+                        continue
+                    q.put(("error", f"[{label}] {e}"))
+                    return
+
+            if not raw_content:
+                q.put(("error", f"[{label}] LLM 无输出"))
+                return
+
+            try:
+                normalized = parse_scenario_build_output(
+                    raw_content,
+                    boundary_tag=boundary_tag,
+                    test_case=test_case,
+                    role_count=role_count,
+                )
+                q.put((label, json.dumps(normalized, ensure_ascii=False)))
+                log.info(
+                    "<- complete_scenario OK label=%s chars=%d validation_attempt=%d elapsed_ms=%.0f",
+                    label,
+                    len(raw_content),
+                    attempt + 1,
+                    (time.perf_counter() - started) * 1000,
+                )
+                return
+            except Exception as e:
+                last_err = e
+                log.warning(
+                    "complete_scenario validation retry label=%s attempt=%d/%d err=%s",
+                    label,
+                    attempt + 1,
+                    max_attempts,
+                    e,
+                )
+                if attempt < max_attempts - 1:
+                    user_msg = (
+                        f"{user_template}\n\n"
+                        f"【上次生成未通过服务端校验，请修正后仅重新输出 JSON】\n"
+                        f"{e}"
+                    )
+                    continue
+
+        log.error(
+            "<- complete_scenario FAILED label=%s elapsed_ms=%.0f err=%s",
+            label,
+            (time.perf_counter() - started) * 1000,
+            last_err,
+        )
+        q.put(("error", f"[{label}] {last_err}"))
+
     def generate_test_cases_parallel(
         self, app_id: str, rules_text: str = "", user_hint: str = ""
     ) -> Generator[tuple[str, str], None, None]:
@@ -869,18 +969,35 @@ class LLMService:
             return
 
         q: queue.Queue = queue.Queue()
-        tasks = []
+        role_count = int(dk.get("role_count") or 3)
+        tasks: list[dict] = []
         for tag in tags:
             tag_id = str(tag.get("tag_id") or tag.get("label") or "tag")
             sys_p, usr_p = build_scenario_build_messages(
                 rules_text, test_case, tag, card_type_examples, user_hint, setup_cfg, **dk
             )
-            tasks.append((sys_p, usr_p, tag_id))
+            tasks.append({
+                "sys_p": sys_p,
+                "usr_p": usr_p,
+                "label": tag_id,
+                "boundary_tag": tag,
+                "test_case": test_case,
+                "role_count": role_count,
+            })
 
         with ThreadPoolExecutor(max_workers=min(len(tasks), 12)) as executor:
             futures = [
-                executor.submit(self._complete_one_prompt, sys_p, usr_p, q, label)
-                for sys_p, usr_p, label in tasks
+                executor.submit(
+                    self._complete_scenario_build,
+                    t["sys_p"],
+                    t["usr_p"],
+                    q,
+                    t["label"],
+                    boundary_tag=t["boundary_tag"],
+                    test_case=t["test_case"],
+                    role_count=t["role_count"],
+                )
+                for t in tasks
             ]
             finished = 0
             while finished < len(tasks):
@@ -926,7 +1043,8 @@ class LLMService:
             except Exception as exc:
                 yield ("error", f"[match_setup] {exc}")
 
-        build_tasks: list[tuple[str, str, str]] = []
+        build_tasks: list[dict] = []
+        role_count = int(dk.get("role_count") or 3)
 
         for tc in test_cases:
             cid = str(tc.get("id") or "")
@@ -957,7 +1075,14 @@ class LLMService:
                 sys_p, usr_p = build_scenario_build_messages(
                     rules_text, tc_payload, tag, examples, user_hint, setup_cfg, **dk
                 )
-                build_tasks.append((sys_p, usr_p, f"{cid}:{tag_id}"))
+                build_tasks.append({
+                    "sys_p": sys_p,
+                    "usr_p": usr_p,
+                    "label": f"{cid}:{tag_id}",
+                    "boundary_tag": tag,
+                    "test_case": tc_payload,
+                    "role_count": role_count,
+                })
 
         total = len(build_tasks)
         yield ("meta_total", str(total))
@@ -969,8 +1094,17 @@ class LLMService:
         max_workers = min(total, SCENARIO_BUILD_MAX_WORKERS)
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
             futures = [
-                executor.submit(self._complete_one_prompt, sys_p, usr_p, q, label)
-                for sys_p, usr_p, label in build_tasks
+                executor.submit(
+                    self._complete_scenario_build,
+                    t["sys_p"],
+                    t["usr_p"],
+                    q,
+                    t["label"],
+                    boundary_tag=t["boundary_tag"],
+                    test_case=t["test_case"],
+                    role_count=t["role_count"],
+                )
+                for t in build_tasks
             ]
             received = 0
             while received < total:

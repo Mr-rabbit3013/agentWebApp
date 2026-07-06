@@ -19,10 +19,10 @@ from app.services.test_case_service import TestCaseService
 from app.services.test_report_service import TestReportService
 from app.services.test_scenario_service import TestScenarioService, extract_scenario_meta
 from app.business.scenario_normalize import (
-    assert_play_sequence_rotation,
     normalize_scenario_json,
     play_sequence_actors,
 )
+from app.utils.scenario_validate import assert_scenario_output
 from app.core.prompts import parse_scenario_build_output
 
 router = APIRouter(prefix="/test-cases", tags=["test-cases"])
@@ -198,7 +198,7 @@ async def create_test_scenario(
         )
 
     try:
-        assert_play_sequence_rotation(scenario_json.get("play_sequence") or [])
+        assert_scenario_output(scenario_json)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

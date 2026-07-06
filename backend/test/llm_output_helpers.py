@@ -11,11 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from app.core.config import settings
-from app.business.scenario_normalize import (
-    first_throw_actor,
-    resolve_snippet_end,
-    validate_play_sequence_rotation,
-)
+from app.business.scenario_normalize import first_throw_actor, resolve_snippet_end
+from app.utils.scenario_validate import validate_play_sequence_rotation
 from app.services.llm_service import LLMConfig, LLMService
 
 OUTPUT_ROOT = Path(__file__).resolve().parent / "output" / "llm"

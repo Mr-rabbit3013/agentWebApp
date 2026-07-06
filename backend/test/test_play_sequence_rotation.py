@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.business.scenario_normalize import (
+from app.utils.scenario_validate import (
     assert_play_sequence_rotation,
     validate_play_sequence_rotation,
 )
@@ -49,6 +49,20 @@ def test_validate_rotation_rejects_missing_role():
     ]
     issues = validate_play_sequence_rotation(seq)
     assert any("缺少" in x and "2" in x for x in issues)
+
+
+def test_validate_rotation_rejects_bomb_escalation_skip():
+    """用户反馈：step5 为 1 号领出后，step6 直接跳到 0 号压牌，缺少 2 号回合。"""
+    seq = [
+        {"step": 1, "actor": "0", "action": "Btn_Throw", "cards": ["Card_R8", "Card_B8", "Card_R8"]},
+        {"step": 2, "actor": "1", "action": "Btn_Throw", "cards": ["Card_R2", "Card_B2", "Card_R2", "Card_B2"]},
+        {"step": 3, "actor": "2", "action": "Btn_Pass", "cards": []},
+        {"step": 4, "actor": "0", "action": "Btn_Pass", "cards": []},
+        {"step": 5, "actor": "1", "action": "Btn_Throw", "cards": ["Card_R3", "Card_B3"]},
+        {"step": 6, "actor": "0", "action": "Btn_Throw", "cards": ["Card_RK", "Card_BK"]},
+    ]
+    issues = validate_play_sequence_rotation(seq)
+    assert any("第 6 步" in x and "应为 2" in x for x in issues)
 
 
 def test_assert_rotation_raises():
