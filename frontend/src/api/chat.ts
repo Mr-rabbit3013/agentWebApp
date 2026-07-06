@@ -66,7 +66,7 @@ export function streamChat(
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split('\n'); buffer = lines.pop() || ''
       for (const line of lines) {
-        if (line.startsWith('data: ')) {
+            if (line.startsWith('data: ')) {
           try {
             const evt: StreamEvent = JSON.parse(line.slice(6))
             if (evt.type === 'thinking' && evt.content) onThinking(evt.content)
@@ -104,6 +104,7 @@ export function streamGenerateCases(
   onSpecial: (token: string) => void,
   onDone: () => void,
   onError: (err: string) => void,
+  onMeta?: (phase: string) => void,
 ): AbortController {
   const controller = new AbortController()
   const base = import.meta.env.VITE_API_BASE_URL || '/api/v1'
@@ -111,7 +112,16 @@ export function streamGenerateCases(
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ app_id: payload.app_id, content: payload.content, hint: payload.hint || '' }), signal: controller.signal,
   }).then(async (response) => {
-    if (!response.ok) { onError(`HTTP ${response.status}`); return }
+    if (!response.ok) {
+      const text = await response.text()
+      try {
+        const j = JSON.parse(text)
+        onError(j.detail || `HTTP ${response.status}`)
+      } catch {
+        onError(`HTTP ${response.status}`)
+      }
+      return
+    }
     const reader = response.body?.getReader()
     if (!reader) { onError('浏览器不支持流式读取'); return }
     const decoder = new TextDecoder(); let buffer = ''
@@ -121,14 +131,16 @@ export function streamGenerateCases(
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split('\n'); buffer = lines.pop() || ''
       for (const line of lines) {
+        if (!line || line.startsWith(':')) continue
         if (line.startsWith('data: ')) {
           try {
             const evt: StreamEvent = JSON.parse(line.slice(6))
-            if (evt.type === 'active' && evt.content) onActive(evt.content)
+            if (evt.type === 'meta' && evt.phase) onMeta?.(evt.phase)
+            else if (evt.type === 'active' && evt.content) onActive(evt.content)
             else if (evt.type === 'follow' && evt.content) onFollow(evt.content)
             else if (evt.type === 'special' && evt.content) onSpecial(evt.content)
             else if (evt.type === 'done') onDone()
-            else if (evt.type === 'error') onError(evt.content || '')
+            else if (evt.type === 'error') onError(evt.content || '生成失败')
           } catch { /* skip */ }
         }
       }

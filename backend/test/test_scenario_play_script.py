@@ -141,7 +141,11 @@ def test_full_play_script_extends_until_hand_empty():
     ext_throws = [s for s in script["extension_steps"] if s["action"] == "Btn_Throw"]
     assert len(ext_throws) == 18
     assert ext_throws[0]["actor"] == "1"
-    assert all(s["action"] == "Btn_Pass" for s in script["extension_steps"] if s["actor"] != "1")
+    assert all(
+        s["action"] in ("Btn_Pass", "Btn_NoAfford")
+        for s in script["extension_steps"]
+        if s["actor"] != "1"
+    )
 
 
 def test_followup_uses_library_catalog_not_raw_singles():

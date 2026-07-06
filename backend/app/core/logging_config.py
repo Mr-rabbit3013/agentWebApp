@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 from typing import Any
 
 from app.core.config import settings
@@ -22,6 +23,10 @@ _api_db_logging_configured = False
 _api_log_run_dir: str | None = None
 _makedeal_logger: logging.Logger | None = None
 _api_request_logger: logging.Logger | None = None
+_llm_logger: logging.Logger | None = None
+
+_LLM_LOG_NAME = "app.llm"
+_LLM_LOG_FORMAT = "%(asctime)s [LLM] %(levelname)s %(message)s"
 
 
 def _ensure_api_log_dir() -> str:
@@ -90,6 +95,45 @@ def get_api_request_logger() -> logging.Logger:
         setup_api_request_logging()
     assert _api_request_logger is not None
     return _api_request_logger
+
+
+def setup_llm_logging() -> str:
+    """
+    LLM 调用日志：同时输出到控制台与 logs/{date}/service/api/llm.log。
+    """
+    global _llm_logger
+    api_dir = _ensure_api_log_dir()
+    log_path = os.path.join(api_dir, "llm.log")
+    if _llm_logger is not None:
+        return log_path
+
+    logger = logging.getLogger(_LLM_LOG_NAME)
+    logger.handlers.clear()
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+
+    formatter = logging.Formatter(_LLM_LOG_FORMAT)
+
+    console = logging.StreamHandler(sys.stderr)
+    console.setFormatter(formatter)
+    console.setLevel(logging.INFO)
+    logger.addHandler(console)
+
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler.setFormatter(formatter)
+    file_handler.setLevel(logging.INFO)
+    logger.addHandler(file_handler)
+
+    _llm_logger = logger
+    logger.info("LLM logging initialized -> console + %s", log_path)
+    return log_path
+
+
+def get_llm_logger() -> logging.Logger:
+    if _llm_logger is None:
+        setup_llm_logging()
+    assert _llm_logger is not None
+    return _llm_logger
 
 
 def _append_makedeal_to_match_log(message: str, context: dict[str, Any] | None) -> None:

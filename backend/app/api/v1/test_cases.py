@@ -19,6 +19,7 @@ from app.services.test_case_service import TestCaseService
 from app.services.test_report_service import TestReportService
 from app.services.test_scenario_service import TestScenarioService, extract_scenario_meta
 from app.business.scenario_normalize import (
+    assert_play_sequence_rotation,
     normalize_scenario_json,
     play_sequence_actors,
 )
@@ -195,6 +196,11 @@ async def create_test_scenario(
             payload.scenario_json or {},
             test_case=test_case_ctx,
         )
+
+    try:
+        assert_play_sequence_rotation(scenario_json.get("play_sequence") or [])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     play_seq = scenario_json.get("play_sequence") or []
     actors = play_sequence_actors(play_seq if isinstance(play_seq, list) else [])

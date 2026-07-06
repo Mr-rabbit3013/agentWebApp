@@ -204,6 +204,78 @@ def play_sequence_actors(play_sequence: list[dict[str, Any]]) -> set[str]:
     }
 
 
+def expected_rotation_actor(step_index: int, start_actor: int, role_count: int) -> str:
+    """step_index 为 0-based；首步 start_actor 后按牌桌轮转。"""
+    return str((int(start_actor) + int(step_index)) % max(2, min(9, int(role_count))))
+
+
+def validate_play_sequence_rotation(
+    play_sequence: list[dict[str, Any]],
+    *,
+    role_count: int = 3,
+    min_steps: int = 6,
+) -> list[str]:
+    """
+    校验 AI 场景 play_sequence 是否按机器人编号完整轮转。
+
+    规则（三人局示例 0→1→2→0）：
+    - 第 1 步 actor 记为起点（通常 = protagonist 先领出）
+    - 第 i 步（0-based）须为 (起点 + i) % role_count
+    - 0..role_count-1 每个编号至少出现一次
+    """
+    issues: list[str] = []
+    rc = max(2, min(9, int(role_count)))
+    valid_roles = {str(i) for i in range(rc)}
+
+    seq = [s for s in play_sequence if isinstance(s, dict)]
+    if len(seq) < min_steps:
+        issues.append(f"play_sequence 至少 {min_steps} 步（当前 {len(seq)} 步）")
+
+    if not seq:
+        issues.append("play_sequence 为空")
+        return issues
+
+    first_actor = str(seq[0].get("actor") or "").strip()
+    if first_actor not in valid_roles:
+        issues.append(f"第 1 步 actor 无效（{first_actor!r}），须为 0..{rc - 1}")
+        return issues
+
+    start = int(first_actor)
+    seen_roles: set[str] = set()
+    for idx, step in enumerate(seq):
+        actor = str(step.get("actor") or "").strip()
+        if actor not in valid_roles:
+            issues.append(f"第 {idx + 1} 步 actor 无效（{actor!r}）")
+            continue
+        seen_roles.add(actor)
+        expected = expected_rotation_actor(idx, start, rc)
+        if actor != expected:
+            issues.append(
+                f"第 {idx + 1} 步 actor 应为 {expected}（轮转起点 {start}），实际为 {actor}"
+            )
+
+    if seen_roles != valid_roles:
+        missing = sorted(valid_roles - seen_roles)
+        issues.append(f"play_sequence 须覆盖全部 {rc} 个机器人编号，缺少: {', '.join(missing)}")
+
+    return issues
+
+
+def assert_play_sequence_rotation(
+    play_sequence: list[dict[str, Any]],
+    *,
+    role_count: int = 3,
+    min_steps: int = 6,
+) -> None:
+    issues = validate_play_sequence_rotation(
+        play_sequence,
+        role_count=role_count,
+        min_steps=min_steps,
+    )
+    if issues:
+        raise ValueError("play_sequence 轮转校验失败: " + "; ".join(issues))
+
+
 def strip_llm_note_keys(data: dict[str, Any]) -> None:
     """移除 LLM 输出中的 _note 类提示字段，不影响 play_sequence。"""
     for key in list(data.keys()):

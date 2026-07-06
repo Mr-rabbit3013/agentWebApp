@@ -3438,6 +3438,12 @@ class RobotSessionService:
         return len(removed)
 
     @staticmethod
+    def clear_all_sessions() -> int:
+        count = len(_SESSIONS)
+        _SESSIONS.clear()
+        return count
+
+    @staticmethod
     def list_sessions_for_group(test_group_id: str) -> list[RobotSessionStatusData]:
         gid = test_group_id.strip()
         if not gid:

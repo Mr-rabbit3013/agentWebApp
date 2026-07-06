@@ -165,6 +165,34 @@ def _roles_in_pass_order(lead_actor: str, role_count: int) -> list[str]:
 
 
 
+def _response_action_after_lead_throw(
+    scenario_steps: list[dict[str, Any]],
+    lead_actor: str,
+    role: str,
+) -> str:
+    """片段中某角色紧随 lead 领出后的响应动作（Pass/NoAfford），缺省 Pass。"""
+    lead = str(lead_actor)
+    target = str(role)
+    for idx, step in enumerate(scenario_steps):
+        if not isinstance(step, dict) or str(step.get("actor")) != target or idx == 0:
+            continue
+        prev = scenario_steps[idx - 1]
+        if not isinstance(prev, dict) or str(prev.get("actor")) != lead:
+            continue
+        if str(prev.get("action") or "") != "Btn_Throw":
+            continue
+        cards = prev.get("cards") or []
+        if not (isinstance(cards, list) and cards):
+            continue
+        action = str(step.get("action") or "")
+        if action in ("Btn_Pass", "Btn_NoAfford"):
+            return action
+    return "Btn_Pass"
+
+
+
+
+
 def _find_picked_item_for_role(fill_meta: dict[str, Any], role: str) -> dict[str, Any] | None:
 
     for item in fill_meta.get("picked_items") or []:
@@ -759,9 +787,7 @@ def build_library_followup_steps(
 
     """
 
-    主角（地主）按牌库牌型策略持续领出，其余角色 Pass，直到该角色手牌打完。
-
-
+    片段最后出牌者按牌库牌型持续领出；其余角色依其在片段中对应该领出者的 Pass/NoAfford 响应。
 
     手牌来源：组牌 payload 中该角色 Chair* 分配 − 场景 steps 中已打出的牌。
 
@@ -864,6 +890,12 @@ def build_library_followup_steps(
         step_no += 1
 
         for role in _roles_in_pass_order(str(lead_actor), role_count):
+            response_action = _response_action_after_lead_throw(
+                scenario_steps or [],
+                str(lead_actor),
+                role,
+            )
+            purpose_verb = "不出" if response_action == "Btn_Pass" else "要不起"
 
             steps.append(
 
@@ -873,7 +905,7 @@ def build_library_followup_steps(
 
                     "actor": role,
 
-                    "action": "Btn_Pass",
+                    "action": response_action,
 
                     "cards": [],
 
@@ -881,7 +913,7 @@ def build_library_followup_steps(
 
                     "minor_size": None,
 
-                    "purpose": f"{role}号不出（{lead_actor}号续出第{round_idx}轮）",
+                    "purpose": f"{role}号{purpose_verb}（{lead_actor}号续出第{round_idx}轮）",
 
                     "expected_result": "success",
 
@@ -917,9 +949,7 @@ def build_full_play_script(
 
     """
 
-    合并场景原始 play_sequence 与主角（地主）打完手牌的续出步骤。
-
-
+    合并场景原始 play_sequence 与片段最后出牌者打完手牌的续出步骤。
 
     :return: {
 

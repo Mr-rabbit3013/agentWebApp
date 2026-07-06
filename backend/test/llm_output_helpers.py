@@ -14,6 +14,7 @@ from app.core.config import settings
 from app.business.scenario_normalize import (
     first_throw_actor,
     resolve_snippet_end,
+    validate_play_sequence_rotation,
 )
 from app.services.llm_service import LLMConfig, LLMService
 
@@ -217,6 +218,7 @@ def validate_scenario_json(text: str) -> dict[str, Any]:
     if isinstance(play_seq, list) and play_seq and len(actors_in_seq) < 2:
         issues.append("play_sequence 须含多个编号（0/1/2）的动作，不可仅主角")
     if isinstance(play_seq, list) and play_seq:
+        issues.extend(validate_play_sequence_rotation(play_seq))
         has_pass_or_noafford = any(
             isinstance(s, dict)
             and str(s.get("action") or "") in ("Btn_Pass", "Btn_NoAfford")

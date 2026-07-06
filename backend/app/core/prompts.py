@@ -430,6 +430,7 @@ SCENARIO_PLANNER_PROMPT = """# 角色
 - **谁先领出，谁就是主角**：每条 boundary_tag 必须写明 `protagonist_robot_id`（"0"|"1"|"2"），与 suppress_pattern 中**本片段第一个领出/主动出牌**的编号一致
 - 存在底牌时底牌归主角（地主 Banker）；构造场景时 `backend_payload.Banker` = `protagonist_robot_id`
 - `role_rotation` / `robot_active` 类标签须明确指定 0/1/2 中谁为先手主角
+- **轮转完整性**：后续场景构造时 `play_sequence` 每一步须按编号轮转（三人局：首步=protagonist，之后 0→1→2→0→1→2… 或 1→2→0→1…），**禁止跳号**；且 0/1/2 均须出现
 
 # 反向/错误出牌用例
 测试用例可能为**反向**（期望出牌失败、非法组合、压不住等）。规划时：
@@ -623,7 +624,7 @@ Planner 已拆好边界维度；你只需为**当前这一条 boundary_tag** 构
 `play_sequence` 是本场景的**唯一完整动作时间线**，自动化按 `actor` 派发给各机器人执行。
 
 1. **必须覆盖三个编号**：0、1、2 凡在本片段轮到的回合，**每一步都要写**（含配角 Btn_Pass、Btn_NoAfford，不可省略）
-2. **严格按 step 递增、按牌桌轮转**：典型一轮跟牌为「领出者 Throw → 下家响应 → 再下家响应」；Pass/要不起也是独立一步
+2. **严格按 step 递增、按牌桌轮转**：第 1 步 actor = protagonist_robot_id；此后每一步 actor 必须是上一步的下一编号（三人局 0→1→2→0 或 1→2→0→1 或 2→0→1→2），**禁止跳号**；Pass/要不起 也占一步
 3. **禁止主角-only 剧本**：不得只写 protagonist 的 Throw而跳过 1号、2号的 Pass/压牌/要不起
 4. **至少 2 轮领出链条**，混合 Throw / Pass / NoAfford；`purpose` 标明是主角还是配角、何种响应
 5. 第 1 步成功 Btn_Throw 的 actor **必须**等于 `protagonist_robot_id`
@@ -840,7 +841,7 @@ def parse_scenario_build_output(
     import json
     import re
 
-    from app.business.scenario_normalize import normalize_scenario_json
+    from app.business.scenario_normalize import assert_play_sequence_rotation, normalize_scenario_json
 
     cleaned = text.strip()
     if cleaned.startswith("```"):
@@ -853,12 +854,17 @@ def parse_scenario_build_output(
     data = json.loads(cleaned)
     if not isinstance(data, dict):
         raise ValueError("场景根节点不是 JSON 对象")
-    return normalize_scenario_json(
+    normalized = normalize_scenario_json(
         data,
         boundary_tag=boundary_tag,
         test_case=test_case,
         role_count=role_count,
     )
+    assert_play_sequence_rotation(
+        normalized.get("play_sequence") or [],
+        role_count=role_count,
+    )
+    return normalized
 
 
 def build_scenario_planner_prompt(

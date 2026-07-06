@@ -64,6 +64,12 @@ const router = createRouter({
           component: () => import('@/views/ModelConfigsView.vue'),
           meta: { title: '模型配置管理' },
         },
+        {
+          path: 'system-settings',
+          name: 'SystemSettings',
+          component: () => import('@/views/SystemSettingsView.vue'),
+          meta: { title: '系统设置' },
+        },
       ],
     },
   ],

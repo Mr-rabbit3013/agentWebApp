@@ -21,6 +21,13 @@ _SKIP_CONTENT_PREFIXES = (
     "audio/",
 )
 
+# SSE 端点：不可包裹 send 等待完整响应，否则与 StreamingResponse 死锁
+_SSE_PATHS = frozenset({
+    "/api/v1/chat/stream",
+    "/api/v1/chat/generate-cases",
+    "/api/v1/chat/generate-scenario",
+})
+
 
 def _safe_body_preview(raw: bytes | str | None, *, content_type: str = "") -> str:
     if raw is None:
@@ -100,6 +107,27 @@ class ApiRequestLoggingMiddleware:
             await self.app(scope, receive, send)
             return
 
+        method = str(scope.get("method") or "GET")
+        logger = get_api_request_logger()
+
+        # SSE：不读 body、不包裹 send，直接透传，否则与 StreamingResponse 死锁
+        if path in _SSE_PATHS:
+            logger.info("-> %s %s", method, path)
+            started = time.perf_counter()
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                log_api_exchange(
+                    method=method,
+                    path=path,
+                    query="{}",
+                    request_body="-",
+                    status_code=200,
+                    response_body="<sse stream>",
+                    duration_ms=(time.perf_counter() - started) * 1000,
+                )
+            return
+
         request = Request(scope, receive)
         content_type = request.headers.get("content-type", "")
         body_bytes = await request.body()
@@ -110,7 +138,6 @@ class ApiRequestLoggingMiddleware:
         replay_request = Request(scope, replay_receive)
         request_body = _safe_body_preview(body_bytes, content_type=content_type)
         query = _query_preview(replay_request)
-        method = replay_request.method
 
         response_body_chunks: list[bytes] = []
         status_code = 500
@@ -147,6 +174,8 @@ class ApiRequestLoggingMiddleware:
             await send(message)
 
         started = time.perf_counter()
+        logger.info("-> %s %s | query=%s", method, path, query)
+
         await self.app(scope, replay_receive, capture_send)
 
 

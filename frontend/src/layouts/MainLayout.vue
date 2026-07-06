@@ -92,6 +92,9 @@ function navigate(path: string) {
             <el-menu-item index="/model-configs" @click="navigate('/model-configs')">
               模型配置管理
             </el-menu-item>
+            <el-menu-item index="/system-settings" @click="navigate('/system-settings')">
+              系统设置
+            </el-menu-item>
           </el-sub-menu>
         </el-menu>
       </div>

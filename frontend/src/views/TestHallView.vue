@@ -821,7 +821,10 @@ function openCaseDialog() {
 }
 
 function startGenerateCases() {
-  if (!selectedAppId.value) return
+  if (!selectedAppId.value) {
+    ElMessage.warning('请先选择测试应用')
+    return
+  }
   caseGenerating.value = true
   caseActive.value = ''
   caseFollow.value = ''

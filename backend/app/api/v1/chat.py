@@ -10,6 +10,7 @@
 import asyncio
 import concurrent.futures
 import json
+import logging
 import time
 from typing import Optional
 
@@ -18,7 +19,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.database import get_db
+from app.core.database import AsyncSessionLocal, get_db
 from app.schemas.chat import (
     ChatRecordSchema,
     ChatSessionSchema,
@@ -37,8 +38,10 @@ from app.services.card_type_service import card_type_service
 from app.services.llm_config_factory import llm_config_from_model
 from app.services.llm_service import LLMService
 from app.services.model_config_service import ModelConfigService
+from app.core.logging_config import get_llm_logger
 
 router = APIRouter(prefix="/chat", tags=["chat"])
+logger = logging.getLogger(__name__)
 
 
 def _record_to_schema(obj) -> ChatRecordSchema:
@@ -69,7 +72,16 @@ async def _prepare_llm(db: AsyncSession, app_id: str) -> tuple[LLMService, ChatS
             chunks = DocumentService.chunk_text(content)
             document_texts.extend(chunks)
 
-    return LLMService(config=llm_config, document_texts=document_texts), chat_svc
+    llm_svc = LLMService(config=llm_config, document_texts=document_texts)
+    get_llm_logger().info(
+        "chat.prepare_llm app_id=%s model=%s api_key_set=%s doc_chunks=%d default_config=%s",
+        app_id,
+        llm_config.model,
+        llm_config.is_valid,
+        len(document_texts),
+        default_config.name if default_config else "(none)",
+    )
+    return llm_svc, chat_svc
 
 
 async def _prepare_llm_for_generation(db: AsyncSession, app_id: str) -> tuple[LLMService, ChatService]:
@@ -116,6 +128,12 @@ async def send_message(
 
     llm_svc, _ = await _prepare_llm(db, payload.app_id)
 
+    get_llm_logger().info(
+        "chat.send start session_id=%s app_id=%s prompt=%s",
+        session.id,
+        payload.app_id,
+        (payload.content or "")[:240],
+    )
     start = time.perf_counter()
     reply = await llm_svc.achat(payload.app_id, payload.content)
     latency_ms = int((time.perf_counter() - start) * 1000)
@@ -127,61 +145,83 @@ async def send_message(
 # ==================== 流式 SSE ====================
 
 @router.post("/stream")
-async def stream_chat(
-    payload: ChatSendSchema,
-    db: AsyncSession = Depends(get_db),
-):
-    session, chat_svc = await _ensure_session(db, payload.app_id, payload.session_id)
-    await chat_svc.add_record(session.id, "user", payload.content)
-
-    llm_svc, _ = await _prepare_llm(db, payload.app_id)
+async def stream_chat(payload: ChatSendSchema):
+    """SSE 聊天：须先 yield 再跑 DB/LLM，避免 Depends(get_db) 与流式响应生命周期冲突导致连接挂死。"""
 
     async def event_generator():
-        loop = asyncio.get_running_loop()
-        start = time.perf_counter()
-        tokens: list[str] = []
+        yield f"data: {json.dumps({'type': 'meta', 'phase': 'preparing'})}\n\n"
 
-        # 先发 meta
-        yield f"data: {json.dumps({'type': 'meta', 'session_id': session.id})}\n\n"
-
-        # 用 ThreadPoolExecutor + Queue 实现跨线程流式
-        queue: asyncio.Queue = asyncio.Queue()
-
-        def _producer():
+        async with AsyncSessionLocal() as db:
             try:
-                gen = llm_svc.chat_stream_with_thinking(payload.app_id, payload.content)
-                for phase, token in gen:
-                    # phase is "thinking" or "answer"
-                    tokens.append(f"[{phase}]{token}")
-                    loop.call_soon_threadsafe(queue.put_nowait, (phase, token))
-            except Exception as e:
-                loop.call_soon_threadsafe(queue.put_nowait, ("error", str(e)))
+                app = await AppIdService(db).get_by_id(payload.app_id)
+                if not app:
+                    yield f"data: {json.dumps({'type': 'error', 'content': '应用不存在'})}\n\n"
+                    return
+
+                session, chat_svc = await _ensure_session(db, payload.app_id, payload.session_id)
+                await chat_svc.add_record(session.id, "user", payload.content)
+                yield f"data: {json.dumps({'type': 'meta', 'session_id': session.id, 'phase': 'generating'})}\n\n"
+
+                llm_svc, _ = await _prepare_llm(db, payload.app_id)
+                if not llm_svc.config.is_valid:
+                    yield f"data: {json.dumps({'type': 'error', 'content': '缺少 API Key，请在「模型配置」中设置默认模型并填写 API Key'})}\n\n"
+                    return
+            except Exception as exc:
+                logger.exception("chat.stream prepare failed app_id=%s", payload.app_id)
+                yield f"data: {json.dumps({'type': 'error', 'content': str(exc)})}\n\n"
+                return
+
+            get_llm_logger().info(
+                "chat.stream start session_id=%s app_id=%s prompt=%s",
+                session.id,
+                payload.app_id,
+                (payload.content or "")[:240],
+            )
+            loop = asyncio.get_running_loop()
+            start = time.perf_counter()
+            tokens: list[str] = []
+            queue: asyncio.Queue = asyncio.Queue()
+
+            def _producer():
+                try:
+                    gen = llm_svc.chat_stream_with_thinking(payload.app_id, payload.content)
+                    for phase, token in gen:
+                        tokens.append(f"[{phase}]{token}")
+                        loop.call_soon_threadsafe(queue.put_nowait, (phase, token))
+                except Exception as e:
+                    get_llm_logger().exception("chat.stream producer failed app_id=%s", payload.app_id)
+                    loop.call_soon_threadsafe(queue.put_nowait, ("error", str(e)))
+                finally:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+
+            executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            executor.submit(_producer)
+
+            try:
+                while True:
+                    try:
+                        kind, value = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    except asyncio.TimeoutError:
+                        yield ": heartbeat\n\n"
+                        continue
+                    if kind in ("thinking", "answer"):
+                        yield f"data: {json.dumps({'type': kind, 'content': value})}\n\n"
+                    elif kind == "error":
+                        yield f"data: {json.dumps({'type': 'error', 'content': value})}\n\n"
+                        break
+                    elif kind == "done":
+                        break
             finally:
-                loop.call_soon_threadsafe(queue.put_nowait, ("done", None))
+                executor.shutdown(wait=True)
 
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        executor.submit(_producer)
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            answer_tokens_raw = [t for t in tokens if t.startswith("[answer]")]
+            full_content = "".join([t[len("[answer]"):] for t in answer_tokens_raw])
 
-        while True:
-            kind, value = await queue.get()
-            if kind in ("thinking", "answer"):
-                yield f"data: {json.dumps({'type': kind, 'content': value})}\n\n"
-            elif kind == "error":
-                yield f"data: {json.dumps({'type': 'error', 'content': value})}\n\n"
-                break
-            elif kind == "done":
-                break
-
-        executor.shutdown(wait=True)
-        latency_ms = int((time.perf_counter() - start) * 1000)
-        # 只取 answer 阶段的 token 作为完整回复入库
-        answer_tokens_raw = [t for t in tokens if t.startswith("[answer]")]
-        full_content = "".join([t[len("[answer]"):] for t in answer_tokens_raw])
-
-        record = await chat_svc.add_record(
-            session.id, "assistant", full_content, tokens=len(full_content), latency_ms=latency_ms,
-        )
-        yield f"data: {json.dumps({'type': 'done', 'session_id': session.id, 'record_id': record.id, 'full_content': full_content, 'latency_ms': latency_ms})}\n\n"
+            record = await chat_svc.add_record(
+                session.id, "assistant", full_content, tokens=len(full_content), latency_ms=latency_ms,
+            )
+            yield f"data: {json.dumps({'type': 'done', 'session_id': session.id, 'record_id': record.id, 'full_content': full_content, 'latency_ms': latency_ms})}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -229,25 +269,50 @@ async def generate_test_cases(
 ):
     """
     三路并行生成测试用例：正向 + 逆向 + 边界
-    SSE 事件 type: active/follow/special/done/error
+    SSE 事件 type: meta/active/follow/special/done/error
     """
-    llm_svc, _ = await _prepare_llm_for_generation(db, payload.app_id)
-
-    # 加载规则
-    rule_svc = GameRuleService(db)
-    rules = await rule_svc.list_by_app(payload.app_id)
-    rules_text_parts: list[str] = []
-    for r in rules:
-        rules_text_parts.append(f"### {r.rule_name}\n{r.content or '(无内容)'}")
-    rules_text = "\n\n".join(rules_text_parts) if rules_text_parts else ""
+    app = await AppIdService(db).get_by_id(payload.app_id)
+    if not app:
+        raise HTTPException(status_code=404, detail="应用不存在")
 
     async def event_generator():
+        yield f"data: {json.dumps({'type': 'meta', 'phase': 'preparing'})}\n\n"
+
+        try:
+            llm_svc, _ = await _prepare_llm_for_generation(db, payload.app_id)
+            if not llm_svc.config.is_valid:
+                yield f"data: {json.dumps({'type': 'error', 'content': '缺少 API Key，请在「模型配置」中设置默认模型并填写 API Key'})}\n\n"
+                return
+
+            rule_svc = GameRuleService(db)
+            rules = await rule_svc.list_by_app(payload.app_id)
+            rules_text_parts: list[str] = []
+            for r in rules:
+                rules_text_parts.append(f"### {r.rule_name}\n{r.content or '(无内容)'}")
+            rules_text = "\n\n".join(rules_text_parts) if rules_text_parts else ""
+        except Exception as exc:
+            logger.exception("generate-cases prepare failed app_id=%s", payload.app_id)
+            yield f"data: {json.dumps({'type': 'error', 'content': str(exc)})}\n\n"
+            return
+
+        logger.info(
+            "generate-cases started app_id=%s rules_chars=%d hint_len=%d",
+            payload.app_id,
+            len(rules_text),
+            len(payload.hint or ""),
+        )
+        yield f"data: {json.dumps({'type': 'meta', 'phase': 'generating'})}\n\n"
+
         loop = asyncio.get_running_loop()
         q: asyncio.Queue = asyncio.Queue()
 
         def _producer():
             try:
-                gen = llm_svc.generate_test_cases_parallel(payload.app_id, rules_text, payload.hint or "")
+                gen = llm_svc.generate_test_cases_parallel(
+                    payload.app_id,
+                    rules_text,
+                    payload.hint or "",
+                )
                 for label, token in gen:
                     loop.call_soon_threadsafe(q.put_nowait, (label, token))
             except Exception as e:
@@ -257,15 +322,19 @@ async def generate_test_cases(
         executor.submit(_producer)
 
         while True:
-            kind, value = await q.get()
+            try:
+                kind, value = await asyncio.wait_for(q.get(), timeout=20.0)
+            except asyncio.TimeoutError:
+                yield ": heartbeat\n\n"
+                continue
             if kind == "error":
                 yield f"data: {json.dumps({'type': 'error', 'content': value})}\n\n"
                 break
             elif kind == "done":
+                logger.info("generate-cases finished app_id=%s", payload.app_id)
                 yield f"data: {json.dumps({'type': 'done'})}\n\n"
                 break
             else:
-                # kind is active/follow/special
                 yield f"data: {json.dumps({'type': kind, 'content': value})}\n\n"
 
         executor.shutdown(wait=True)
