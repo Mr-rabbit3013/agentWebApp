@@ -125,3 +125,5 @@ websockify==0.13.0
 Werkzeug==2.3.7
 zipp==3.23.0
 zstandard==0.25.0
+
+xmltodict
