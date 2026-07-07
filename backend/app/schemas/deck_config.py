@@ -69,5 +69,11 @@ def deck_config_from_app(app: Any) -> AppDeckConfig:
     try:
         cfg.validate_for_roles(role_count)
     except ValueError:
-        return AppDeckConfig()
+        # 保留用户配置的牌副数，仅回退每人张数/底牌到默认值
+        fallback = AppDeckConfig(deck_count=cfg.deck_count)
+        try:
+            fallback.validate_for_roles(role_count)
+            return fallback
+        except ValueError:
+            return AppDeckConfig()
     return cfg

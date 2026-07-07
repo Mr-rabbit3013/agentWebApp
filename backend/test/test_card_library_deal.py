@@ -4,6 +4,7 @@ from app.business.card_library_deal import (
     build_full_deal_from_scenario,
     expand_library_cards_to_deal_ids,
     expand_required_enums_to_deal_ids,
+    preflight_scenario_deal,
 )
 from app.core.automation_enums import card_enum_to_make_deal_id, make_deal_id_to_card_enum
 from app.business.card_rank_match import card_enum_to_rank_token
@@ -164,3 +165,117 @@ def test_build_deal_combo_larger_than_hand_slots_still_fills_bottom():
     assert len(payload["Chair2"].split("|")) == 17
     assert len(payload["Bottom"].split("|")) == 3
     assert len(set(payload["Total"].split("|"))) == 54
+
+
+def test_preflight_rejects_rank_overflow_one_deck():
+    """10连对 + 炸弹等同点数叠加时，1 副牌应提前拒绝。"""
+    scenario = {
+        "backend_payload": {
+            "init_hands": {
+                "0": ["Card_R3"] * 4 + ["Card_R4", "Card_B4"],
+                "1": ["Card_R2"] * 4 + ["Card_R4", "Card_B4"],
+                "2": ["Card_B3", "Card_R3"],
+            }
+        },
+        "play_sequence": [],
+    }
+    issues = preflight_scenario_deal(scenario, deck_count=1, role_count=3)
+    assert issues
+    assert any("3" in x and "超过" in x for x in issues)
+
+
+def test_build_deal_rejects_rank_overflow_before_expand():
+    scenario = {
+        "backend_payload": {
+            "init_hands": {
+                "0": ["Card_B4"] * 5,
+                "1": [],
+                "2": [],
+            }
+        },
+        "play_sequence": [],
+    }
+    try:
+        build_full_deal_from_scenario(scenario, app_id="test", played_item_ids=set())
+        assert False, "expected ValueError"
+    except ValueError as exc:
+        assert "场景牌局无法组牌" in str(exc)
+        assert "4" in str(exc)
+
+
+def test_build_deal_two_deck_allows_six_of_rank():
+    scenario = {
+        "backend_payload": {
+            "init_hands": {
+                "0": ["Card_R3"] * 4,
+                "1": ["Card_B3", "Card_R3"],
+                "2": [],
+            }
+        },
+        "play_sequence": [],
+        "protagonist_robot_id": "0",
+    }
+    payload, _meta = build_full_deal_from_scenario(
+        scenario,
+        app_id="test",
+        played_item_ids=set(),
+        deck_config={"deck_count": 2, "hand_size": 17, "bottom_size": 3},
+    )
+    assert len(set(payload["Total"].split("|"))) == 108
+
+
+def test_preflight_rejects_rank_overflow_one_deck():
+    """10连对 + 炸弹等同点数叠加时，1 副牌应提前拒绝。"""
+    scenario = {
+        "backend_payload": {
+            "init_hands": {
+                "0": ["Card_R3"] * 4 + ["Card_R4", "Card_B4"],
+                "1": ["Card_R2"] * 4 + ["Card_R4", "Card_B4"],
+                "2": ["Card_B3", "Card_R3"],
+            }
+        },
+        "play_sequence": [],
+    }
+    issues = preflight_scenario_deal(scenario, deck_count=1, role_count=3)
+    assert issues
+    assert any("3" in x and "超过" in x for x in issues)
+
+
+def test_build_deal_rejects_rank_overflow_before_expand():
+    scenario = {
+        "backend_payload": {
+            "init_hands": {
+                "0": ["Card_B4"] * 5,
+                "1": [],
+                "2": [],
+            }
+        },
+        "play_sequence": [],
+    }
+    try:
+        build_full_deal_from_scenario(scenario, app_id="test", played_item_ids=set())
+        assert False, "expected ValueError"
+    except ValueError as exc:
+        assert "场景牌局无法组牌" in str(exc)
+        assert "4" in str(exc)
+
+
+def test_build_deal_two_deck_allows_six_of_rank():
+    scenario = {
+        "backend_payload": {
+            "init_hands": {
+                "0": ["Card_R3"] * 4,
+                "1": ["Card_B3", "Card_R3"],
+                "2": [],
+            }
+        },
+        "play_sequence": [],
+        "protagonist_robot_id": "0",
+    }
+    payload, _meta = build_full_deal_from_scenario(
+        scenario,
+        app_id="test",
+        played_item_ids=set(),
+        deck_config={"deck_count": 2, "hand_size": 17, "bottom_size": 3},
+    )
+    assert len(set(payload["Total"].split("|"))) == 108

@@ -9,7 +9,6 @@ from app.core.automation_enums import (
     MAKE_DEAL_DECK_SIZE,
     MAKE_DEAL_RANK_OFFSET,
     MAKE_DEAL_SUIT_BASE,
-    card_enums_to_make_deal_ids,
     chair_seat_to_robot_role,
     make_deal_id_to_card_enum,
     robot_role_to_chair_seat,
@@ -269,7 +268,7 @@ def expand_required_enums_to_deal_ids(
         if not key:
             continue
         try:
-            primary = card_enum_to_make_deal_id(key, deck=1 if deck_count < 2 else 2)
+            primary = card_enum_to_make_deal_id(key, deck=1)
         except ValueError:
             continue
 
@@ -295,13 +294,78 @@ def expand_required_enums_to_deal_ids(
                     chosen = cid
                     break
         if chosen is None:
+            limit = _expected_rank_limit(rank, deck_count)
+            hint = "请检查 init_hands / play_sequence 是否同点数超限"
+            if deck_count < 2:
+                hint += "，或将 App 发牌配置改为 2 副牌"
             raise ValueError(
-                f"必要牌 {key!r}（rank {rank}）在已分配牌中已无可用牌号"
+                f"必要牌 {key!r}（rank {rank}）在 {deck_count} 副牌下已无可用牌号；"
+                f"同点数上限 {limit} 张，{hint}"
             )
         result.append(chosen)
         rank_usage[rank] = idx + 1
 
     return result
+
+
+def _expected_rank_limit(rank: str, deck_count: int) -> int:
+    if rank in ("BL", "RB"):
+        return deck_count
+    return 4 * deck_count
+
+
+def _resolve_scenario_init_hands(scenario_json: dict[str, Any]) -> dict[str, Any]:
+    backend = scenario_json.get("backend_payload") or {}
+    init_hands = backend.get("init_hands")
+    if isinstance(init_hands, dict):
+        return init_hands
+    table_hands = (scenario_json.get("table_state") or {}).get("hands")
+    return table_hands if isinstance(table_hands, dict) else {}
+
+
+def preflight_scenario_deal(
+    scenario_json: dict[str, Any],
+    *,
+    deck_count: int = 1,
+    role_count: int = 3,
+) -> list[str]:
+    """
+    造牌前校验：按牌副数检查各点数是否超限，并模拟 init_hands 分配造牌 ID。
+    """
+    from app.utils.scenario_validate import validate_scenario_card_counts
+
+    issues = validate_scenario_card_counts(
+        scenario_json,
+        deck_count=deck_count,
+        role_count=role_count,
+    )
+    if issues:
+        return issues
+
+    init_hands = _resolve_scenario_init_hands(scenario_json)
+    used: set[int] = set()
+    rc = max(2, min(9, int(role_count)))
+    for role in [str(i) for i in range(rc)]:
+        required_enums = [
+            str(c) for c in (init_hands.get(role) or init_hands.get(f"Chair{role}") or [])
+        ]
+        if not required_enums:
+            continue
+        try:
+            required_ids = expand_required_enums_to_deal_ids(
+                required_enums,
+                used,
+                deck_count=deck_count,
+            )
+        except ValueError as exc:
+            issues.append(str(exc))
+            break
+        for cid in required_ids:
+            if cid in used:
+                issues.append(f"机器人 {role} 必要牌与其他角色造牌 ID 冲突: {cid}")
+                return issues
+        used.update(required_ids)
+    return issues
 
 
 def expand_library_cards_to_deal_ids(
@@ -599,6 +663,15 @@ def build_full_deal_from_scenario(
     :return: (payload, meta) meta 含各角色选用的牌库条目
     """
     params = resolve_deal_params(deck_config=deck_config, role_count=role_count)
+
+    deal_issues = preflight_scenario_deal(
+        scenario_json,
+        deck_count=params.deck_count,
+        role_count=params.role_count,
+    )
+    if deal_issues:
+        raise ValueError("场景牌局无法组牌: " + "; ".join(deal_issues))
+
     backend = scenario_json.get("backend_payload") or {}
     init_hands = backend.get("init_hands") or (scenario_json.get("table_state") or {}).get("hands") or {}
     if not isinstance(init_hands, dict):
@@ -680,7 +753,11 @@ def build_full_deal_from_scenario(
     bottom_enums = backend.get("bottom_cards") or backend.get("bottom") or []
     bottom_ids: list[int] = []
     if isinstance(bottom_enums, list) and bottom_enums:
-        bottom_ids = card_enums_to_make_deal_ids(bottom_enums)
+        bottom_ids = expand_required_enums_to_deal_ids(
+            [str(c) for c in bottom_enums if str(c or "").strip()],
+            used_ids,
+            deck_count=params.deck_count,
+        )
     elif params.bottom_size > 0:
         bottom_item, bottom_combo = _pick_expandable_library_item(
             "single",
@@ -716,6 +793,12 @@ def build_full_deal_from_scenario(
         chair_seat = robot_role_to_chair_seat(role, params.role_count)
         all_ids.extend(int(x) for x in chair_pipes[f"Chair{chair_seat}"].split("|") if x)
     all_ids.extend(bottom_ids)
+
+    dealt_set = set(all_ids)
+    for cid in params.full_deck_ids:
+        if cid not in dealt_set:
+            all_ids.append(cid)
+            dealt_set.add(cid)
 
     banker_robot = resolve_banker_for_scenario(scenario_json, banker)
     banker_chair = robot_role_to_chair_seat(banker_robot, params.role_count)
