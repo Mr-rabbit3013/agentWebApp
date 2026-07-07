@@ -128,3 +128,4 @@ zstandard==0.25.0
 
 xmltodict
 loguru
+thrift
