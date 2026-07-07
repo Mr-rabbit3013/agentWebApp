@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from typing import Any
 
+from app.business.card_rank_match import card_enum_to_rank_token
 from app.business.scenario_normalize import (
     coerce_play_sequence,
     first_throw_actor,
     resolve_protagonist_id,
     resolve_snippet_end,
 )
+from app.schemas.deck_config import normalize_deck_config
 
 SCENARIO_REQUIRED_KEYS = (
     "scenario_title",
@@ -81,6 +84,132 @@ def validate_play_sequence_rotation(
     return issues
 
 
+def _rank_display(rank: str) -> str:
+    if rank == "BL":
+        return "小王"
+    if rank == "RB":
+        return "大王"
+    return rank
+
+
+def _expected_rank_limit(rank: str, deck_count: int) -> int:
+    """一副牌：小王/大王各 1 张（共 2 王），其余点数各 4 张。"""
+    if rank in ("BL", "RB"):
+        return deck_count
+    return 4 * deck_count
+
+
+def _resolve_init_hands(data: dict[str, Any]) -> dict[str, Any]:
+    backend = data.get("backend_payload") or {}
+    init_hands = backend.get("init_hands")
+    if isinstance(init_hands, dict):
+        return init_hands
+    table_hands = (data.get("table_state") or {}).get("hands")
+    return table_hands if isinstance(table_hands, dict) else {}
+
+
+def _scenario_role_keys(init_hands: dict[str, Any], role_count: int) -> list[str]:
+    rc = max(2, min(9, int(role_count)))
+    keys = [str(i) for i in range(rc)]
+    for raw_key in init_hands:
+        role = str(raw_key).strip().removeprefix("Chair")
+        if role.isdigit() and role not in keys:
+            keys.append(role)
+    return keys
+
+
+def collect_scenario_rank_counts(
+    data: dict[str, Any],
+    *,
+    role_count: int = 3,
+) -> tuple[Counter[str], list[str]]:
+    """
+    汇总场景涉及的各点数张数（按 rank，忽略花色）。
+
+    每个角色取 init_hands 与 play_sequence 出牌需求的较大值，避免 init 未写全时漏计。
+    """
+    issues: list[str] = []
+    counts: Counter[str] = Counter()
+    init_hands = _resolve_init_hands(data)
+    play_seq = coerce_play_sequence(data.get("play_sequence"))
+
+    backend = data.get("backend_payload") or {}
+    bottom = backend.get("bottom_cards") or backend.get("bottom") or []
+    if isinstance(bottom, list):
+        for card in bottom:
+            token = str(card or "").strip()
+            if not token.startswith("Card_"):
+                continue
+            try:
+                counts[card_enum_to_rank_token(token)] += 1
+            except ValueError:
+                issues.append(f"底牌含无法识别的牌枚举: {token!r}")
+
+    for role in _scenario_role_keys(init_hands, role_count):
+        hand = init_hands.get(role) or init_hands.get(f"Chair{role}") or []
+        hand_c: Counter[str] = Counter()
+        if isinstance(hand, list):
+            for card in hand:
+                token = str(card or "").strip()
+                if not token.startswith("Card_"):
+                    continue
+                try:
+                    hand_c[card_enum_to_rank_token(token)] += 1
+                except ValueError:
+                    issues.append(f"init_hands[{role}] 含无法识别的牌枚举: {token!r}")
+
+        throw_c: Counter[str] = Counter()
+        for step in play_seq:
+            if str(step.get("actor") or "") != role:
+                continue
+            if str(step.get("action") or "") != "Btn_Throw":
+                continue
+            cards = step.get("cards") or []
+            if not isinstance(cards, list):
+                continue
+            for card in cards:
+                token = str(card or "").strip()
+                if not token.startswith("Card_"):
+                    continue
+                try:
+                    throw_c[card_enum_to_rank_token(token)] += 1
+                except ValueError:
+                    issues.append(f"play_sequence 角色 {role} 出牌含无法识别的牌枚举: {token!r}")
+
+        for rank in set(hand_c) | set(throw_c):
+            counts[rank] += max(hand_c.get(rank, 0), throw_c.get(rank, 0))
+
+    return counts, issues
+
+
+def validate_scenario_card_counts(
+    data: dict[str, Any],
+    *,
+    deck_count: int = 1,
+    role_count: int = 3,
+) -> list[str]:
+    """
+    按牌副数校验场景牌量：每副 2 王（小王/大王各 1）+ 其余点数各 4 张。
+    """
+    dc = max(1, min(2, int(deck_count)))
+    counts, parse_issues = collect_scenario_rank_counts(data, role_count=role_count)
+    issues = list(parse_issues)
+
+    for rank, cnt in sorted(counts.items(), key=lambda x: (_rank_display(x[0]), x[0])):
+        limit = _expected_rank_limit(rank, dc)
+        if cnt > limit:
+            issues.append(
+                f"牌面 {_rank_display(rank)} 共 {cnt} 张，超过 {dc} 副牌上限 {limit} 张"
+            )
+
+    total_cards = sum(counts.values())
+    max_total = dc * 54
+    if total_cards > max_total:
+        issues.append(f"场景涉及牌共 {total_cards} 张，超过 {dc} 副牌共 {max_total} 张")
+
+    return issues
+
+
 def assert_play_sequence_rotation(
     play_sequence: list[dict[str, Any]],
     *,
@@ -102,6 +231,7 @@ def validate_scenario_output(
     boundary_tag: dict[str, Any] | None = None,
     role_count: int = 3,
     min_steps: int = 6,
+    deck_config: dict[str, Any] | None = None,
 ) -> list[str]:
     """
     对 AI 场景 JSON 做强校验，重点防止 play_sequence 轮转断流（跳号、缺角色）。
@@ -189,6 +319,15 @@ def validate_scenario_output(
             issues.append(f"第 {step.get('step')} 步 Btn_Throw 须含 cards")
             break
 
+    deck_cfg = normalize_deck_config(deck_config)
+    issues.extend(
+        validate_scenario_card_counts(
+            data,
+            deck_count=deck_cfg.deck_count,
+            role_count=role_count,
+        )
+    )
+
     return issues
 
 
@@ -198,12 +337,14 @@ def assert_scenario_output(
     boundary_tag: dict[str, Any] | None = None,
     role_count: int = 3,
     min_steps: int = 6,
+    deck_config: dict[str, Any] | None = None,
 ) -> None:
     issues = validate_scenario_output(
         data,
         boundary_tag=boundary_tag,
         role_count=role_count,
         min_steps=min_steps,
+        deck_config=deck_config,
     )
     if issues:
         raise ValueError("场景校验失败: " + "; ".join(issues))

@@ -24,6 +24,7 @@ from app.business.scenario_normalize import (
 )
 from app.utils.scenario_validate import assert_scenario_output
 from app.core.prompts import parse_scenario_build_output
+from app.schemas.deck_config import deck_config_from_app
 
 router = APIRouter(prefix="/test-cases", tags=["test-cases"])
 
@@ -182,12 +183,17 @@ async def create_test_scenario(
         "prompt": case.prompt,
         "expected": case.expected,
     }
+    app = await AppIdService(db).get_by_id(payload.app_id)
+    role_count = int(app.role_count or 3) if app else 3
+    deck_config = deck_config_from_app(app).model_dump() if app else None
     raw_text = (payload.scenario_raw or "").strip()
     if raw_text:
         try:
             scenario_json = parse_scenario_build_output(
                 raw_text,
                 test_case=test_case_ctx,
+                role_count=role_count,
+                deck_config=deck_config,
             )
         except (ValueError, json.JSONDecodeError) as exc:
             raise HTTPException(status_code=400, detail=f"场景 JSON 解析失败: {exc}") from exc
@@ -198,7 +204,11 @@ async def create_test_scenario(
         )
 
     try:
-        assert_scenario_output(scenario_json)
+        assert_scenario_output(
+            scenario_json,
+            role_count=role_count,
+            deck_config=deck_config,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

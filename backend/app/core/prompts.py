@@ -848,6 +848,7 @@ def parse_scenario_build_output(
     boundary_tag: dict | None = None,
     test_case: dict | None = None,
     role_count: int = 3,
+    deck_config: dict | None = None,
 ) -> dict:
     """解析 Builder JSON 并规范化 protagonist / snippet_end / Banker。"""
     import json
@@ -877,6 +878,7 @@ def parse_scenario_build_output(
         normalized,
         boundary_tag=boundary_tag,
         role_count=role_count,
+        deck_config=deck_config,
     )
     return normalized
 

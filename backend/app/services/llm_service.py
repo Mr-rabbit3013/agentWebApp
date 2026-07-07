@@ -681,6 +681,7 @@ class LLMService:
         boundary_tag: dict,
         test_case: dict,
         role_count: int = 3,
+        deck_config: dict | None = None,
         llm_retries: int = SCENARIO_LLM_RETRIES,
         validation_retries: int = SCENARIO_BUILD_VALIDATION_RETRIES,
     ) -> None:
@@ -734,6 +735,7 @@ class LLMService:
                     boundary_tag=boundary_tag,
                     test_case=test_case,
                     role_count=role_count,
+                    deck_config=deck_config,
                 )
                 q.put((label, json.dumps(normalized, ensure_ascii=False)))
                 log.info(
@@ -983,6 +985,7 @@ class LLMService:
                 "boundary_tag": tag,
                 "test_case": test_case,
                 "role_count": role_count,
+                "deck_config": dk.get("deck_config"),
             })
 
         with ThreadPoolExecutor(max_workers=min(len(tasks), 12)) as executor:
@@ -996,6 +999,7 @@ class LLMService:
                     boundary_tag=t["boundary_tag"],
                     test_case=t["test_case"],
                     role_count=t["role_count"],
+                    deck_config=t.get("deck_config"),
                 )
                 for t in tasks
             ]
@@ -1082,6 +1086,7 @@ class LLMService:
                     "boundary_tag": tag,
                     "test_case": tc_payload,
                     "role_count": role_count,
+                    "deck_config": dk.get("deck_config"),
                 })
 
         total = len(build_tasks)
@@ -1103,6 +1108,7 @@ class LLMService:
                     boundary_tag=t["boundary_tag"],
                     test_case=t["test_case"],
                     role_count=t["role_count"],
+                    deck_config=t.get("deck_config"),
                 )
                 for t in build_tasks
             ]
